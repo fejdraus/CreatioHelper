@@ -1,5 +1,6 @@
 ﻿using Avalonia;
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
@@ -22,9 +23,29 @@ class Program
     // Initialization code. Don't use any Avalonia, third-party APIs or any
     // SynchronizationContext-reliant code before BuildAvaloniaApp is called:
     // things aren't initialized yet and stuff might break.
+    private static void StartProfileGuidedStartup()
+    {
+        try
+        {
+            string root = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "CreatioHelper",
+                "startup-profile");
+            Directory.CreateDirectory(root);
+            System.Runtime.ProfileOptimization.SetProfileRoot(root);
+            System.Runtime.ProfileOptimization.StartProfile("desktop.profile");
+        }
+        catch (Exception ex)
+        {
+            CrashLogger.LogCrash(ex, "StartProfileGuidedStartup");
+        }
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
+        StartProfileGuidedStartup();
+
         // Initialize crash logger
         CrashLogger.Initialize();
 

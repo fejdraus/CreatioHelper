@@ -1,9 +1,12 @@
-using System.Text;
+﻿using System.Text;
 using CreatioHelper.Application.Extensions;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Operations;
 using CreatioHelper.Cli;
 using ConsoleOutputWriter = CreatioHelper.Cli.Services.ConsoleOutputWriter;
+using CleanupIntrospectCommand = CreatioHelper.Cli.Services.CleanupIntrospectCommand;
+using CleanupPlanCommand = CreatioHelper.Cli.Services.CleanupPlanCommand;
+using CleanupRunCommand = CreatioHelper.Cli.Services.CleanupRunCommand;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Infrastructure.Extensions;
 using CreatioHelper.Infrastructure.Services;
@@ -70,6 +73,9 @@ internal static class CliEntryPoint
                 "iis" => await RunIisAsync(provider, settings, cli, output, cts.Token),
                 "lic" => await RunLicAsync(provider, settings, cli, output, cts.Token),
                 "restore" => await RunRestoreAsync(provider, settings, cli, output, cts.Token),
+                "cleanup-introspect" => await RunCleanupIntrospectAsync(provider, cli, output, cts.Token),
+                "cleanup-plan" => await RunCleanupPlanAsync(provider, cli, output, cts.Token),
+                "cleanup-run" => await RunCleanupRunAsync(provider, cli, output, cts.Token),
                 _ => await RunDeployAsync(provider, settings, cli, output, cts.Token)
             };
         }
@@ -333,6 +339,75 @@ internal static class CliEntryPoint
             int code = preparer.SaveLicenseRequest(site.Path, destination, customerId, fileName);
             return code == 0 ? 0 : 1;
         }
+    }
+
+    private static async Task<int> RunCleanupRunAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
+    {
+        return await CleanupRunCommand.RunAsync(
+            provider.GetRequiredService<IDbSchemaIntrospector>(),
+            provider.GetRequiredService<ICleanupClassifier>(),
+            provider.GetRequiredService<ICleanupPlanner>(),
+            provider.GetRequiredService<ICleanupKeepResolver>(),
+            provider.GetRequiredService<ICleanupKeepStore>(),
+            provider.GetRequiredService<ICleanupOverrideStore>(),
+            provider.GetRequiredService<ICleanupExecutor>(),
+            provider.GetRequiredService<ICleanupDecisionStore>(),
+            output,
+            cli.Get("site"),
+            cli.Get("connection"),
+            cli.Get("roots"),
+            cli.Get("out"),
+            cli.Get("keep-file"),
+            cli.Get("keep-out"),
+            cli.Get("tables-file"),
+            cli.Get("tables-out"),
+            cli.HasFlag("execute"),
+            cli.HasFlag("cancel-open-run"),
+            cli.HasFlag("remove-journal"),
+            cli.HasFlag("resume"),
+            cli.HasFlag("keep-logs"),
+            cli.HasFlag("keep-state"),
+            cli.HasFlag("keep-orphans"),
+            ct);
+    }
+
+    private static async Task<int> RunCleanupPlanAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
+    {
+        return await CleanupPlanCommand.RunAsync(
+            provider.GetRequiredService<IDbSchemaIntrospector>(),
+            provider.GetRequiredService<ICleanupClassifier>(),
+            provider.GetRequiredService<ICleanupPlanner>(),
+            provider.GetRequiredService<ICleanupKeepResolver>(),
+            provider.GetRequiredService<ICleanupKeepStore>(),
+            provider.GetRequiredService<ICleanupOverrideStore>(),
+            provider.GetRequiredService<ICleanupDecisionStore>(),
+            output,
+            cli.Get("site"),
+            cli.Get("connection"),
+            cli.Get("roots"),
+            cli.Get("out"),
+            cli.Get("keep-file"),
+            cli.Get("keep-out"),
+            cli.Get("tables-file"),
+            cli.Get("tables-out"),
+            cli.HasFlag("keep-logs"),
+            cli.HasFlag("keep-state"),
+            cli.HasFlag("keep-orphans"),
+            ct);
+    }
+
+    private static async Task<int> RunCleanupIntrospectAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
+    {
+        var introspector = provider.GetRequiredService<IDbSchemaIntrospector>();
+        var classifier = provider.GetRequiredService<ICleanupClassifier>();
+        return await CleanupIntrospectCommand.RunAsync(
+            introspector,
+            classifier,
+            output,
+            cli.Get("site"),
+            cli.Get("connection"),
+            cli.Get("out"),
+            ct);
     }
 
     private static async Task<int> RunRestoreAsync(IServiceProvider provider, AppSettings settings, CliArgs cli, IOutputWriter output, CancellationToken ct)
@@ -663,6 +738,9 @@ internal static class CliEntryPoint
         Console.WriteLine("  creatio-helper-cli lic request [options]                Save license request file from Creatio");
         Console.WriteLine("  creatio-helper-cli restore --list [options]             Show what the last package installation backed up");
         Console.WriteLine("  creatio-helper-cli restore --yes [options]              Roll back to the state before the last package installation");
+        Console.WriteLine("  creatio-helper-cli cleanup-introspect [options]         Read the database schema: tables, references, triggers, identifier anomalies");
+        Console.WriteLine("  creatio-helper-cli cleanup-plan [options]               Build the cleanup plan and the two decision files, change nothing");
+        Console.WriteLine("  creatio-helper-cli cleanup-run [options]                Run the cleanup plan (dry run unless --execute is given)");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --settings <path>            Load AppSettings from JSON (same format as Desktop settings.json)");
@@ -697,6 +775,26 @@ internal static class CliEntryPoint
         Console.WriteLine("  --quiet                      Only print [ERROR] lines");
         Console.WriteLine("  --no-update-check            Do not check whether a newer release exists");
         Console.WriteLine();
+        Console.WriteLine("cleanup options (cleanup-introspect, cleanup-plan, cleanup-run):");
+        Console.WriteLine("  --connection <string>        Connection string of the database to work on");
+        Console.WriteLine("  --site <path>                Read the connection string from the site's ConnectionStrings.config instead");
+        Console.WriteLine("  --out <path>                 Write the introspection, plan or run report to this JSON file");
+        Console.WriteLine("  --roots \"Contact,Account\"    Tables whose rows start the deletion closure (default: Contact, Account)");
+        Console.WriteLine("  --keep-out <path>            Generate the keep file: the records the cleanup must not delete, with the reason each is held by");
+        Console.WriteLine("  --keep-file <path>           Apply that keep file; edit Keep to false to drop a record the resolver wanted to save");
+        Console.WriteLine("  --tables-out <path>          Generate the table file: every table with rows, its class and what the plan would do to it");
+        Console.WriteLine("  --tables-file <path>         Apply that table file; set Action to keep or empty where the plan asks for a decision");
+        Console.WriteLine();
+        Console.WriteLine("cleanup-run options:");
+        Console.WriteLine("  --execute                    Actually delete; without it the run is a dry run that only materializes and verifies");
+        Console.WriteLine("  --remove-journal             Delete the journal tables when the run finishes, leaving no trace of the cleanup in the database");
+        Console.WriteLine("                                    without it the journal stays: it blocks a second concurrent run and records what was done");
+        Console.WriteLine("  --keep-logs                  Do not empty log tables: only rows linked to the deleted records go");
+        Console.WriteLine("  --keep-orphans               Do not collect rows that already pointed at nothing before this run");
+        Console.WriteLine("  --keep-state                 Do not empty process state tables");
+        Console.WriteLine("  --resume                     Continue the run left open by an interrupted process: steps already finished are skipped");
+        Console.WriteLine("  --cancel-open-run            Close a run left open by an interrupted process, so a new run can start");
+        Console.WriteLine();
         Console.WriteLine("lic load options:");
         Console.WriteLine("  --lic-file <path>            Path to the license response file (.lic)");
         Console.WriteLine();
@@ -711,6 +809,9 @@ internal static class CliEntryPoint
         Console.WriteLine("  creatio-helper-cli --site C:\\Site --packages-path C:\\Pkgs");
         Console.WriteLine("  creatio-helper-cli --site C:\\Site --packages-path C:\\Pkgs --quick-install");
         Console.WriteLine("  creatio-helper-cli --iis-site \"Default Web Site\"");
+        Console.WriteLine("  creatio-helper-cli cleanup-plan --site C:\\Site --keep-out keep.json --tables-out tables.json");
+        Console.WriteLine("  creatio-helper-cli cleanup-run --site C:\\Site --keep-file keep.json --tables-file tables.json");
+        Console.WriteLine("  creatio-helper-cli cleanup-run --site C:\\Site --keep-file keep.json --tables-file tables.json --execute");
         Console.WriteLine("  creatio-helper-cli --iis-site \"Default Web Site/creatio\" --packages-path C:\\Pkgs");
         Console.WriteLine("  creatio-helper-cli iis restart --settings .\\deploy.json");
         Console.WriteLine("  creatio-helper-cli lic load --site C:\\Site --lic-file C:\\license.lic");

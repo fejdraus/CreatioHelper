@@ -1,15 +1,17 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using Avalonia.Input.Platform;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using CreatioHelper.Domain.Entities;
+using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Shared.Utils;
 using CreatioHelper.Converters;
 using CreatioHelper.Services;
@@ -44,6 +46,9 @@ namespace CreatioHelper
             LogTextEditor.TextArea.TextView.LineTransformers.Add(
                 new LogLineColorizer()
             );
+            ExecutionLogEditor.TextArea.TextView.LineTransformers.Add(new LogLineColorizer());
+            WarningsEditor.TextArea.TextView.LineTransformers.Add(new LogLineColorizer());
+            RunReportEditor.TextArea.TextView.LineTransformers.Add(new LogLineColorizer());
 
             IisSitesComboBox.ItemFilter = MatchesIisSiteSearch;
             IisSitesComboBox.TextChanged += (_, _) => _browsingAllIisSites = false;
@@ -108,7 +113,15 @@ namespace CreatioHelper
             var operationsService = new OperationsService(writer, orchestrator, workspacePreparer);
             _operationsService = operationsService;
             var iisService = new IisService();
-            _viewModel = new MainWindowViewModel(writer, mediator, operationsService, dialogService, configurationBackupService, statusService, iisManager, iisService, systemServiceManager, redisFactory, workspacePreparer, packageCleaner, metricsService, webConfigEditor, connStringsEditor, moduleCleanup, windowsFeatures, svnCleanup, uiDispatcher, provider.GetRequiredService<IAppSettingsManager>());
+            _viewModel = new MainWindowViewModel(writer, mediator, operationsService, dialogService, configurationBackupService, statusService, iisManager, iisService, systemServiceManager, redisFactory, workspacePreparer, packageCleaner, metricsService, webConfigEditor, connStringsEditor, moduleCleanup, windowsFeatures, svnCleanup, uiDispatcher, provider.GetRequiredService<IAppSettingsManager>(),
+                provider.GetRequiredService<IDbSchemaIntrospector>(),
+                provider.GetRequiredService<ICleanupClassifier>(),
+                provider.GetRequiredService<ICleanupPlanner>(),
+                provider.GetRequiredService<ICleanupKeepResolver>(),
+                provider.GetRequiredService<ICleanupKeepStore>(),
+                provider.GetRequiredService<ICleanupOverrideStore>(),
+                provider.GetRequiredService<ICleanupExecutor>(),
+                provider.GetRequiredService<ICleanupDecisionStore>());
 
             // Monitor for Syncthing configuration changes and create/update SyncthingMonitorService
             _viewModel.PropertyChanged += async (_, args) =>
@@ -121,6 +134,9 @@ namespace CreatioHelper
                 }
             };
             DataContext = _viewModel;
+            BindCleanupEditor(_viewModel.CleanupVm.ExecutionLog, ExecutionLogEditor, () => _viewModel.CleanupVm.ExecutionLogAutoScroll);
+            BindCleanupEditor(_viewModel.CleanupVm.Warnings, WarningsEditor, () => _viewModel.CleanupVm.WarningsAutoScroll);
+            BindCleanupEditor(_viewModel.CleanupVm.RunReport, RunReportEditor, () => _viewModel.CleanupVm.RunReportAutoScroll);
             FileLogService.LogFilePath = LogFilePath;
             FileLogService.Enabled = _viewModel.IsLogToFileEnabled;
             _viewModel.PropertyChanged += (_, args) =>
@@ -238,6 +254,243 @@ namespace CreatioHelper
                 Icon = Icon,
             };
             await warningWindow.ShowDialog(this);
+        }
+
+        private static void BindCleanupEditor(
+            System.Collections.Specialized.INotifyCollectionChanged lines,
+            AvaloniaEdit.TextEditor editor,
+            Func<bool> followEnd)
+        {
+            void Refill()
+            {
+                var text = string.Join(Environment.NewLine, ((System.Collections.IEnumerable)lines).Cast<object>().Select(line => line?.ToString() ?? string.Empty));
+                editor.Text = text;
+                if (followEnd() && text.Length > 0)
+                {
+                    editor.CaretOffset = text.Length;
+                    editor.TextArea.Caret.BringCaretToView();
+                }
+            }
+
+            lines.CollectionChanged += (_, args) =>
+            {
+                void Apply()
+                {
+                    if (args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Add && args.NewItems is not null && editor.Document.TextLength > 0)
+                    {
+                        foreach (var item in args.NewItems)
+                        {
+                            editor.AppendText(Environment.NewLine + (item?.ToString() ?? string.Empty));
+                        }
+
+                        if (followEnd())
+                        {
+                            editor.CaretOffset = editor.Document.TextLength;
+                            editor.TextArea.Caret.BringCaretToView();
+                        }
+
+                        return;
+                    }
+
+                    Refill();
+                }
+
+                if (Dispatcher.UIThread.CheckAccess())
+                {
+                    Apply();
+                }
+                else
+                {
+                    Dispatcher.UIThread.Post(Apply);
+                }
+            };
+        }
+
+        private async void CopyLogSelection_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyEditorAsync(LogTextEditor, false);
+        }
+
+        private async void CopyLogAll_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyEditorAsync(LogTextEditor, true);
+        }
+
+        private void SelectAllLog_Click(object? sender, RoutedEventArgs e)
+        {
+            LogTextEditor.SelectAll();
+            LogTextEditor.Focus();
+        }
+
+        private async void CopyEditorSelection_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyEditorAsync(EditorFromMenu(sender), false);
+        }
+
+        private async void CopyEditorAll_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyEditorAsync(EditorFromMenu(sender), true);
+        }
+
+        private void SelectAllEditor_Click(object? sender, RoutedEventArgs e)
+        {
+            var editor = EditorFromMenu(sender);
+            if (editor is null)
+            {
+                return;
+            }
+
+            editor.SelectAll();
+            editor.Focus();
+        }
+
+        private static AvaloniaEdit.TextEditor? EditorFromMenu(object? sender)
+        {
+            if (sender is not MenuItem menuItem)
+            {
+                return null;
+            }
+
+            var current = menuItem.Parent;
+            while (current is not null)
+            {
+                if (current is ContextMenu menu)
+                {
+                    return menu.PlacementTarget as AvaloniaEdit.TextEditor
+                        ?? (menu.PlacementTarget as Control)?.FindAncestorOfType<AvaloniaEdit.TextEditor>();
+                }
+
+                current = (current as Control)?.Parent;
+            }
+
+            return null;
+        }
+
+        private async Task CopyEditorAsync(AvaloniaEdit.TextEditor? editor, bool everything)
+        {
+            if (editor is null)
+            {
+                return;
+            }
+
+            string text = everything || string.IsNullOrEmpty(editor.SelectedText)
+                ? editor.Text
+                : editor.SelectedText;
+            await PutOnClipboardAsync(text);
+        }
+
+        private async Task PutOnClipboardAsync(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is null)
+            {
+                return;
+            }
+
+            await clipboard.SetTextAsync(text);
+        }
+
+        private async void TextList_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.C || !e.KeyModifiers.HasFlag(KeyModifiers.Control))
+            {
+                return;
+            }
+
+            e.Handled = true;
+            await CopyLinesAsync(sender as ListBox, false);
+        }
+
+        private async void CopyListSelection_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyLinesAsync(ListFromMenu(sender), false);
+        }
+
+        private async void CopyListAll_Click(object? sender, RoutedEventArgs e)
+        {
+            await CopyLinesAsync(ListFromMenu(sender), true);
+        }
+
+        private static ListBox? ListFromMenu(object? sender)
+        {
+            if (sender is not MenuItem menuItem)
+            {
+                return null;
+            }
+
+            var current = menuItem.Parent;
+            while (current is not null)
+            {
+                if (current is ContextMenu menu)
+                {
+                    return menu.PlacementTarget as ListBox
+                        ?? (menu.PlacementTarget as Control)?.FindAncestorOfType<ListBox>();
+                }
+
+                current = (current as Control)?.Parent;
+            }
+
+            return null;
+        }
+
+        private async Task CopyLinesAsync(ListBox? list, bool everything)
+        {
+            if (list is null)
+            {
+                return;
+            }
+
+            var all = list.ItemsSource?.OfType<object>().ToList() ?? new List<object>();
+            List<object> wanted;
+            if (everything || list.SelectedItems is null || list.SelectedItems.Count == 0)
+            {
+                wanted = all;
+            }
+            else
+            {
+                var picked = list.SelectedItems.OfType<object>().ToHashSet();
+                wanted = all.Where(item => picked.Contains(item)).ToList();
+            }
+
+            if (wanted.Count == 0)
+            {
+                return;
+            }
+
+            await PutOnClipboardAsync(string.Join(System.Environment.NewLine, wanted.Select(item => item.ToString() ?? string.Empty)));
+        }
+
+        private async void PickKeepRecords_Click(object? sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null)
+            {
+                return;
+            }
+
+            var cleanup = _viewModel.CleanupVm;
+            string? connectionString = cleanup.TryGetConnectionString();
+            if (connectionString is null)
+            {
+                return;
+            }
+
+            var sources = cleanup.BuildPickerSources();
+            var picker = new KeepPickerViewModel(
+                (App.Services ?? throw new InvalidOperationException("Service provider not initialized")).GetRequiredService<ICleanupKeepResolver>(),
+                connectionString,
+                sources,
+                cleanup.CurrentKeepEntries());
+            var window = new KeepPickerWindow(picker);
+            var picked = await window.ShowDialog<IReadOnlyList<CleanupKeepEntry>?>(this);
+            if (picked is not null)
+            {
+                cleanup.AddPickedRecords(picked);
+            }
         }
 
         private async void AddServer_Click(object? sender, RoutedEventArgs e)

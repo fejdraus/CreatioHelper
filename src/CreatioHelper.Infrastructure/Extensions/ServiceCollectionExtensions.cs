@@ -1,4 +1,4 @@
-using CreatioHelper.Application.Interfaces;
+﻿using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Infrastructure.Services;
 using CreatioHelper.Infrastructure.Services.Configuration;
 using CreatioHelper.Infrastructure.Services.Database;
@@ -26,6 +26,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 
+using CreatioHelper.Infrastructure.Services.Database.Cleanup;
 namespace CreatioHelper.Infrastructure.Extensions;
 
 public static class ServiceCollectionExtensions
@@ -51,6 +52,15 @@ public static class ServiceCollectionExtensions
         services.AddTransient<ICustomDescriptorUpdater, CustomDescriptorUpdater>();
         services.AddTransient<IPackageFlagsResetter, PackageFlagsResetter>();
         services.AddTransient<IModuleCleanupService, ModuleCleanupService>();
+        services.AddTransient<IDbSchemaIntrospector, MsSqlSchemaIntrospector>();
+        services.AddSingleton<ICleanupProfileStore, CleanupProfileStore>();
+        services.AddTransient<ICleanupDecisionStore, MsSqlCleanupDecisionStore>();
+        services.AddTransient<ICleanupClassifier, CleanupClassifier>();
+        services.AddTransient<ICleanupPlanner, CleanupPlanner>();
+        services.AddTransient<ICleanupExecutor, MsSqlCleanupExecutor>();
+        services.AddTransient<ICleanupKeepResolver, MsSqlCleanupKeepResolver>();
+        services.AddTransient<ICleanupKeepStore, CleanupKeepStore>();
+        services.AddTransient<ICleanupOverrideStore, CleanupOverrideStore>();
         if (OperatingSystem.IsWindows())
         {
             services.AddTransient<IWindowsFeaturesService, WindowsFeaturesService>();

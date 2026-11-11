@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -77,6 +77,7 @@ public partial class MainWindowViewModel : ObservableObject
     public ToolsViewModel ToolsVm { get; }
     public ScriptsViewModel ScriptsVm { get; }
     public ConnectionStringsViewModel ConnStrVm { get; }
+    public CleanupViewModel CleanupVm { get; }
 
     public MainWindowViewModel(
         IOutputWriter output,
@@ -98,7 +99,15 @@ public partial class MainWindowViewModel : ObservableObject
         IWindowsFeaturesService windowsFeatures,
         ITerrasoftSvnCleanupService svnCleanup,
         IUIDispatcher uiDispatcher,
-        IAppSettingsManager appSettingsManager)
+        IAppSettingsManager appSettingsManager,
+        IDbSchemaIntrospector schemaIntrospector,
+        ICleanupClassifier cleanupClassifier,
+        ICleanupPlanner cleanupPlanner,
+        ICleanupKeepResolver cleanupKeepResolver,
+        ICleanupKeepStore cleanupKeepStore,
+        ICleanupOverrideStore cleanupOverrideStore,
+        ICleanupExecutor cleanupExecutor,
+        ICleanupDecisionStore cleanupDecisionStore)
     {
         _output = output;
         _uiDispatcher = uiDispatcher;
@@ -106,7 +115,15 @@ public partial class MainWindowViewModel : ObservableObject
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
+        CleanupVm = new CleanupViewModel(schemaIntrospector, cleanupClassifier, cleanupPlanner, cleanupKeepResolver, cleanupKeepStore, cleanupOverrideStore, cleanupExecutor, cleanupDecisionStore, connStringsEditor, output, GetResolvedSitePath);
         ConnStrVm.ConfigSaved += (_, _) => RefreshDataStores();
+        CleanupVm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(CleanupViewModel.IsBusy))
+            {
+                OnPropertyChanged(nameof(CanUseSiteTabs));
+            }
+        };
         _metricsService = metricsService;
         _mediator = mediator;
         _appSettingsManager = appSettingsManager;
@@ -437,6 +454,8 @@ public partial class MainWindowViewModel : ObservableObject
 
     public bool AreSiteOperationsEnabled => AreControlsEnabled && HasResolvedSite;
 
+    public bool CanUseSiteTabs => AreSiteOperationsEnabled && !CleanupVm.IsBusy;
+
     [RelayCommand]
     private void OpenSiteUrl()
     {
@@ -495,6 +514,7 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(IsIisSiteTextValid));
         OnPropertyChanged(nameof(HasResolvedSite));
         OnPropertyChanged(nameof(AreSiteOperationsEnabled));
+        OnPropertyChanged(nameof(CanUseSiteTabs));
     }
 
     public string SyncModeButtonText
@@ -1107,6 +1127,8 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnPackagesToDeleteAfterChanged(string? value) => SaveServerSettings();
     partial void OnSitePathChanged(string? value)
     {
+        _ = CleanupVm.ShowOpenRunAsync();
+        _ = CleanupVm.ShowStoredDecisionsAsync();
         RefreshSiteOperationsAvailability();
         SaveServerSettings();
         RefreshFileDesignMode();
@@ -1121,6 +1143,7 @@ public partial class MainWindowViewModel : ObservableObject
     }
     partial void OnSelectedIisSiteChanged(IisSiteInfo? value)
     {
+        _ = CleanupVm.ShowStoredDecisionsAsync();
         OnPropertyChanged(nameof(SelectedIisSiteVersion));
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanRestartLocalIis));

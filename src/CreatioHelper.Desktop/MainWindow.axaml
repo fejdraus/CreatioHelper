@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui"
+﻿<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:CreatioHelper.ViewModels"
         xmlns:domain="clr-namespace:CreatioHelper.Domain.Entities;assembly=CreatioHelper.Domain"
@@ -49,7 +49,7 @@
 
     <Grid ColumnDefinitions="*,Auto">
         <TabControl x:Name="MainTabControl" Grid.Column="0">
-            <TabItem Header="Deployment">
+            <TabItem Header="Deployment" IsEnabled="{Binding !CleanupVm.IsBusy}">
                 <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,*,Auto" Margin="5">
                     <Grid Grid.Row="0" Margin="0,0,0,5" VerticalAlignment="Center">
                 <Grid.ColumnDefinitions>
@@ -155,7 +155,7 @@
                                  ItemsSource="{Binding IisSites}"
                                  SelectedItem="{Binding SelectedIisSite, Mode=TwoWay}"
                                  Text="{Binding IisSiteText, Mode=OneWayToSource}"
-                                 ValueMemberBinding="{Binding Name}"
+                                 ValueMemberBinding="{ReflectionBinding Name}"
                                  MinimumPrefixLength="0"
                                  IsTextCompletionEnabled="False"
                                  PlaceholderText="Select or type to search by name, path or pool"
@@ -403,7 +403,15 @@
                     IsReadOnly="True"
                     WordWrap="{Binding IsWrapTextEnabled}"
                     HorizontalScrollBarVisibility="{Binding IsWrapTextEnabled, Converter={StaticResource BoolToScrollBarVisibilityConverter}}"
-                    VerticalScrollBarVisibility="Auto"/>
+                    VerticalScrollBarVisibility="Auto">
+                    <avalonEdit:TextEditor.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Copy" Click="CopyLogSelection_Click"/>
+                            <MenuItem Header="Copy everything" Click="CopyLogAll_Click"/>
+                            <MenuItem Header="Select all" Click="SelectAllLog_Click"/>
+                        </ContextMenu>
+                    </avalonEdit:TextEditor.ContextMenu>
+                </avalonEdit:TextEditor>
             </Border>
 
             <Grid Grid.Row="8" ColumnDefinitions="*,Auto" Margin="0,3,0,0">
@@ -469,7 +477,248 @@
             </Grid>
                 </Grid>
             </TabItem>
-            <TabItem Header="Tools" IsEnabled="{Binding AreSiteOperationsEnabled}">
+            <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}">
+                <Grid Margin="16,12" RowDefinitions="Auto,*" DataContext="{Binding CleanupVm}">
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
+                        <Button Content="Build plan" Command="{Binding BuildPlanCommand}" IsEnabled="{Binding !IsBusy}"/>
+                        <Button Content="Save decisions" Command="{Binding SaveDecisionsCommand}" IsEnabled="{Binding CanSaveDecisions}"/>
+
+                        <Button Content="Run cleanup" Command="{Binding RunCleanupCommand}" IsEnabled="{Binding CanRunCleanup}"/>
+                        <Button Content="Stop" Command="{Binding RunCleanupCancelCommand}" IsVisible="{Binding IsRunning}"/>
+                        <CheckBox Content="I understand the cleanup deletes rows for good" IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>
+                        <CheckBox Content="only tables that wait for a decision or that you decided" IsChecked="{Binding ShowOnlyUndecided, Mode=TwoWay}" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Grid Grid.Row="1" Margin="0,8,0,0" RowDefinitions="Auto,*">
+                    <StackPanel Grid.Row="0" Margin="0,0,0,8" Spacing="4">
+                        <ProgressBar Minimum="0" Maximum="100" Height="16" ShowProgressText="True"
+                                     Value="{Binding RunProgress}" IsVisible="{Binding HasOpenRun}"/>
+                        <TextBlock FontSize="12" Opacity="0.8" TextWrapping="Wrap"
+                                   Text="{Binding RunStateText}" IsVisible="{Binding HasOpenRun}"/>
+                        <ProgressBar Minimum="0" Maximum="100" Height="16" ShowProgressText="True"
+                                     Value="{Binding BuildProgress}" IsVisible="{Binding IsBuilding}"/>
+                    </StackPanel>
+                    <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
+                        <TabItem Header="Sections">
+                            <Grid RowDefinitions="Auto,*">
+                                <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,*">
+                                    <TextBox Grid.Column="0" Width="200" PlaceholderText="search sections"
+                                             Text="{Binding SectionFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
+                                    <CheckBox Grid.Column="1" Margin="8,0" Content="only sections that hold rows"
+                                              IsChecked="{Binding ShowOnlySectionsWithRows, Mode=TwoWay}" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="2" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
+                                               Text="Sections come from SysModule. A ticked section loses its data: it becomes a root of the plan, or it is already reached through links. Untick a section the plan reaches and it is kept whole instead. Build the plan again after each change."/>
+                                </Grid>
+                                <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                    <DataGrid ItemsSource="{Binding VisibleSectionRows}" SelectedItem="{Binding SelectedSection, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                    <DataGrid.Columns>
+                                    <DataGridTemplateColumn Header="Delete data" Width="100">
+                                    <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                    <CheckBox IsChecked="{Binding DeleteData, Mode=TwoWay}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                    </DataTemplate>
+                                    </DataGridTemplateColumn.CellTemplate>
+                                    </DataGridTemplateColumn>
+                                    <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="220"/>
+                                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="90"/>
+                                    <DataGridTextColumn Header="Shown as" Binding="{Binding Captions}" IsReadOnly="True" Width="240"/>
+                                    <DataGridTextColumn Header="Marks" Binding="{Binding Marks}" IsReadOnly="True" Width="160"/>
+                                    <DataGridTextColumn Header="In this plan" Binding="{Binding Reach}" IsReadOnly="True" Width="*"/>
+                                    </DataGrid.Columns>
+                                    </DataGrid>
+                                </Border>
+                            </Grid>
+                        </TabItem>
+                        <TabItem Header="Records to keep">
+                          <Grid RowDefinitions="Auto,Auto,*">
+                            <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,*">
+                                <Button Grid.Column="0" Content="Pick records to keep..." Click="PickKeepRecords_Click" IsEnabled="{Binding !IsBusy}"/>
+                                <TextBox Grid.Column="1" Margin="8,0" Width="200" PlaceholderText="search this list"
+                                         Text="{Binding KeepFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
+                                <Button Grid.Column="2" Margin="0,0,8,0" Content="Remove all found"
+                                        Command="{Binding RemoveFoundKeepRowsCommand}" IsEnabled="{Binding !IsBusy}"/>
+                                <TextBlock Grid.Column="3" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
+                                           Text="Opens one tab per section whose data the plan deletes: search it, tick the records that must survive, and add them all at once."/>
+                            </Grid>
+                            <Border Grid.Row="2" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                <DataGrid ItemsSource="{Binding VisibleKeepRows}" SelectedItem="{Binding SelectedKeepRow, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                <DataGrid.Columns>
+                                <DataGridTextColumn Header="Object" Binding="{Binding Table}" IsReadOnly="True" Width="140"/>
+                                <DataGridTextColumn Header="Record" Binding="{Binding Name}" IsReadOnly="True" Width="220"/>
+                                <DataGridTextColumn Header="Held by" Binding="{Binding Reason}" IsReadOnly="True" Width="*"/>
+                                <DataGridTemplateColumn Header="Decision" Width="190">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).KeepChoices}"
+                                SelectedItem="{Binding Decision, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="" Width="44">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <Button Width="28" Height="28" Padding="0"
+                                HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Background="Transparent" BorderThickness="0"
+                                IsVisible="{Binding CanRemove}"
+                                ToolTip.Tip="Remove this record from the keep list"
+                                Command="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).RemoveKeepRowCommand}"
+                                CommandParameter="{Binding}">
+                                <PathIcon Width="13" Height="13"
+                                Data="M6 2.75A.75.75 0 0 1 6.75 2h2.5a.75.75 0 0 1 .75.75V3.5h3.25a.75.75 0 0 1 0 1.5h-.52l-.82 8.2A2.25 2.25 0 0 1 9.67 15.2H6.33a2.25 2.25 0 0 1-2.24-2L3.27 5h-.52a.75.75 0 0 1 0-1.5H6v-.75zM4.78 5l.8 8.05a.75.75 0 0 0 .75.65h3.34a.75.75 0 0 0 .75-.65L11.22 5H4.78zM7 6.75a.75.75 0 0 1 .75.75v4a.75.75 0 0 1-1.5 0v-4A.75.75 0 0 1 7 6.75zm2 0a.75.75 0 0 1 .75.75v4a.75.75 0 0 1-1.5 0v-4A.75.75 0 0 1 9 6.75z"/>
+                                </Button>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                </DataGrid.Columns>
+                                </DataGrid>
+                            </Border>
+                          </Grid>
+                        </TabItem>
+                        <TabItem Header="Tables">
+                          <Grid RowDefinitions="Auto,*">
+                            <TextBox Grid.Row="0" Width="220" HorizontalAlignment="Left" Margin="0,0,0,6"
+                                     PlaceholderText="search tables" Text="{Binding TableFilter, Mode=TwoWay}"/>
+                            <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                <DataGrid ItemsSource="{Binding VisibleTableRows}" IsEnabled="{Binding IsIdle}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                <DataGrid.Columns>
+                                <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="240"/>
+                                <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="90"/>
+                                <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" IsReadOnly="True" Width="70"/>
+                                <DataGridTextColumn Header="Class" Binding="{Binding TableClass}" IsReadOnly="True" Width="100"/>
+                                <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" IsReadOnly="True" Width="180"/>
+                                <DataGridTextColumn Header="Plan" Binding="{Binding PlannedAction}" IsReadOnly="True" Width="*"/>
+                                <DataGridTemplateColumn Header="Decision" Width="120">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).TableChoices}"
+                                SelectedItem="{Binding Decision, Mode=TwoWay}" HorizontalAlignment="Stretch"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                </DataGrid.Columns>
+                                </DataGrid>
+                            </Border>
+                          </Grid>
+                        </TabItem>
+                        <TabItem Header="Warnings">
+                          <Grid RowDefinitions="Auto,*">
+                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,5">
+                                <CheckBox Content="Auto Scroll"
+                                          IsChecked="{Binding WarningsAutoScroll, Mode=TwoWay}"
+                                          VerticalAlignment="Center"/>
+                                <CheckBox Content="Wrap Text"
+                                          IsChecked="{Binding WarningsWrap, Mode=TwoWay}"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                                <CheckBox Content="Log To File"
+                                          IsChecked="{Binding SaveWarningsToFile, Mode=TwoWay}"
+                                          ToolTip.Tip="Writes this window to cleanup-warnings.txt next to the application"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                            </StackPanel>
+                            <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                <avalonEdit:TextEditor
+                                    x:Name="WarningsEditor"
+                                    Background="{DynamicResource TextEditorBackgroundBrush}"
+                                    Foreground="{DynamicResource TextEditorForegroundBrush}"
+                                    FontFamily="Cascadia Code,Consolas,Monospace"
+                                    FontSize="12"
+                                    IsReadOnly="True"
+                                    WordWrap="{Binding WarningsWrap}"
+                                    HorizontalScrollBarVisibility="{Binding WarningsWrap, Converter={StaticResource BoolToScrollBarVisibilityConverter}}"
+                                    VerticalScrollBarVisibility="Auto">
+                                    <avalonEdit:TextEditor.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="Copy" Click="CopyEditorSelection_Click"/>
+                                            <MenuItem Header="Copy everything" Click="CopyEditorAll_Click"/>
+                                            <MenuItem Header="Select all" Click="SelectAllEditor_Click"/>
+                                        </ContextMenu>
+                                    </avalonEdit:TextEditor.ContextMenu>
+                                </avalonEdit:TextEditor>
+                            </Border>
+                          </Grid>
+                        </TabItem>
+                        <TabItem Header="Execution log">
+                          <Grid RowDefinitions="Auto,*">
+                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,5">
+                                <CheckBox Content="Auto Scroll"
+                                          IsChecked="{Binding ExecutionLogAutoScroll, Mode=TwoWay}"
+                                          VerticalAlignment="Center"/>
+                                <CheckBox Content="Wrap Text"
+                                          IsChecked="{Binding ExecutionLogWrap, Mode=TwoWay}"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                                <CheckBox Content="Log To File"
+                                          IsChecked="{Binding SaveExecutionLogToFile, Mode=TwoWay}"
+                                          ToolTip.Tip="Writes this window to cleanup-log.txt next to the application"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                            </StackPanel>
+                            <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                <avalonEdit:TextEditor
+                                    x:Name="ExecutionLogEditor"
+                                    Background="{DynamicResource TextEditorBackgroundBrush}"
+                                    Foreground="{DynamicResource TextEditorForegroundBrush}"
+                                    FontFamily="Cascadia Code,Consolas,Monospace"
+                                    FontSize="12"
+                                    IsReadOnly="True"
+                                    WordWrap="{Binding ExecutionLogWrap}"
+                                    HorizontalScrollBarVisibility="{Binding ExecutionLogWrap, Converter={StaticResource BoolToScrollBarVisibilityConverter}}"
+                                    VerticalScrollBarVisibility="Auto">
+                                    <avalonEdit:TextEditor.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="Copy" Click="CopyEditorSelection_Click"/>
+                                            <MenuItem Header="Copy everything" Click="CopyEditorAll_Click"/>
+                                            <MenuItem Header="Select all" Click="SelectAllEditor_Click"/>
+                                        </ContextMenu>
+                                    </avalonEdit:TextEditor.ContextMenu>
+                                </avalonEdit:TextEditor>
+                            </Border>
+                          </Grid>
+                        </TabItem>
+                        <TabItem Header="Run report">
+                          <Grid RowDefinitions="Auto,*">
+                            <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,5">
+                                <CheckBox Content="Auto Scroll"
+                                          IsChecked="{Binding RunReportAutoScroll, Mode=TwoWay}"
+                                          VerticalAlignment="Center"/>
+                                <CheckBox Content="Wrap Text"
+                                          IsChecked="{Binding RunReportWrap, Mode=TwoWay}"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                                <CheckBox Content="Log To File"
+                                          IsChecked="{Binding SaveRunReportToFile, Mode=TwoWay}"
+                                          ToolTip.Tip="Writes this window to cleanup-report.txt next to the application"
+                                          VerticalAlignment="Center"
+                                          Margin="10,0,0,0"/>
+                            </StackPanel>
+                            <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
+                                <avalonEdit:TextEditor
+                                    x:Name="RunReportEditor"
+                                    Background="{DynamicResource TextEditorBackgroundBrush}"
+                                    Foreground="{DynamicResource TextEditorForegroundBrush}"
+                                    FontFamily="Cascadia Code,Consolas,Monospace"
+                                    FontSize="12"
+                                    IsReadOnly="True"
+                                    WordWrap="{Binding RunReportWrap}"
+                                    HorizontalScrollBarVisibility="{Binding RunReportWrap, Converter={StaticResource BoolToScrollBarVisibilityConverter}}"
+                                    VerticalScrollBarVisibility="Auto">
+                                    <avalonEdit:TextEditor.ContextMenu>
+                                        <ContextMenu>
+                                            <MenuItem Header="Copy" Click="CopyEditorSelection_Click"/>
+                                            <MenuItem Header="Copy everything" Click="CopyEditorAll_Click"/>
+                                            <MenuItem Header="Select all" Click="SelectAllEditor_Click"/>
+                                        </ContextMenu>
+                                    </avalonEdit:TextEditor.ContextMenu>
+                                </avalonEdit:TextEditor>
+                            </Border>
+                          </Grid>
+                        </TabItem>
+                    </TabControl>
+                    </Grid>
+                </Grid>
+            </TabItem>
+            <TabItem Header="Tools" IsEnabled="{Binding CanUseSiteTabs}">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel Margin="16,12" Spacing="12" DataContext="{Binding ScriptsVm}">
                         <Border IsVisible="{x:Static converters:PlatformInfo.IsWindows}"
@@ -835,7 +1084,7 @@
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
-            <TabItem Header="Statistics" IsEnabled="{Binding AreSiteOperationsEnabled}">
+            <TabItem Header="Statistics" IsEnabled="{Binding CanUseSiteTabs}">
                 <Grid RowDefinitions="Auto,Auto,Auto">
                     <TextBlock Grid.Row="0"
                                Text="{Binding TotalDurationText}"

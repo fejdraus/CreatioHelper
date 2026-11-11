@@ -1,0 +1,187 @@
+{
+  "Product": "sales enterprise & marketing & customer center",
+  "Version": "8.1",
+  "Description": "decisions for tables that ship with the product, verified against the box database of 8.1.5",
+  "Entries": [
+    {
+      "Table": "ActivitySyncSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "CompilationHistory",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "ContactSyncSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "LDAPUserInLDAPGroup",
+      "Action": "Empty",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "MailboxSyncSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "MultiDeleteQueue",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "OAuthAppScope",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "OAuthApplications",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "OAuthTokenStorage",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "PushNotificationToken",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "QuickAddMenuItem",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysAdminOperationGrantee",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysAdminUnit",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysAdminUnitInRole",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysAdminUnitInWorkplace",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysApproval",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysCulture",
+      "Action": "Keep",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysDashboard",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysDcmSchemaInSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysDcmSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysEntityCommonPrcEl",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysEntityPrcStartEvent",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysFuncRoleInOrgRole",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysImage",
+      "Action": "Keep",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysLicUser",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysLocalizableValueTmp",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysMsgUserSettings",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysOneRecord",
+      "Action": "Keep",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysPrcEntityHistory",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysPrcFlowSchema",
+      "Action": "Keep",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysPrcParameterPath",
+      "Action": "Keep",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysProcessElementData",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysProfileData",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysSchemaFavorite",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysSettingsValue",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    },
+    {
+      "Table": "SysUserInRole",
+      "Action": "Clean",
+      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    }
+  ]
+}
