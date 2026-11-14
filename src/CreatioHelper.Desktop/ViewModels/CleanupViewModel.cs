@@ -10,6 +10,7 @@ using CommunityToolkit.Mvvm.Input;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
+using CreatioHelper.Services;
 using CreatioHelper.Shared.Interfaces;
 
 namespace CreatioHelper.ViewModels;
@@ -24,7 +25,9 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly ICleanupOverrideStore _overrideStore;
     private readonly ICleanupExecutor _executor;
     private readonly ICleanupDecisionStore _decisions;
+    private readonly ICleanupSettingsProfileStore _settingsProfiles;
     private readonly IConnectionStringsEditor _connectionStrings;
+    private readonly IDialogService _dialogs;
     private readonly IOutputWriter _output;
     private readonly Func<string?> _resolveSitePath;
 
@@ -34,8 +37,14 @@ public sealed partial class CleanupViewModel : ObservableObject
     private CleanupProfile? _profile;
     private string _savedSignature = string.Empty;
     private bool _rootsChosenByOwner;
+    private bool _syncingSections;
     private readonly HashSet<string> _keptBySection = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<CleanupKeepEntry> _manualKeeps = new();
+    private readonly Dictionary<string, Guid> _repointTargets = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _declaredLogs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ObservableCollection<CleanupLogTableRow> _visibleLogTables = new();
+
+    private readonly Dictionary<string, bool> _keepDataChoice = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _storedRoots = new();
     private int _lastTracedStep;
     public static string ExecutionLogPath { get; } = "cleanup-log.txt";
@@ -43,15 +52,16 @@ public sealed partial class CleanupViewModel : ObservableObject
     public static string WarningsLogPath { get; } = "cleanup-warnings.txt";
 
     public static string RunReportLogPath { get; } = "cleanup-report.txt";
-    private List<CleanupTableRow> _visibleTables = new();
+    private readonly ObservableCollection<CleanupTableRow> _visibleTables = new();
     private bool _tablesStale;
     private bool _sectionsStale;
     private bool _keepsStale;
-    private List<CleanupSectionRow> _visibleSections = new();
+    private readonly ObservableCollection<CleanupSectionRow> _visibleSections = new();
     private readonly ObservableCollection<CleanupKeepRow> _visibleKeeps = new();
+    private const string AccountTable = "Account";
     private readonly HashSet<string> _droppedKeeps = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _releasedNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CleanupOverrideAction> _savedOverrides = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly string[] DefaultRoots = { "Contact", "Account" };
     private static readonly string[] ForeignConnectionKeys = { "Port", "Host", "Username", "Database", "SSL Mode", "Pooling Mode" };
 
     [ObservableProperty]
@@ -60,6 +70,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     [NotifyPropertyChangedFor(nameof(CanSaveDecisions))]
+    [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
     [NotifyPropertyChangedFor(nameof(IsIdle))]
     private bool _isBusy;
 
@@ -94,6 +105,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     private int _selectedTabIndex;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
     private bool _isRunning;
 
     [ObservableProperty]
@@ -127,6 +140,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     private bool _saveRunReportToFile;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
     private bool _isBuilding;
 
     [ObservableProperty]
@@ -140,22 +155,72 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
     private bool _planMatchesDecisions;
 
     [ObservableProperty]
     private string _runStateText = string.Empty;
 
     [ObservableProperty]
+    private bool _isPreparing;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
     private double _buildProgress;
 
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
     private double _runProgress;
 
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     private bool _confirmExecute;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
+    private bool _planWaitsForRepointTargets;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
+    private bool _planHasSteps;
+
+    [ObservableProperty]
+    private bool _planWasBuilt;
+
+    [ObservableProperty]
+    private bool _emptyLogTables;
+
+    [ObservableProperty]
+    private bool _emptyProcessState;
+
+    partial void OnEmptyLogTablesChanged(bool value)
+    {
+        MarkDecisionsChanged();
+        Report(value
+            ? "journals are emptied whole by the plan"
+            : "journals are left alone: no step empties them, they can still lose rows linked to deleted records");
+    }
+
+    partial void OnEmptyProcessStateChanged(bool value)
+    {
+        MarkDecisionsChanged();
+        Report(value
+            ? "the state of process instances is emptied whole by the plan"
+            : "the state of process instances is left alone: no step empties it, unfinished processes stay as they are");
+    }
+
+    [ObservableProperty]
+    private bool _collectOrphans;
+
+    partial void OnCollectOrphansChanged(bool value)
+    {
+        MarkDecisionsChanged();
+        Report(value
+            ? "orphan rows are collected: rows whose parent no longer exists are deleted, their dangling references cleared and their author moved to the chosen target"
+            : "orphan rows are left alone: references that were already broken before this cleanup stay as they are");
+    }
 
     [ObservableProperty]
     private CleanupSectionRow? _selectedSection;
@@ -175,6 +240,10 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public ObservableCollection<string> ExecutionLog { get; } = new();
 
+    public bool ShowProgressBar => IsBuilding || IsRunning;
+
+    public double ProgressValue => IsBuilding ? BuildProgress : RunProgress;
+
     public IReadOnlyList<string> KeepChoices { get; } = new[] { "keep with its data", "keep, drop its data" };
 
     public IReadOnlyList<string> TableChoices { get; } = new[] { "auto", "keep", "empty", "clean" };
@@ -188,7 +257,9 @@ public sealed partial class CleanupViewModel : ObservableObject
         ICleanupOverrideStore overrideStore,
         ICleanupExecutor executor,
         ICleanupDecisionStore decisions,
+        ICleanupSettingsProfileStore settingsProfiles,
         IConnectionStringsEditor connectionStrings,
+        IDialogService dialogs,
         IOutputWriter output,
         Func<string?> resolveSitePath)
     {
@@ -200,7 +271,9 @@ public sealed partial class CleanupViewModel : ObservableObject
         _overrideStore = overrideStore;
         _executor = executor;
         _decisions = decisions;
+        _settingsProfiles = settingsProfiles;
         _connectionStrings = connectionStrings;
+        _dialogs = dialogs;
         _output = output;
         _resolveSitePath = resolveSitePath;
         WatchCollectionForFile(Warnings, WarningsLogPath, () => SaveWarningsToFile, () => SaveWarningsToFile = false);
@@ -210,23 +283,187 @@ public sealed partial class CleanupViewModel : ObservableObject
     private void Report(string message)
     {
         _output.WriteLine("[cleanup] " + message);
+        string line = $"{DateTime.Now:HH:mm:ss}  {message}";
+        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())
+        {
+            AddExecutionLine(line);
+            return;
+        }
+
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => AddExecutionLine(line));
     }
 
-    public IReadOnlyList<CleanupTableRow> VisibleTableRows => _visibleTables;
+    private void AddExecutionLine(string line)
+    {
+        ExecutionLog.Add(line);
+        WriteExecutionLogLine(line);
+    }
+
+    public ObservableCollection<CleanupTableRow> VisibleTableRows => _visibleTables;
+
+    public ObservableCollection<CleanupLogTableRow> LogTableRows { get; } = new();
+
+    [ObservableProperty]
+    private string _logTableFilter = string.Empty;
+
+    partial void OnLogTableFilterChanged(string value)
+    {
+        RefreshVisibleLogTables();
+    }
+
+    public ObservableCollection<CleanupLogTableRow> VisibleLogTableRows => _visibleLogTables;
+
+    private void RefreshVisibleLogTables()
+    {
+        var wanted = LogTableRows.Where(row => Matches(LogTableFilter, row.Table, row.Rule)).ToList();
+        _visibleLogTables.Clear();
+        foreach (var row in wanted)
+        {
+            _visibleLogTables.Add(row);
+        }
+    }
+
+    public IReadOnlyList<CleanupTableInfo> TablesOutsideLogList()
+    {
+        if (_introspection is null)
+        {
+            return new List<CleanupTableInfo>();
+        }
+
+        var listed = new HashSet<string>(LogTableRows.Select(row => row.Table), StringComparer.OrdinalIgnoreCase);
+        return _introspection.Tables
+            .Where(table => !listed.Contains(table.Name))
+            .OrderByDescending(table => table.Rows)
+            .ToList();
+    }
+
+    public string RuleOf(string table)
+    {
+        var found = _classes?.FirstOrDefault(entry => string.Equals(entry.Table, table, StringComparison.OrdinalIgnoreCase));
+        return found is null ? string.Empty : found.Rule;
+    }
+
+    public string ClassOf(string table)
+    {
+        var found = _classes?.FirstOrDefault(entry => string.Equals(entry.Table, table, StringComparison.OrdinalIgnoreCase));
+        return found is null ? "Unknown" : found.Class.ToString();
+    }
+
+    public void DeclareLogTables(IReadOnlyList<string> tables)
+    {
+        int added = 0;
+        foreach (var table in tables)
+        {
+            if (LogTableRows.Any(row => string.Equals(row.Table, table, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            _declaredLogs.Add(table);
+            var info = _introspection?.Tables.FirstOrDefault(entry => string.Equals(entry.Name, table, StringComparison.OrdinalIgnoreCase));
+            AddLogTableRow(new CleanupLogTableRow(
+                table,
+                info?.Rows ?? 0,
+                Math.Round(info?.SizeMb ?? 0, 1),
+                "added by the owner",
+                true));
+            added++;
+        }
+
+        if (added == 0)
+        {
+            return;
+        }
+
+        RefreshVisibleLogTables();
+        MarkDecisionsChanged();
+        Report($"{added} table(s) are treated as journals: they are emptied whole when journals are emptied");
+    }
+
+    [RelayCommand]
+    private void DropLogTable(CleanupLogTableRow? row)
+    {
+        if (row is null || !row.AddedByOwner)
+        {
+            return;
+        }
+
+        _declaredLogs.Remove(row.Table);
+        row.PropertyChanged -= OnLogTableRowChanged;
+        LogTableRows.Remove(row);
+        RefreshVisibleLogTables();
+        MarkDecisionsChanged();
+        Report($"{row.Table} is no longer treated as a journal");
+    }
+
+    private void AddLogTableRow(CleanupLogTableRow row)
+    {
+        row.Keep = _savedOverrides.TryGetValue(row.Table, out var decided) && decided == CleanupOverrideAction.Keep;
+        row.PropertyChanged += OnLogTableRowChanged;
+        LogTableRows.Add(row);
+    }
+
+    private void ClearLogTableRows()
+    {
+        foreach (var row in LogTableRows)
+        {
+            row.PropertyChanged -= OnLogTableRowChanged;
+        }
+
+        LogTableRows.Clear();
+    }
+
+    private void OnLogTableRowChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+    {
+        if (args.PropertyName != nameof(CleanupLogTableRow.Keep) || sender is not CleanupLogTableRow row)
+        {
+            return;
+        }
+
+        bool known = _savedOverrides.TryGetValue(row.Table, out var stored);
+        if (row.Keep)
+        {
+            if (known && stored == CleanupOverrideAction.Keep)
+            {
+                return;
+            }
+
+            _savedOverrides[row.Table] = CleanupOverrideAction.Keep;
+        }
+        else
+        {
+            if (!known || stored != CleanupOverrideAction.Keep)
+            {
+                return;
+            }
+
+            _savedOverrides.Remove(row.Table);
+        }
+
+        var tableRow = TableRows.FirstOrDefault(entry => string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
+        if (tableRow is not null)
+        {
+            tableRow.Decision = row.Keep ? "keep" : "auto";
+        }
+
+        MarkDecisionsChanged();
+    }
 
     public bool IsIdle => !IsBusy;
 
-    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions;
+    public bool CanBuildPlan => !IsBusy;
+
+    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps;
 
     public bool CanSaveDecisions => !IsSaving && !IsBusy && HasUnsavedDecisions;
 
-    public IReadOnlyList<CleanupSectionRow> VisibleSectionRows => _visibleSections;
+    public ObservableCollection<CleanupSectionRow> VisibleSectionRows => _visibleSections;
 
     public ObservableCollection<CleanupKeepRow> VisibleKeepRows => _visibleKeeps;
 
     private const int SectionsTab = 0;
     private const int KeepTab = 1;
-    private const int TablesTab = 2;
+    private const int TablesTab = 3;
 
     partial void OnSelectedTabIndexChanged(int value)
     {
@@ -297,7 +534,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         _tablesStale = false;
         var wanted = (ShowOnlyUndecided && string.IsNullOrWhiteSpace(TableFilter)
-                ? TableRows.Where(r => r.NeedsDecision || r.Decision != "auto")
+                ? TableRows.Where(r => r.NeedsDecision || r.Planned || r.Decision != "auto")
                 : TableRows)
             .Where(r => Matches(TableFilter, r.Table, r.TableClass, r.Rule, r.PlannedAction))
             .ToList();
@@ -306,8 +543,11 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        _visibleTables = wanted;
-        OnPropertyChanged(nameof(VisibleTableRows));
+        _visibleTables.Clear();
+        foreach (var row in wanted)
+        {
+            _visibleTables.Add(row);
+        }
     }
 
     private void RefreshVisibleSections()
@@ -329,8 +569,11 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        _visibleSections = wanted;
-        OnPropertyChanged(nameof(VisibleSectionRows));
+        _visibleSections.Clear();
+        foreach (var row in wanted)
+        {
+            _visibleSections.Add(row);
+        }
     }
 
     private void RefreshVisibleKeeps()
@@ -362,6 +605,35 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        if (sender is CleanupTableRow changed)
+        {
+            bool reads = TryReadDecision(changed.Decision, out var decided);
+            bool known = _savedOverrides.TryGetValue(changed.Table, out var stored);
+            if (reads && known && stored == decided)
+            {
+                return;
+            }
+
+            if (!reads && !known)
+            {
+                return;
+            }
+
+            if (reads)
+            {
+                _savedOverrides[changed.Table] = decided;
+            }
+            else
+            {
+                _savedOverrides.Remove(changed.Table);
+            }
+
+            if (!_syncingSections)
+            {
+                SyncSectionKeep(changed.Table, string.Equals(changed.Decision, "keep", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+
         MarkDecisionsChanged();
         Avalonia.Threading.Dispatcher.UIThread.Post(
             () => OnPropertyChanged(nameof(VisibleTableRows)),
@@ -372,13 +644,80 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         row.PropertyChanged += OnKeepRowChanged;
         KeepRows.Add(row);
+        row.CanRemove = Removable(row);
+        RefreshKeepRemoval(row);
     }
 
     private void DropKeepRow(CleanupKeepRow row)
     {
+        _releasedNames[row.Table + "|" + row.Id] = row.Name;
         row.PropertyChanged -= OnKeepRowChanged;
         KeepRows.Remove(row);
         _visibleKeeps.Remove(row);
+        RefreshKeepRemoval(row);
+    }
+
+    private void LoadRepointTargets(IReadOnlyList<CleanupKeepEntry> stored)
+    {
+        _repointTargets.Clear();
+        foreach (var entry in stored.Where(record => record.RepointTarget))
+        {
+            _repointTargets[entry.Table] = entry.Id;
+        }
+    }
+
+    private void ApplyRepointTarget(CleanupKeepRow changed)
+    {
+        if (!changed.IsRepointTarget)
+        {
+            if (_repointTargets.TryGetValue(changed.Table, out var current) && current == changed.Id)
+            {
+                _repointTargets.Remove(changed.Table);
+            }
+
+            changed.CanRemove = Removable(changed);
+            return;
+        }
+
+        _repointTargets[changed.Table] = changed.Id;
+        foreach (var row in KeepRows)
+        {
+            if (row != changed && row.IsRepointTarget && string.Equals(row.Table, changed.Table, StringComparison.OrdinalIgnoreCase))
+            {
+                row.IsRepointTarget = false;
+            }
+        }
+
+        changed.CanRemove = Removable(changed);
+    }
+
+    private static bool HeldByConfiguration(CleanupKeepRow row)
+    {
+        return row.Reason.Contains("system setting", StringComparison.OrdinalIgnoreCase)
+            || row.Reason.Contains("configuration table", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private bool Removable(CleanupKeepRow row)
+    {
+        if (row.Mandatory || row.IsRepointTarget)
+        {
+            return false;
+        }
+
+        return !IsLastAccount(row);
+    }
+
+    private void RefreshKeepRemoval(CleanupKeepRow changed)
+    {
+        if (!string.Equals(changed.Table, AccountTable, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        foreach (var entry in KeepRows.Where(row => string.Equals(row.Table, AccountTable, StringComparison.OrdinalIgnoreCase)))
+        {
+            entry.CanRemove = Removable(entry);
+        }
     }
 
     private void ClearKeepRows()
@@ -409,22 +748,366 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private void OnKeepRowChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
+        if (args.PropertyName == nameof(CleanupKeepRow.IsRepointTarget))
+        {
+            if (sender is CleanupKeepRow target)
+            {
+                ApplyRepointTarget(target);
+            }
+
+            MarkDecisionsChanged();
+            return;
+        }
+
         if (args.PropertyName != nameof(CleanupKeepRow.Decision))
         {
             return;
         }
 
+        if (sender is CleanupKeepRow row)
+        {
+            _keepDataChoice[KeepKey(row.Table, row.Id)] = row.Decision != "keep, drop its data";
+        }
+
         MarkDecisionsChanged();
+    }
+
+    private static string KeepKey(string table, Guid id)
+    {
+        return table + "|" + id;
     }
 
     private void OnSectionRowChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
-        if (args.PropertyName != nameof(CleanupSectionRow.DeleteData))
+        if (sender is not CleanupSectionRow row)
         {
             return;
         }
 
+        if (args.PropertyName == nameof(CleanupSectionRow.DeleteData))
+        {
+            if (row.DeleteData && row.Keep && !_syncingSections)
+            {
+                _syncingSections = true;
+                row.Keep = false;
+                SyncTableDecision(row.Table, false);
+                _syncingSections = false;
+            }
+
+            MarkDecisionsChanged();
+            return;
+        }
+
+        if (args.PropertyName != nameof(CleanupSectionRow.Keep))
+        {
+            return;
+        }
+
+        if (!_syncingSections)
+        {
+            _syncingSections = true;
+            if (row.Keep && row.DeleteData)
+            {
+                row.DeleteData = false;
+            }
+
+            SyncTableDecision(row.Table, row.Keep);
+            _syncingSections = false;
+        }
+
         MarkDecisionsChanged();
+    }
+
+    private void SyncTableDecision(string table, bool keep)
+    {
+        var tableRow = TableRows.FirstOrDefault(entry => string.Equals(entry.Table, table, StringComparison.OrdinalIgnoreCase));
+        if (keep)
+        {
+            _savedOverrides[table] = CleanupOverrideAction.Keep;
+            if (tableRow is not null)
+            {
+                tableRow.Decision = "keep";
+            }
+
+            return;
+        }
+
+        if (_savedOverrides.TryGetValue(table, out var current) && current == CleanupOverrideAction.Keep)
+        {
+            _savedOverrides.Remove(table);
+        }
+
+        if (tableRow is not null && string.Equals(tableRow.Decision, "keep", StringComparison.OrdinalIgnoreCase))
+        {
+            tableRow.Decision = "auto";
+        }
+    }
+
+    private void SyncSectionKeep(string table, bool keep)
+    {
+        var sectionRow = SectionRows.FirstOrDefault(entry => string.Equals(entry.Table, table, StringComparison.OrdinalIgnoreCase));
+        if (sectionRow is null || sectionRow.Keep == keep)
+        {
+            return;
+        }
+
+        _syncingSections = true;
+        sectionRow.Keep = keep;
+        if (keep)
+        {
+            sectionRow.DeleteData = false;
+        }
+
+        _syncingSections = false;
+    }
+
+    public ObservableCollection<string> SettingsProfiles { get; } = new();
+
+    [ObservableProperty]
+    private string? _selectedSettingsProfile;
+
+    private string ProfileScope()
+    {
+        return _resolveSitePath() ?? string.Empty;
+    }
+
+    public async Task RefreshSettingsProfilesAsync()
+    {
+        IReadOnlyList<string> names;
+        try
+        {
+            names = await _settingsProfiles.ListAsync(ProfileScope(), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the saved profiles could not be listed: " + ex.Message);
+            return;
+        }
+
+        string? chosen = SelectedSettingsProfile;
+        SettingsProfiles.Clear();
+        foreach (var name in names)
+        {
+            SettingsProfiles.Add(name);
+        }
+
+        SelectedSettingsProfile = chosen is not null && SettingsProfiles.Contains(chosen) ? chosen : null;
+    }
+
+    [RelayCommand]
+    private async Task SaveSettingsProfileAsync()
+    {
+        string? name = await _dialogs.PromptAsync(
+            "Save these settings as a profile",
+            "Name of the profile",
+            SelectedSettingsProfile);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (SettingsProfiles.Contains(name, StringComparer.CurrentCultureIgnoreCase)
+            && !await _dialogs.ConfirmAsync("The profile exists", $"Replace the settings saved under {name}?"))
+        {
+            return;
+        }
+
+        try
+        {
+            await _settingsProfiles.SaveAsync(ProfileScope(), BuildSettingsProfile(name), CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be saved: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be saved", ex.Message);
+            return;
+        }
+
+        await RefreshSettingsProfilesAsync();
+        SelectedSettingsProfile = name;
+        Report($"the settings are saved as the profile {name}");
+    }
+
+    [RelayCommand]
+    private async Task DeleteSettingsProfileAsync()
+    {
+        string? name = SelectedSettingsProfile;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (!await _dialogs.ConfirmAsync("Delete the profile", $"Delete the profile {name}? The settings in the database are not touched."))
+        {
+            return;
+        }
+
+        try
+        {
+            await _settingsProfiles.DeleteAsync(ProfileScope(), name, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be deleted: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be deleted", ex.Message);
+            return;
+        }
+
+        await RefreshSettingsProfilesAsync();
+        Report($"the profile {name} is deleted");
+    }
+
+    [RelayCommand]
+    private async Task ApplySettingsProfileAsync()
+    {
+        string? name = SelectedSettingsProfile;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        CleanupSettingsProfile? profile;
+        try
+        {
+            profile = await _settingsProfiles.LoadAsync(ProfileScope(), name, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be read: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be read", ex.Message);
+            return;
+        }
+
+        if (profile is null)
+        {
+            await _dialogs.ErrorAsync("The profile could not be read", $"{name} no longer exists on this computer.");
+            await RefreshSettingsProfilesAsync();
+            return;
+        }
+
+        ApplySettingsProfile(profile);
+    }
+
+    private CleanupSettingsProfile BuildSettingsProfile(string name)
+    {
+        var released = _droppedKeeps
+            .Select(entry => entry.Split('|'))
+            .Where(parts => parts.Length == 2)
+            .Select(parts => new CleanupSettingsRecordRef(parts[0], NameOfReleased(parts[0], parts[1])))
+            .Where(entry => entry.Record.Length > 0)
+            .ToList();
+
+        return new CleanupSettingsProfile(
+            name,
+            DateTimeOffset.Now,
+            SectionRows.Where(row => row.DeleteData).Select(row => row.Table).ToList(),
+            CurrentOptions(),
+            SectionRows.Where(row => row.Keep).Select(row => row.Table).ToList(),
+            LogTableRows.Where(row => row.Keep).Select(row => row.Table).ToList(),
+            _declaredLogs.OrderBy(table => table, StringComparer.OrdinalIgnoreCase).ToList(),
+            TableRows
+                .Where(row => !string.Equals(row.Decision, "auto", StringComparison.OrdinalIgnoreCase))
+                .Select(row => new CleanupSettingsTableDecision(row.Table, row.Decision))
+                .ToList(),
+            KeepRows.Select(row => new CleanupSettingsKeepRecord(row.Table, row.Name, row.Decision, row.IsRepointTarget)).ToList(),
+            released);
+    }
+
+    private string NameOfReleased(string table, string id)
+    {
+        var known = _releasedNames.TryGetValue(table + "|" + id, out var name) ? name : null;
+        return known ?? string.Empty;
+    }
+
+    private void ApplySettingsProfile(CleanupSettingsProfile profile)
+    {
+        var roots = new HashSet<string>(profile.Roots, StringComparer.OrdinalIgnoreCase);
+        var keptSections = new HashSet<string>(profile.KeptSections, StringComparer.OrdinalIgnoreCase);
+        _syncingSections = true;
+        _keptBySection.Clear();
+        foreach (var row in SectionRows)
+        {
+            row.DeleteData = roots.Contains(row.Table);
+            row.Keep = keptSections.Contains(row.Table);
+            if (row.Keep)
+            {
+                _keptBySection.Add(row.Table);
+            }
+        }
+
+        _syncingSections = false;
+        _rootsChosenByOwner = SectionRows.Any(row => row.DeleteData);
+        ApplyStoredOptions(profile.Options);
+
+        var declared = new HashSet<string>(profile.DeclaredLogTables, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in LogTableRows.Where(entry => entry.AddedByOwner && !declared.Contains(entry.Table)).ToList())
+        {
+            _declaredLogs.Remove(row.Table);
+            row.PropertyChanged -= OnLogTableRowChanged;
+            LogTableRows.Remove(row);
+        }
+
+        var inDatabase = new HashSet<string>(
+            _introspection?.Tables.Select(entry => entry.Name) ?? Enumerable.Empty<string>(),
+            StringComparer.OrdinalIgnoreCase);
+        var missingLogs = profile.DeclaredLogTables.Where(table => !inDatabase.Contains(table)).ToList();
+        DeclareLogTables(profile.DeclaredLogTables.Where(inDatabase.Contains).ToList());
+
+        var keptLogs = new HashSet<string>(profile.KeptLogTables, StringComparer.OrdinalIgnoreCase);
+        foreach (var row in LogTableRows)
+        {
+            row.Keep = keptLogs.Contains(row.Table);
+        }
+
+        var decisions = profile.TableDecisions.ToDictionary(entry => entry.Table, entry => entry.Decision, StringComparer.OrdinalIgnoreCase);
+        _savedOverrides.Clear();
+        foreach (var row in TableRows)
+        {
+            row.Decision = decisions.TryGetValue(row.Table, out var decided) ? decided : "auto";
+        }
+
+        var keptRecords = profile.KeptRecords.ToDictionary(
+            entry => entry.Table + "|" + entry.Record,
+            entry => entry,
+            StringComparer.CurrentCultureIgnoreCase);
+        var releasedRecords = new HashSet<string>(
+            profile.ReleasedRecords.Select(entry => entry.Table + "|" + entry.Record),
+            StringComparer.CurrentCultureIgnoreCase);
+        foreach (var row in KeepRows.ToList())
+        {
+            string key = row.Table + "|" + row.Name;
+            if (keptRecords.TryGetValue(key, out var saved))
+            {
+                row.Decision = saved.Decision;
+                row.IsRepointTarget = saved.IsRepointTarget;
+                continue;
+            }
+
+            if (releasedRecords.Contains(key) && !row.Mandatory && !row.IsRepointTarget && !IsLastAccount(row))
+            {
+                int index = _manualKeeps.FindIndex(entry => entry.Id == row.Id && string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0)
+                {
+                    _manualKeeps.RemoveAt(index);
+                }
+
+                _droppedKeeps.Add(row.Table + "|" + row.Id);
+                DropKeepRow(row);
+            }
+        }
+
+        CollectOverrides();
+        RefreshVisibleTables();
+        RefreshVisibleSections();
+        RefreshVisibleLogTables();
+        RefreshVisibleKeeps();
+        MarkDecisionsChanged();
+        Report($"the profile {profile.Name} is applied: {SectionRows.Count(row => row.DeleteData)} section(s) to delete, "
+            + $"{_declaredLogs.Count} journal(s) declared, {KeepRows.Count} record(s) kept. Build the plan again to let it take effect");
+        if (missingLogs.Count > 0)
+        {
+            Report($"{missingLogs.Count} journal(s) of the profile are not in this database and were skipped: {string.Join(", ", missingLogs.Take(10))}");
+        }
     }
 
     private void MarkDecisionsChanged()
@@ -441,7 +1124,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private CleanupDecisions CurrentDecisions()
     {
         var entries = KeepRows
-            .Select(r => new CleanupKeepEntry(r.Table, r.Id, r.Name, r.Reason, r.Decision != "keep, drop its data", r.Mandatory))
+            .Select(r => new CleanupKeepEntry(r.Table, r.Id, r.Name, r.Reason, r.Decision != "keep, drop its data", r.Mandatory, r.IsRepointTarget))
             .ToList();
         var overrides = CollectOverrides();
         var roots = SectionRows.Where(r => r.DeleteData).Select(r => r.Table).ToList();
@@ -450,7 +1133,75 @@ public sealed partial class CleanupViewModel : ObservableObject
             roots = _storedRoots.ToList();
         }
 
-        return new CleanupDecisions(overrides.Values.ToList(), entries, _droppedKeeps.ToList(), roots);
+        return new CleanupDecisions(overrides.Values.ToList(), entries, _droppedKeeps.ToList(), roots, CurrentOptions(), _declaredLogs.OrderBy(table => table, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    private static string DescribePlannedAction(IGrouping<string, CleanupPlanStep> steps)
+    {
+        if (steps.Any(step => step.Action == CleanupAction.DeleteAllRows))
+        {
+            return "emptied whole";
+        }
+
+        if (steps.Any(step => step.Action == CleanupAction.DeleteLinkedRows))
+        {
+            return "rows linked to deleted records";
+        }
+
+        if (steps.Any(step => step.Action == CleanupAction.DeleteOrphans))
+        {
+            return "orphan rows, if any are left";
+        }
+
+        if (steps.Any(step => step.Action == CleanupAction.CollectUnusedBlobs))
+        {
+            return "files no record holds";
+        }
+
+        if (steps.Any(step => step.Action == CleanupAction.CollectOwnedRows))
+        {
+            return "rows the deleted records owned";
+        }
+
+        if (steps.Any(step => step.Action == CleanupAction.CollectOwnedHolderRows))
+        {
+            return "rows pointing at what the deleted records owned";
+        }
+
+        return "rows nothing points at";
+    }
+
+    private Dictionary<string, string> CurrentOptions()
+    {
+        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["EmptyLogTables"] = EmptyLogTables ? "1" : "0",
+            ["EmptyProcessState"] = EmptyProcessState ? "1" : "0",
+            ["CollectOrphans"] = CollectOrphans ? "1" : "0"
+        };
+    }
+
+    private void ApplyStoredOptions(IReadOnlyDictionary<string, string>? options)
+    {
+        if (options is null)
+        {
+            return;
+        }
+
+        if (options.TryGetValue("EmptyLogTables", out var logs))
+        {
+            EmptyLogTables = logs == "1";
+        }
+
+        if (options.TryGetValue("EmptyProcessState", out var state))
+        {
+            EmptyProcessState = state == "1";
+        }
+
+        if (options.TryGetValue("CollectOrphans", out var orphans))
+        {
+            CollectOrphans = orphans == "1";
+        }
     }
 
     private static string Signature(CleanupDecisions decisions)
@@ -474,6 +1225,19 @@ public sealed partial class CleanupViewModel : ObservableObject
         foreach (var root in decisions.Roots)
         {
             parts.Add("s:" + root.ToLowerInvariant());
+        }
+
+        foreach (var table in decisions.LogTables ?? new List<string>())
+        {
+            parts.Add("g:" + table.ToLowerInvariant());
+        }
+
+        if (decisions.Options is not null)
+        {
+            foreach (var option in decisions.Options)
+            {
+                parts.Add("o:" + option.Key.ToLowerInvariant() + "=" + option.Value);
+            }
         }
 
         parts.Sort(StringComparer.Ordinal);
@@ -535,20 +1299,49 @@ public sealed partial class CleanupViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(sitePath))
         {
             Report("pick a site first: the cleanup reads its connection string");
+            await _dialogs.ErrorAsync("The cleanup cannot start", "No site is picked. Choose the site on the Deployment tab: the cleanup reads its connection string.");
+            return;
+        }
+
+        if (KeepRows.Count > 0 && !KeepRows.Any(entry => string.Equals(entry.Table, AccountTable, StringComparison.OrdinalIgnoreCase)))
+        {
+            Report("the keep list holds no account: add one before building the plan, because references of surviving rows to deleted accounts are moved to it instead of being emptied");
+            await _dialogs.ErrorAsync("No account is kept", "Add at least one account to the records to keep before building the plan. References of surviving rows to deleted accounts are moved to that account instead of being emptied.");
             return;
         }
 
         IsBusy = true;
+        if (HasUnsavedDecisions)
+        {
+            string? pending = TryGetConnectionString();
+            if (pending is not null)
+            {
+                IsSaving = true;
+                try
+                {
+                    await StoreDecisionsAsync(pending, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Report("the decisions could not be stored before the build: " + ex.Message);
+                }
+                finally
+                {
+                    IsSaving = false;
+                }
+            }
+        }
+
         bool ownerHasChosen = _rootsChosenByOwner && SectionRows.Count > 0;
         if (ownerHasChosen)
         {
             foreach (var row in SectionRows)
             {
-                if (!row.DeleteData && row.ReachedByPlan)
+                if (row.Keep)
                 {
                     _keptBySection.Add(row.Table);
                 }
-                else if (row.DeleteData)
+                else
                 {
                     _keptBySection.Remove(row.Table);
                 }
@@ -557,18 +1350,28 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         var chosenRoots = ownerHasChosen
             ? SectionRows.Where(r => r.DeleteData).Select(r => r.Table).ToList()
-            : _storedRoots.Count > 0
-                ? _storedRoots.ToList()
-                : DefaultRoots.ToList();
+            : _storedRoots.ToList();
+        chosenRoots = chosenRoots
+            .Where(table => !_keptBySection.Contains(table))
+            .Where(table => !_savedOverrides.TryGetValue(table, out var decided) || decided != CleanupOverrideAction.Keep)
+            .ToList();
+        if (chosenRoots.Count == 0)
+        {
+            Report("no section is chosen as a root: tick Delete data on the sections whose data must go. The plan still empties logs and process state, nothing else is deleted");
+        }
+
         foreach (var row in KeepRows)
         {
+            bool keepsData = row.Decision != "keep, drop its data";
+            _keepDataChoice[KeepKey(row.Table, row.Id)] = keepsData;
             int index = _manualKeeps.FindIndex(entry => entry.Id == row.Id && string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
             if (index >= 0)
             {
-                _manualKeeps[index] = _manualKeeps[index] with { KeepLinkedData = row.Decision != "keep, drop its data" };
+                _manualKeeps[index] = _manualKeeps[index] with { KeepLinkedData = keepsData };
             }
         }
 
+        CollectOverrides();
         ClearKeepRows();
         foreach (var row in TableRows)
         {
@@ -629,6 +1432,13 @@ public sealed partial class CleanupViewModel : ObservableObject
                 .Concat(_manualKeeps.Where(manual => !resolved.Any(known =>
                     known.Id == manual.Id && string.Equals(known.Table, manual.Table, StringComparison.OrdinalIgnoreCase))))
                 .Where(entry => !_droppedKeeps.Contains(entry.Table + "|" + entry.Id))
+                .Select(entry => _keepDataChoice.TryGetValue(KeepKey(entry.Table, entry.Id), out bool keepsData)
+                    ? entry with { KeepLinkedData = keepsData }
+                    : entry)
+                .Select(entry => entry with
+                {
+                    RepointTarget = _repointTargets.TryGetValue(entry.Table, out var marked) && marked == entry.Id
+                })
                 .ToList();
 
             _profile = BuildProfile(keepEntries, chosenRoots, CollectOverrides());
@@ -642,20 +1452,66 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 AddKeepRow(new CleanupKeepRow(entry.Table, entry.Id, entry.Name, entry.Reason, entry.Mandatory)
                 {
-                    Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data"
+                    Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data",
+                    IsRepointTarget = _repointTargets.TryGetValue(entry.Table, out var chosen) && chosen == entry.Id
                 });
             }
 
+            if (EmptyLogTables && !EmptyProcessState)
+            {
+                Report("journals are emptied while the state of process instances is kept: the journal of a process goes but its state stays, so unfinished processes are left without their journal and elements. Switch on empty process state as well, or leave both off");
+            }
+
+            PlanWasBuilt = true;
+            await RefreshSettingsProfilesAsync();
+            PlanHasSteps = _plan.Steps.Count > 0;
+            if (!PlanHasSteps)
+            {
+                Report("the plan has no step: choose the sections whose data must go, or switch on journals, process state or orphan collection. The cleanup cannot run on an empty plan");
+            }
+
+            var withoutTarget = _plan.MissingRepointTargets ?? new List<string>();
+            PlanWaitsForRepointTargets = withoutTarget.Count > 0;
+            if (PlanWaitsForRepointTargets)
+            {
+                string tables = string.Join(", ", withoutTarget);
+                Report($"no kept record is marked as the target of the repoint for: {tables}; references of surviving rows to deleted records of these tables would be emptied. Mark one kept record per table in this list as the target and build the plan again");
+            }
+
             var planned = _plan.Steps
-                .Where(s => s.Action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows or CleanupAction.DeleteOrphans)
+                .Where(s => s.Action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows or CleanupAction.DeleteOrphans
+                    or CleanupAction.CollectUnusedBlobs or CleanupAction.ReverseGarbageCollect
+                    or CleanupAction.CollectOwnedRows or CleanupAction.CollectOwnedHolderRows)
                 .GroupBy(s => s.Table, StringComparer.OrdinalIgnoreCase)
-                .ToDictionary(g => g.Key, g => g.Any(s => s.Action == CleanupAction.DeleteAllRows) ? "emptied whole" : "rows linked to deleted records", StringComparer.OrdinalIgnoreCase);
+                .ToDictionary(g => g.Key, DescribePlannedAction, StringComparer.OrdinalIgnoreCase);
+
+
+            ClearLogTableRows();
+            var logClasses = _classes
+                .Where(entry => entry.Class == CleanupTableClass.Log)
+                .ToDictionary(entry => entry.Table, entry => entry, StringComparer.OrdinalIgnoreCase);
+            var sizeByTable = _introspection.Tables.ToDictionary(entry => entry.Name, entry => entry, StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in logClasses.Values
+                .OrderByDescending(entry => sizeByTable.TryGetValue(entry.Table, out var size) ? size.Rows : 0))
+            {
+                var info = sizeByTable.TryGetValue(entry.Table, out var found) ? found : null;
+                AddLogTableRow(new CleanupLogTableRow(entry.Table, info?.Rows ?? 0, Math.Round(info?.SizeMb ?? 0, 1), entry.Rule, false));
+            }
+
+            foreach (var table in _declaredLogs.Where(table => !logClasses.ContainsKey(table))
+                .OrderBy(table => table, StringComparer.OrdinalIgnoreCase))
+            {
+                var info = sizeByTable.TryGetValue(table, out var found) ? found : null;
+                AddLogTableRow(new CleanupLogTableRow(table, info?.Rows ?? 0, Math.Round(info?.SizeMb ?? 0, 1), "added by the owner", true));
+            }
+
+            RefreshVisibleLogTables();
 
             var classByTable = _classes.ToDictionary(c => c.Table, c => c, StringComparer.OrdinalIgnoreCase);
             foreach (var table in _introspection.Tables.Where(t => t.Rows > 0).OrderByDescending(t => t.Rows))
             {
                 var cls = classByTable.TryGetValue(table.Name, out var found) ? found : null;
-                string plannedAction = planned.TryGetValue(table.Name, out var what) ? what : "not touched";
+                string plannedAction = planned.TryGetValue(table.Name, out var what) ? what : CleanupTableRow.NotTouched;
                 var tableRow = new CleanupTableRow(
                     table.Name,
                     table.Rows,
@@ -685,7 +1541,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                         ? "emptied whole"
                         : planned.ContainsKey(section.Table)
                             ? "reached through links"
-                            : "not reached: pick it as a root to open its chain";
+                            : string.Empty;
                 var marks = new List<string>();
                 if (info?.IsLookup == true)
                 {
@@ -711,7 +1567,10 @@ public sealed partial class CleanupViewModel : ObservableObject
                     reach,
                     reached)
                 {
-                    DeleteData = reached && !_keptBySection.Contains(section.Table)
+                    DeleteData = chosenRoots.Contains(section.Table, StringComparer.OrdinalIgnoreCase),
+                    Keep = _keptBySection.Contains(section.Table)
+                        || (_savedOverrides.TryGetValue(section.Table, out var sectionDecision) && sectionDecision == CleanupOverrideAction.Keep),
+                    Planned = reached
                 });
             }
 
@@ -726,13 +1585,30 @@ public sealed partial class CleanupViewModel : ObservableObject
             _rootsChosenByOwner = SectionRows.Count > 0;
             PlanMatchesDecisions = true;
             RefreshDecisionState();
+            if (HasUnsavedDecisions)
+            {
+                IsSaving = true;
+                try
+                {
+                    await StoreDecisionsAsync(connectionString, cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    Report("the plan was built but its decisions could not be stored: " + ex.Message);
+                }
+                finally
+                {
+                    IsSaving = false;
+                }
+            }
+
             BuildProgress = 100;
 
             int undecided = TableRows.Count(r => r.NeedsDecision);
             EmptiedTables = TableRows.Count(r => r.PlannedAction == "emptied whole");
             ThinnedTables = TableRows.Count(r => r.PlannedAction == "rows linked to deleted records");
-            UntouchedTables = TableRows.Count(r => r.PlannedAction == "not touched");
-            UntouchedSystemTables = TableRows.Count(r => r.PlannedAction == "not touched" && r.IsSystemTable);
+            UntouchedTables = TableRows.Count(r => !r.Planned);
+            UntouchedSystemTables = TableRows.Count(r => !r.Planned && r.IsSystemTable);
         }
         catch (Exception ex)
         {
@@ -748,8 +1624,15 @@ public sealed partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private void RemoveFoundKeepRows()
     {
-        var found = _visibleKeeps.Where(row => !row.Mandatory).ToList();
-        int held = _visibleKeeps.Count - found.Count;
+        var found = KeepRows.Where(row => !row.Mandatory && !row.IsRepointTarget && !HeldByConfiguration(row)).ToList();
+        var targets = KeepRows.Where(row => !row.Mandatory && row.IsRepointTarget).ToList();
+        var lastAccount = KeptAccount(found);
+        if (lastAccount is not null)
+        {
+            found.Remove(lastAccount);
+        }
+
+        int held = KeepRows.Count - found.Count;
         foreach (var row in found)
         {
             int index = _manualKeeps.FindIndex(entry => entry.Id == row.Id && string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
@@ -766,7 +1649,16 @@ public sealed partial class CleanupViewModel : ObservableObject
         MarkDecisionsChanged();
         Report(held == 0
             ? $"{found.Count} record(s) removed from the keep list; build the plan again to let them go"
-            : $"{found.Count} record(s) removed from the keep list, {held} stayed because the platform runs on them; build the plan again to let the rest go");
+            : $"{found.Count} record(s) removed from the keep list, {held} stayed because the platform runs on them or a setting names them; build the plan again to let the rest go");
+        if (lastAccount is not null)
+        {
+            Report($"Account {lastAccount.Name} stayed in the keep list: references of surviving rows to deleted accounts are moved to it instead of being emptied");
+        }
+
+        foreach (var target in targets)
+        {
+            Report($"{target.Table} {target.Name} stayed in the keep list: it is the target the references of surviving rows are moved to");
+        }
     }
 
     [RelayCommand]
@@ -783,6 +1675,18 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        if (row.IsRepointTarget)
+        {
+            Report($"{row.Table} {row.Name} cannot be released: references of surviving rows to deleted {row.Table} records are moved to it. Mark another kept record of this table as the target first");
+            return;
+        }
+
+        if (IsLastAccount(row))
+        {
+            Report($"{row.Table} {row.Name} cannot be released: it is the last account in the keep list, and references of surviving rows to deleted accounts are moved to it instead of being emptied");
+            return;
+        }
+
         int index = _manualKeeps.FindIndex(entry => entry.Id == row.Id && string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
         if (index >= 0)
         {
@@ -795,6 +1699,26 @@ public sealed partial class CleanupViewModel : ObservableObject
         MarkDecisionsChanged();
     }
 
+    private bool IsLastAccount(CleanupKeepRow row)
+    {
+        return string.Equals(row.Table, AccountTable, StringComparison.OrdinalIgnoreCase)
+            && KeepRows.Count(entry => string.Equals(entry.Table, AccountTable, StringComparison.OrdinalIgnoreCase)) <= 1;
+    }
+
+    private CleanupKeepRow? KeptAccount(IReadOnlyCollection<CleanupKeepRow> leaving)
+    {
+        var accounts = KeepRows
+            .Where(entry => string.Equals(entry.Table, AccountTable, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (accounts.Count == 0 || accounts.Any(entry => !leaving.Contains(entry)))
+        {
+            return null;
+        }
+
+        return accounts.FirstOrDefault(entry => entry.Reason is not null && entry.Reason.Contains("own company", StringComparison.OrdinalIgnoreCase))
+            ?? accounts[0];
+    }
+
     private async Task UpdateRunProgressAsync(string connectionString)
     {
         try
@@ -805,6 +1729,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 return;
             }
 
+            IsPreparing = progress.Phase.Length > 0;
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
             RunStateText = Describe(progress, IsRunning ? "running" : "stopped");
             AppendExecutionLog(progress);
@@ -817,6 +1742,11 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private static string Describe(CleanupRunProgress progress, string state)
     {
+        if (progress.Phase.Length > 0)
+        {
+            return $"{state}: {progress.Phase}";
+        }
+
         string where = progress.CurrentTable.Length == 0
             ? string.Empty
             : $", now on {progress.CurrentTable} {progress.CurrentAction}";
@@ -834,8 +1764,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             _lastTracedStep = step.StepNumber;
             string line = $"{DateTime.Now:HH:mm:ss}  step {step.StepNumber,6}  {step.Table,-34} {step.Action,-22} {step.Status,-8} {step.AffectedRows,12:N0} row(s)  {step.Seconds,7:N1} s";
-            ExecutionLog.Add(line);
-            WriteExecutionLogLine(line);
+            AddExecutionLine(line);
         }
     }
 
@@ -924,6 +1853,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             IsRunning = false;
             HasOpenRun = true;
+            IsPreparing = false;
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
             RunStateText = Describe(progress, "an unfinished run waits here") + "; Run cleanup continues it";
             Report(RunStateText);
@@ -932,6 +1862,96 @@ public sealed partial class CleanupViewModel : ObservableObject
         {
             Report("the open run could not be read: " + ex.Message);
         }
+    }
+
+    [RelayCommand]
+    private async Task RevertDecisionsAsync()
+    {
+        if (IsBusy)
+        {
+            return;
+        }
+
+        if (!HasUnsavedDecisions)
+        {
+            Report("nothing to drop: the decisions on screen are the ones stored in the database");
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        CleanupDecisions stored;
+        try
+        {
+            stored = await _decisions.LoadAsync(connectionString, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the stored decisions could not be read: " + ex.Message);
+            await _dialogs.ErrorAsync("The stored decisions could not be read", ex.Message);
+            return;
+        }
+
+        _savedOverrides.Clear();
+        _manualKeeps.Clear();
+        _droppedKeeps.Clear();
+        _declaredLogs.Clear();
+        _repointTargets.Clear();
+        _keepDataChoice.Clear();
+        _keptBySection.Clear();
+        _rootsChosenByOwner = false;
+        _plan = null;
+        PlanHasSteps = false;
+        PlanWasBuilt = false;
+        PlanWaitsForRepointTargets = false;
+
+        foreach (var table in stored.Tables)
+        {
+            _savedOverrides[table.Table] = table.Action;
+        }
+
+        _manualKeeps.AddRange(stored.KeptRecords);
+        LoadRepointTargets(stored.KeptRecords);
+        ApplyStoredOptions(stored.Options);
+        foreach (var table in stored.LogTables ?? new List<string>())
+        {
+            _declaredLogs.Add(table);
+        }
+
+        foreach (var kept in stored.KeptRecords)
+        {
+            _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
+        }
+
+        foreach (var released in stored.ReleasedRecords)
+        {
+            _droppedKeeps.Add(released);
+        }
+
+        _storedRoots = stored.Roots.ToList();
+        _savedSignature = Signature(stored);
+
+        ClearKeepRows();
+        ClearSectionRows();
+        ClearLogTableRows();
+        foreach (var row in TableRows)
+        {
+            row.PropertyChanged -= OnTableRowChanged;
+        }
+
+        TableRows.Clear();
+        Warnings.Clear();
+        RefreshVisibleTables();
+        RefreshVisibleSections();
+        RefreshVisibleKeeps();
+        RefreshVisibleLogTables();
+        PlanMatchesDecisions = false;
+        RefreshDecisionState();
+        Report($"the decisions were read from the database again: {stored.Roots.Count} root(s), {stored.KeptRecords.Count} record(s) kept, {stored.Tables.Count} table decision(s), {(stored.LogTables ?? new List<string>()).Count} journal(s). Everything changed since the last save is gone; build the plan to fill the lists again");
     }
 
     public async Task ShowStoredDecisionsAsync()
@@ -958,6 +1978,19 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             _manualKeeps.Clear();
             _manualKeeps.AddRange(stored.KeptRecords);
+            LoadRepointTargets(stored.KeptRecords);
+            ApplyStoredOptions(stored.Options);
+            _declaredLogs.Clear();
+            foreach (var table in stored.LogTables ?? new List<string>())
+            {
+                _declaredLogs.Add(table);
+            }
+            _keepDataChoice.Clear();
+            foreach (var kept in stored.KeptRecords)
+            {
+                _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
+            }
+
             _droppedKeeps.Clear();
             foreach (var released in stored.ReleasedRecords)
             {
@@ -992,7 +2025,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 AddSectionRow(new CleanupSectionRow(root, 0, string.Empty, string.Empty, "chosen as a root earlier", true)
                 {
-                    DeleteData = true
+                    DeleteData = true,
+                    Planned = true
                 });
             }
 
@@ -1054,6 +2088,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             _manualKeeps.Add(entry);
+            _keepDataChoice[KeepKey(entry.Table, entry.Id)] = entry.KeepLinkedData;
             AddKeepRow(new CleanupKeepRow(entry.Table, entry.Id, entry.Name, entry.Reason)
             {
                 Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data"
@@ -1073,18 +2108,48 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         if (IsBusy)
         {
+            Report("the cleanup cannot start: another operation is running");
+            await _dialogs.ErrorAsync("The cleanup cannot start", "Another operation of this window is still running. Wait for it to finish and press the button again.");
             return;
         }
 
         if (_plan is null || _introspection is null || _profile is null)
         {
             Report("build a plan first");
+            await _dialogs.ErrorAsync("The cleanup cannot start", "No plan is loaded. Press Build plan first.");
             return;
         }
 
         if (!ConfirmExecute)
         {
             Report("tick the confirmation first: the cleanup deletes rows and cannot be undone");
+            await _dialogs.ErrorAsync("The cleanup cannot start", "Tick the confirmation first: the cleanup deletes rows and cannot be undone.");
+            return;
+        }
+
+        var tablesWithoutTarget = KeepRows
+            .GroupBy(row => row.Table, StringComparer.OrdinalIgnoreCase)
+            .Where(group => !group.Any(row => row.IsRepointTarget))
+            .Select(group => group.Key)
+            .OrderBy(table => table, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (tablesWithoutTarget.Count > 0)
+        {
+            string waiting = string.Join(", ", tablesWithoutTarget);
+            Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {waiting}");
+            await _dialogs.ErrorAsync(
+                "No target chosen for the repoint",
+                $"These tables keep records but none of them is marked as the target of the repoint: {waiting}. References of surviving rows to deleted records of these tables would be emptied. Tick the target of the repoint on one kept record of each table, then run the cleanup again.");
+            return;
+        }
+
+        if (PlanWaitsForRepointTargets)
+        {
+            string missing = string.Join(", ", _plan.MissingRepointTargets ?? new List<string>());
+            Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {missing}");
+            await _dialogs.ErrorAsync(
+                "No target chosen for the repoint",
+                $"References of surviving rows to deleted records of these tables would be emptied: {missing}. Tick the target of the repoint on one kept record of each of these tables, then build the plan again.");
             return;
         }
 
@@ -1116,18 +2181,35 @@ public sealed partial class CleanupViewModel : ObservableObject
             var sessions = await _executor.ReadOtherSessionsAsync(connectionString, cancellationToken);
             if (sessions.Count > 0)
             {
-                Report($"something else is connected to {connection.DbCatalog} and keeps writing while the cleanup runs, which breaks it: " + string.Join("; ", sessions));
-                Report("stop the site and its application pool, then run the cleanup again");
-                ConfirmExecute = false;
-                return;
+                string connected = string.Join("; ", sessions);
+                Report($"something else is connected to {connection.DbCatalog} and keeps writing while the cleanup runs, which breaks it: {connected}");
+                bool close = await _dialogs.ConfirmAsync(
+                    "The database has other connections",
+                    $"{connection.DbCatalog} is open in {connected}. Rows written while the cleanup runs break the plan it was built from. Close these connections and start the cleanup? A site that is still running reconnects on its own, so stop it on every node of the farm first.");
+                if (!close)
+                {
+                    Report("the cleanup did not start: close the other connections, or stop the site and its application pool, then run it again");
+                    ConfirmExecute = false;
+                    return;
+                }
+
+                string closed = await _executor.DisconnectOtherSessionsAsync(connectionString, cancellationToken);
+                Report($"other connections closed: {closed}");
+                var left = await _executor.ReadOtherSessionsAsync(connectionString, cancellationToken);
+                if (left.Count > 0)
+                {
+                    Report("connections came back: " + string.Join("; ", left));
+                    ConfirmExecute = false;
+                    await _dialogs.ErrorAsync(
+                        "The connections came back",
+                        $"{closed}, but the database is open again in {string.Join("; ", left)}. A running site reconnects by itself: stop the site and its application pool on every node of the farm, then run the cleanup again.");
+                    return;
+                }
             }
 
             await StoreDecisionsAsync(connectionString, cancellationToken);
             var open = await _executor.ReadProgressAsync(connectionString, 0, cancellationToken);
             bool resume = open.RunInProgress;
-            Report(resume
-                ? $"an unfinished run is open on {connection.DbCatalog}: continuing it from step {open.StepsFinished:N0} of {open.StepsTotal:N0}"
-                : $"running the cleanup on {connection.DbCatalog}: {_plan.Steps.Count:N0} step(s), this takes tens of minutes");
             IsRunning = true;
             HasOpenRun = true;
             _lastTracedStep = resume ? _lastTracedStep : 0;
@@ -1148,6 +2230,10 @@ public sealed partial class CleanupViewModel : ObservableObject
                 }
             }
 
+            Report(resume
+                ? $"an unfinished run is open on {connection.DbCatalog}: continuing it from step {open.StepsFinished:N0} of {open.StepsTotal:N0}"
+                : $"running the cleanup on {connection.DbCatalog}: {_plan.Steps.Count:N0} step(s), this takes tens of minutes");
+
             RunProgress = resume ? RunProgress : 0;
             var ticker = new Avalonia.Threading.DispatcherTimer(
                 TimeSpan.FromSeconds(2),
@@ -1163,6 +2249,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 ticker.Stop();
                 IsRunning = false;
+                IsPreparing = false;
             }
 
             long deleted = result.RowsBefore - result.RowsAfter;
@@ -1226,23 +2313,17 @@ public sealed partial class CleanupViewModel : ObservableObject
         try
         {
             string summary = await StoreDecisionsAsync(connectionString, cancellationToken);
-            await ShowMessageAsync("Decisions stored", summary, MsBox.Avalonia.Enums.Icon.Success);
+            await _dialogs.InfoAsync("Decisions stored", summary);
         }
         catch (Exception ex)
         {
             Report("the decisions could not be stored: " + ex.Message);
-            await ShowMessageAsync("The decisions could not be stored", ex.Message, MsBox.Avalonia.Enums.Icon.Error);
+            await _dialogs.ErrorAsync("The decisions could not be stored", ex.Message);
         }
         finally
         {
             IsSaving = false;
         }
-    }
-
-    private static async Task ShowMessageAsync(string title, string message, MsBox.Avalonia.Enums.Icon icon)
-    {
-        var box = MsBox.Avalonia.MessageBoxManager.GetMessageBoxStandard(title, message, MsBox.Avalonia.Enums.ButtonEnum.Ok, icon);
-        await box.ShowAsync();
     }
 
     private async Task<string> StoreDecisionsAsync(string connectionString, CancellationToken cancellationToken)
@@ -1270,6 +2351,13 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         _manualKeeps.AddRange(stored.KeptRecords);
+        LoadRepointTargets(stored.KeptRecords);
+        ApplyStoredOptions(stored.Options);
+        foreach (var kept in stored.KeptRecords)
+        {
+            _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
+        }
+
         foreach (var released in stored.ReleasedRecords)
         {
             _droppedKeeps.Add(released);
@@ -1366,6 +2454,11 @@ public sealed partial class CleanupViewModel : ObservableObject
             overrides[row.Table] = new CleanupTableOverride(row.Table, null, action);
         }
 
+        foreach (var row in SectionRows.Where(entry => entry.Keep))
+        {
+            _keptBySection.Add(row.Table);
+        }
+
         foreach (var table in _keptBySection)
         {
             overrides[table] = new CleanupTableOverride(table, null, CleanupOverrideAction.Keep);
@@ -1394,26 +2487,42 @@ public sealed partial class CleanupViewModel : ObservableObject
             keepIds,
             dropData,
             overrides,
-            true,
-            true,
-            true,
+            EmptyLogTables,
+            EmptyProcessState,
+            CollectOrphans,
             100_000,
             0.01,
-            1_048_576);
+            1_048_576,
+            keepEntries
+                .Where(entry => entry.RepointTarget)
+                .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
+            _declaredLogs.ToList());
     }
 }
 
 public sealed partial class CleanupKeepRow : ObservableObject
 {
     [ObservableProperty]
+    private bool _canRemove;
+
+    [ObservableProperty]
+    private bool _isRepointTarget;
+
+    [ObservableProperty]
     private string _decision = "keep with its data";
+
+    private string _lastDecision = "keep with its data";
 
     partial void OnDecisionChanged(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
-            Decision = "keep with its data";
+            Decision = _lastDecision;
+            return;
         }
+
+        _lastDecision = value;
     }
 
     public CleanupKeepRow(string table, Guid id, string name, string reason, bool mandatory = false)
@@ -1423,11 +2532,10 @@ public sealed partial class CleanupKeepRow : ObservableObject
         Name = name;
         Reason = reason;
         Mandatory = mandatory;
+        CanRemove = !mandatory;
     }
 
     public bool Mandatory { get; }
-
-    public bool CanRemove => !Mandatory;
 
     public string Table { get; }
 
@@ -1438,17 +2546,47 @@ public sealed partial class CleanupKeepRow : ObservableObject
     public string Reason { get; }
 }
 
+public sealed partial class CleanupLogTableRow : ObservableObject
+{
+    [ObservableProperty]
+    private bool _keep;
+
+    public CleanupLogTableRow(string table, long rows, double sizeMb, string rule, bool addedByOwner)
+    {
+        Table = table;
+        Rows = rows;
+        SizeMb = sizeMb;
+        Rule = rule;
+        AddedByOwner = addedByOwner;
+    }
+
+    public string Table { get; }
+
+    public long Rows { get; }
+
+    public double SizeMb { get; }
+
+    public string Rule { get; }
+
+    public bool AddedByOwner { get; }
+}
+
 public sealed partial class CleanupTableRow : ObservableObject
 {
     [ObservableProperty]
     private string _decision = "auto";
 
+    private string _lastDecision = "auto";
+
     partial void OnDecisionChanged(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
-            Decision = "auto";
+            Decision = _lastDecision;
+            return;
         }
+
+        _lastDecision = value;
     }
 
     public CleanupTableRow(string table, long rows, double sizeMb, string tableClass, string rule, string plannedAction)
@@ -1458,8 +2596,13 @@ public sealed partial class CleanupTableRow : ObservableObject
         SizeMb = sizeMb;
         TableClass = tableClass;
         Rule = rule;
-        PlannedAction = plannedAction;
+        Planned = !string.Equals(plannedAction, NotTouched, StringComparison.OrdinalIgnoreCase);
+        PlannedAction = Planned ? plannedAction : string.Empty;
     }
+
+    public const string NotTouched = "not touched";
+
+    public bool Planned { get; }
 
     public string Table { get; }
 
@@ -1475,7 +2618,7 @@ public sealed partial class CleanupTableRow : ObservableObject
 
     public bool IsSystemTable => Table.StartsWith("Sys", StringComparison.OrdinalIgnoreCase);
 
-    public bool NeedsDecision => PlannedAction == "not touched"
+    public bool NeedsDecision => !Planned
         && (TableClass == "Unknown" || (IsSystemTable && Rows > 0 && TableClass is not ("Config" or "Platform")));
 }
 
@@ -1483,6 +2626,12 @@ public sealed partial class CleanupSectionRow : ObservableObject
 {
     [ObservableProperty]
     private bool _deleteData;
+
+    [ObservableProperty]
+    private bool _keep;
+
+    [ObservableProperty]
+    private bool _planned;
 
     public CleanupSectionRow(string table, long rows, string captions, string marks, string reach, bool reachedByPlan)
     {

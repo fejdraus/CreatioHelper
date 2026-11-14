@@ -1,6 +1,7 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
+using Avalonia.Controls;
 using Avalonia.Platform.Storage;
 
 namespace CreatioHelper.Services;
@@ -8,22 +9,75 @@ namespace CreatioHelper.Services;
 public class DialogService : IDialogService
 {
     private readonly IStorageProvider _storageProvider;
+    private readonly Window _owner;
 
-    public DialogService(IStorageProvider storageProvider)
+    public DialogService(IStorageProvider storageProvider, Window owner)
     {
         _storageProvider = storageProvider;
+        _owner = owner;
     }
 
     public async Task<bool> ConfirmAsync(string title, string message)
     {
-        var box = MsBox.Avalonia.MessageBoxManager.GetMessageBoxStandard(
-            title,
-            message,
-            MsBox.Avalonia.Enums.ButtonEnum.YesNo,
-            MsBox.Avalonia.Enums.Icon.Warning);
-
-        var result = await box.ShowAsync();
+        var result = await ShowAsync(title, message, MsBox.Avalonia.Enums.ButtonEnum.YesNo, MsBox.Avalonia.Enums.Icon.Warning);
         return result == MsBox.Avalonia.Enums.ButtonResult.Yes;
+    }
+
+    public async Task<string?> PromptAsync(string title, string message, string? defaultValue = null)
+    {
+        var box = MsBox.Avalonia.MessageBoxManager.GetMessageBoxStandard(new MsBox.Avalonia.Dto.MessageBoxStandardParams
+        {
+            ContentTitle = title,
+            ContentMessage = string.Empty,
+            ButtonDefinitions = MsBox.Avalonia.Enums.ButtonEnum.OkCancel,
+            Icon = MsBox.Avalonia.Enums.Icon.Question,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Width = 520,
+            MinWidth = 520,
+            CanResize = true,
+            InputParams = new MsBox.Avalonia.Dto.InputParams
+            {
+                Label = message,
+                DefaultValue = defaultValue ?? string.Empty
+            }
+        });
+
+        var result = await box.ShowWindowDialogAsync(_owner);
+        if (result != MsBox.Avalonia.Enums.ButtonResult.Ok)
+        {
+            return null;
+        }
+
+        string? value = box.InputValue;
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    public async Task InfoAsync(string title, string message)
+    {
+        await ShowAsync(title, message, MsBox.Avalonia.Enums.ButtonEnum.Ok, MsBox.Avalonia.Enums.Icon.Success);
+    }
+
+    public async Task ErrorAsync(string title, string message)
+    {
+        await ShowAsync(title, message, MsBox.Avalonia.Enums.ButtonEnum.Ok, MsBox.Avalonia.Enums.Icon.Error);
+    }
+
+    private async Task<MsBox.Avalonia.Enums.ButtonResult> ShowAsync(
+        string title,
+        string message,
+        MsBox.Avalonia.Enums.ButtonEnum buttons,
+        MsBox.Avalonia.Enums.Icon icon)
+    {
+        var box = MsBox.Avalonia.MessageBoxManager.GetMessageBoxStandard(new MsBox.Avalonia.Dto.MessageBoxStandardParams
+        {
+            ContentTitle = title,
+            ContentMessage = message,
+            ButtonDefinitions = buttons,
+            Icon = icon,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        });
+
+        return await box.ShowWindowDialogAsync(_owner);
     }
 
     public async Task<string?> OpenFolderPickerAsync(string title)

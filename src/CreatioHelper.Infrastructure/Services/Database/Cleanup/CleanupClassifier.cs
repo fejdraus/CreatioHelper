@@ -37,6 +37,8 @@ public sealed class CleanupClassifier : ICleanupClassifier
     private static readonly Regex RightsPattern = new("^Sys.*Right$", RegexOptions.Compiled);
     private static readonly Regex ChangeLogPattern = new("^Sys(?<entity>.+)Log$", RegexOptions.Compiled);
     private const string ProcessLogTable = "SysProcessLog";
+    private static readonly string[] ProcessStateTables = { "SysProcessLog", "SysProcessData" };
+    private static readonly string[] ProcessStateColumns = { "SysProcessId", "SysProcessDataId" };
     private const string ImageTable = "SysImage";
 
     public IReadOnlyList<CleanupTableClassification> Classify(SchemaIntrospectionResult introspection)
@@ -49,9 +51,20 @@ public sealed class CleanupClassifier : ICleanupClassifier
         var triggered = new HashSet<string>(introspection.Triggers.Select(t => t.Table), StringComparer.OrdinalIgnoreCase);
         var processScoped = new HashSet<string>(
             introspection.GuidColumns
-                .Where(c => string.Equals(c.ReferencedTable, ProcessLogTable, StringComparison.OrdinalIgnoreCase))
+                .Where(c => ProcessStateTables.Contains(c.ReferencedTable ?? string.Empty, StringComparer.OrdinalIgnoreCase))
                 .Select(c => c.Table),
             StringComparer.OrdinalIgnoreCase);
+        foreach (var fk in introspection.ForeignKeys
+            .Where(fk => ProcessStateTables.Contains(fk.ReferencedTable, StringComparer.OrdinalIgnoreCase)))
+        {
+            processScoped.Add(fk.ParentTable);
+        }
+
+        foreach (var column in introspection.GuidColumns
+            .Where(c => ProcessStateColumns.Contains(c.Column, StringComparer.OrdinalIgnoreCase)))
+        {
+            processScoped.Add(column.Table);
+        }
 
         var first = new List<CleanupTableClassification>(introspection.Tables.Count);
         foreach (var table in introspection.Tables)
@@ -177,7 +190,7 @@ public sealed class CleanupClassifier : ICleanupClassifier
 
         if (processScoped.Contains(name))
         {
-            return new CleanupTableClassification(name, CleanupTableClass.State, "process-scoped", "a column of this table resolves to " + ProcessLogTable + ", so rows belong to process instances");
+            return new CleanupTableClassification(name, CleanupTableClass.State, "process-scoped", "a column of this table points at a process instance, by a reference to " + string.Join(" or ", ProcessStateTables) + " or by a column named " + string.Join(" or ", ProcessStateColumns));
         }
 
 

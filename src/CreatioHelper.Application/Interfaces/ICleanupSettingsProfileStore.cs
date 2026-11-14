@@ -1,0 +1,17 @@
+﻿using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using CreatioHelper.Domain.Entities.Cleanup;
+
+namespace CreatioHelper.Application.Interfaces;
+
+public interface ICleanupSettingsProfileStore
+{
+    Task<IReadOnlyList<string>> ListAsync(string scope, CancellationToken cancellationToken);
+
+    Task<CleanupSettingsProfile?> LoadAsync(string scope, string name, CancellationToken cancellationToken);
+
+    Task SaveAsync(string scope, CleanupSettingsProfile profile, CancellationToken cancellationToken);
+
+    Task DeleteAsync(string scope, string name, CancellationToken cancellationToken);
+}

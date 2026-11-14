@@ -9,6 +9,7 @@ public sealed record CleanupRunProgress(
     long RowsAffected,
     string CurrentTable,
     string CurrentAction,
+    string Phase,
     IReadOnlyList<CleanupStepTrace> RecentSteps);
 
 public sealed record CleanupStepTrace(

@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Domain.Entities.Cleanup;
@@ -22,4 +22,6 @@ public interface ICleanupExecutor
     Task<CleanupRunProgress> ReadProgressAsync(string connectionString, int afterStep, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<string>> ReadOtherSessionsAsync(string connectionString, CancellationToken cancellationToken);
+
+    Task<string> DisconnectOtherSessionsAsync(string connectionString, CancellationToken cancellationToken);
 }

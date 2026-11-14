@@ -107,7 +107,8 @@ public partial class MainWindowViewModel : ObservableObject
         ICleanupKeepStore cleanupKeepStore,
         ICleanupOverrideStore cleanupOverrideStore,
         ICleanupExecutor cleanupExecutor,
-        ICleanupDecisionStore cleanupDecisionStore)
+        ICleanupDecisionStore cleanupDecisionStore,
+        ICleanupSettingsProfileStore cleanupSettingsProfiles)
     {
         _output = output;
         _uiDispatcher = uiDispatcher;
@@ -115,7 +116,7 @@ public partial class MainWindowViewModel : ObservableObject
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
-        CleanupVm = new CleanupViewModel(schemaIntrospector, cleanupClassifier, cleanupPlanner, cleanupKeepResolver, cleanupKeepStore, cleanupOverrideStore, cleanupExecutor, cleanupDecisionStore, connStringsEditor, output, GetResolvedSitePath);
+        CleanupVm = new CleanupViewModel(schemaIntrospector, cleanupClassifier, cleanupPlanner, cleanupKeepResolver, cleanupKeepStore, cleanupOverrideStore, cleanupExecutor, cleanupDecisionStore, cleanupSettingsProfiles, connStringsEditor, dialogService, output, GetResolvedSitePath);
         ConnStrVm.ConfigSaved += (_, _) => RefreshDataStores();
         CleanupVm.PropertyChanged += (_, args) =>
         {

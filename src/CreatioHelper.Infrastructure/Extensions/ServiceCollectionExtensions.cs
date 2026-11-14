@@ -55,6 +55,7 @@ public static class ServiceCollectionExtensions
         services.AddTransient<IDbSchemaIntrospector, MsSqlSchemaIntrospector>();
         services.AddSingleton<ICleanupProfileStore, CleanupProfileStore>();
         services.AddTransient<ICleanupDecisionStore, MsSqlCleanupDecisionStore>();
+        services.AddSingleton<ICleanupSettingsProfileStore, FileCleanupSettingsProfileStore>();
         services.AddTransient<ICleanupClassifier, CleanupClassifier>();
         services.AddTransient<ICleanupPlanner, CleanupPlanner>();
         services.AddTransient<ICleanupExecutor, MsSqlCleanupExecutor>();

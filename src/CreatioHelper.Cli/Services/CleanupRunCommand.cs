@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -93,7 +93,9 @@ public static class CleanupRunCommand
             var decided = stored.KeptRecords.ToDictionary(entry => entry.Table + "|" + entry.Id, entry => entry, StringComparer.OrdinalIgnoreCase);
             var released = stored.ReleasedRecords.ToHashSet(StringComparer.OrdinalIgnoreCase);
             keepEntries = resolvedKeeps
-                .Select(known => decided.TryGetValue(known.Table + "|" + known.Id, out var mine) ? known with { KeepLinkedData = mine.KeepLinkedData } : known)
+                .Select(known => decided.TryGetValue(known.Table + "|" + known.Id, out var mine)
+                    ? known with { KeepLinkedData = mine.KeepLinkedData, RepointTarget = mine.RepointTarget }
+                    : known)
                 .Concat(stored.KeptRecords.Where(mine => !resolvedKeeps.Any(known => known.Id == mine.Id && string.Equals(known.Table, mine.Table, StringComparison.OrdinalIgnoreCase))))
                 .Where(entry => !released.Contains(entry.Table + "|" + entry.Id))
                 .ToList();
@@ -148,7 +150,12 @@ public static class CleanupRunCommand
             !keepOrphans,
             100_000,
             0.01,
-            1_048_576);
+            1_048_576,
+            keepEntries
+                .Where(entry => entry.RepointTarget)
+                .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
+            (stored.LogTables ?? new List<string>()).ToList());
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))

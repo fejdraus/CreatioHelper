@@ -96,7 +96,7 @@ namespace CreatioHelper
             var metricsService = provider.GetRequiredService<IMetricsService>();
             var statusService = provider.GetRequiredService<IServerStatusService>();
             
-            var dialogService = new DialogService(StorageProvider);
+            var dialogService = new DialogService(StorageProvider, this);
             var configurationBackupService = provider.GetRequiredService<IConfigurationBackupService>();
             var workspacePreparer = new WorkspacePreparer(writer);
             var packageCleaner = new PackageCleaner(writer);
@@ -121,7 +121,8 @@ namespace CreatioHelper
                 provider.GetRequiredService<ICleanupKeepStore>(),
                 provider.GetRequiredService<ICleanupOverrideStore>(),
                 provider.GetRequiredService<ICleanupExecutor>(),
-                provider.GetRequiredService<ICleanupDecisionStore>());
+                provider.GetRequiredService<ICleanupDecisionStore>(),
+                provider.GetRequiredService<ICleanupSettingsProfileStore>());
 
             // Monitor for Syncthing configuration changes and create/update SyncthingMonitorService
             _viewModel.PropertyChanged += async (_, args) =>
@@ -463,6 +464,34 @@ namespace CreatioHelper
             }
 
             await PutOnClipboardAsync(string.Join(System.Environment.NewLine, wanted.Select(item => item.ToString() ?? string.Empty)));
+        }
+
+        private async void PickLogTables_Click(object? sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null)
+            {
+                return;
+            }
+
+            var cleanup = _viewModel.CleanupVm;
+            var candidates = cleanup.TablesOutsideLogList();
+            if (candidates.Count == 0)
+            {
+                return;
+            }
+
+            var picker = new LogTablePickerViewModel(candidates.Select(table => new LogTablePickerRow(
+                table.Name,
+                table.Rows,
+                Math.Round(table.SizeMb, 1),
+                cleanup.ClassOf(table.Name),
+                cleanup.RuleOf(table.Name))));
+            var window = new LogTablePickerWindow(picker);
+            var picked = await window.ShowDialog<IReadOnlyList<string>?>(this);
+            if (picked is not null && picked.Count > 0)
+            {
+                cleanup.DeclareLogTables(picked);
+            }
         }
 
         private async void PickKeepRecords_Click(object? sender, RoutedEventArgs e)

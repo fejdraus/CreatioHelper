@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using CreatioHelper.Application.Extensions;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Operations;

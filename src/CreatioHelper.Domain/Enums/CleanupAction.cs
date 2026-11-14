@@ -10,5 +10,7 @@ public enum CleanupAction
     DeleteOrphans,
     ClearOrphanReference,
     RepointOrphanAuthor,
-    CollectUnusedBlobs
+    CollectUnusedBlobs,
+    CollectOwnedRows,
+    CollectOwnedHolderRows
 }

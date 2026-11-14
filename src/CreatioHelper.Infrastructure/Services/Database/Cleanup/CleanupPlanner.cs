@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -15,6 +15,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
         return step.Action switch
         {
             CleanupAction.ReverseGarbageCollect or CleanupAction.CollectUnusedBlobs => 0,
+            CleanupAction.CollectOwnedRows or CleanupAction.CollectOwnedHolderRows => 3,
             CleanupAction.SetNull or CleanupAction.ClearOrphanReference
                 or CleanupAction.RepointToSupervisor or CleanupAction.RepointOrphanAuthor => 1,
             _ => 2
@@ -22,6 +23,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
     }
 
     private const string SystemTablePrefix = "Sys";
+    private const string AccountTable = "Account";
     private const string SupervisorUserId = "7F3B869F-34F3-4F20-AB4D-7480A5FDF647";
     private const string SupervisorContactId = "410006E1-CA4E-4502-A9EC-E54D922D2C00";
 
@@ -62,14 +64,6 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
         warnings.Add($"profile '{introspection.ProductProfile.Product} {introspection.ProductProfile.Version}' decided {applied} table(s) that ship with the product; the owner decided {overridden} of them differently and the owner wins");
         return decisions;
-    }
-
-    private static CleanupAction KeepReferenceAction(string parentTable)
-    {
-        return string.Equals(parentTable, "Contact", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(parentTable, "SysAdminUnit", StringComparison.OrdinalIgnoreCase)
-            ? CleanupAction.RepointToSupervisor
-            : CleanupAction.SetNull;
     }
 
     private static bool HasDecision(IReadOnlyDictionary<string, CleanupTableOverride> overrides, string table)
@@ -186,6 +180,33 @@ public sealed class CleanupPlanner : ICleanupPlanner
         CleanupProfile profile,
         IProgress<double>? progress)
     {
+        var repointTargets = profile.RepointTargets is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(profile.RepointTargets, StringComparer.OrdinalIgnoreCase);
+        var missingRepointTargets = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        CleanupAction KeepReferenceAction(string parentTable)
+        {
+            if (repointTargets.ContainsKey(parentTable))
+            {
+                return CleanupAction.RepointToSupervisor;
+            }
+
+            if (profile.KeepIds.TryGetValue(parentTable, out var keptIds) && keptIds.Count > 0)
+            {
+                missingRepointTargets.Add(parentTable);
+            }
+
+            return CleanupAction.SetNull;
+        }
+
+        string KeepReferenceOutcome(string parentTable)
+        {
+            return KeepReferenceAction(parentTable) == CleanupAction.RepointToSupervisor
+                ? $"its reference to the deleted record is moved to the {parentTable} record chosen as the target"
+                : "only its reference to the deleted record is cleared";
+        }
+
         var classByTable = classes.ToDictionary(c => c.Table, c => c, StringComparer.OrdinalIgnoreCase);
         foreach (var pair in profile.Overrides)
         {
@@ -236,13 +257,17 @@ public sealed class CleanupPlanner : ICleanupPlanner
             decisions.Where(p => p.Value.Action == CleanupOverrideAction.Keep).Select(p => p.Key)
                 .Concat(inheritedByLocalization.Where(p => p.Value == CleanupOverrideAction.Keep).Select(p => p.Key)),
             StringComparer.OrdinalIgnoreCase);
+        var declaredLogs = new HashSet<string>(profile.DeclaredLogTables ?? new List<string>(), StringComparer.OrdinalIgnoreCase);
         var allowedSystemTables = new HashSet<string>(
             decisions
                 .Where(p => p.Value.Action is CleanupOverrideAction.Clean or CleanupOverrideAction.Empty)
                 .Select(p => p.Key)
                 .Concat(inheritedByLocalization
                     .Where(p => p.Value is CleanupOverrideAction.Clean or CleanupOverrideAction.Empty)
-                    .Select(p => p.Key)),
+                    .Select(p => p.Key))
+                .Concat(profile.EmptyLogTables
+                    ? declaredLogs.Where(t => !keptTables.Contains(t))
+                    : Enumerable.Empty<string>()),
             StringComparer.OrdinalIgnoreCase);
         var classLookup = classes.ToDictionary(c => c.Table, c => c, StringComparer.OrdinalIgnoreCase);
         var systemTables = introspection.Tables
@@ -305,6 +330,12 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 continue;
             }
 
+            if (keptTables.Contains(root))
+            {
+                rejected.Add($"{root}: the owner decided to keep this table whole, so it cannot be a root at the same time");
+                continue;
+            }
+
             if (!classByTable.TryGetValue(root, out var rootClass))
             {
                 rejected.Add($"{root}: not classified");
@@ -337,7 +368,9 @@ public sealed class CleanupPlanner : ICleanupPlanner
         }
 
         var logTables = classByTable.Values
-            .Where(c => wholesaleClasses.Contains(c.Class) || forcedEmpty.Contains(c.Table))
+            .Where(c => wholesaleClasses.Contains(c.Class)
+                || forcedEmpty.Contains(c.Table)
+                || (profile.EmptyLogTables && declaredLogs.Contains(c.Table)))
             .Where(c => !keptTables.Contains(c.Table) && !systemProtected.Contains(c.Table))
             .Select(c => c.Table)
             .Where(t => tableByName.TryGetValue(t, out var info) && info.Rows > 0)
@@ -423,7 +456,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
         var repointSteps = new List<PendingStep>();
         var keepSteps = new List<PendingStep>();
         var reverseSteps = new List<PendingStep>();
-        var queue = new Queue<string>(deleteSet);
+        var queue = new Queue<string>(deleteSet.OrderBy(t => t, StringComparer.OrdinalIgnoreCase));
         int authorStops = 0;
 
         while (queue.Count > 0)
@@ -452,6 +485,16 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 if (keptTables.Contains(edge.ChildTable))
                 {
                     stopEdges.Add($"{edge.ChildTable}.{edge.ChildColumn} -> {parent}: the owner marked this table as data to keep");
+                    if (edge.IsNullable)
+                    {
+                        keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
+                            $"the owner keeps this table, so the row survives and {KeepReferenceOutcome(parent)}"));
+                    }
+                    else
+                    {
+                        warnings.Add($"{edge.ChildTable}.{edge.ChildColumn} points at {parent} and cannot be emptied, but the owner keeps {edge.ChildTable}: the delete of {parent} fails on this foreign key unless {edge.ChildTable} is released or its rows are removed by hand");
+                    }
+
                     continue;
                 }
 
@@ -461,7 +504,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     if (edge.IsNullable)
                     {
                         keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
-                            "a system table is never emptied by this tool, so the row survives and only its reference to the deleted record is cleared"));
+                            $"a system table is never emptied by this tool, so the row survives and {KeepReferenceOutcome(parent)}"));
                     }
                     continue;
                 }
@@ -477,7 +520,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     if (edge.IsNullable)
                     {
                         keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
-                            $"a lookup descends from BaseLookup and is configuration, not data: it is emptied only through a root of the cleanup, so the entry survives {parent} and only the reference to the deleted row is cleared"));
+                            $"a lookup descends from BaseLookup and is configuration, not data: it is emptied only through a root of the cleanup, so the entry survives {parent} and {KeepReferenceOutcome(parent)}"));
                     }
                     continue;
                 }
@@ -497,7 +540,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     {
                         stopEdges.Add($"{edge.ChildTable}.{edge.ChildColumn} -> {parent}: platform table by rule {childClass.Rule}, the row has content of its own so it stays and only the reference is cleared");
                         keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
-                            $"platform table by rule {childClass.Rule}: the row has content of its own, so it stays and only the reference to the deleted parent is cleared"));
+                            $"platform table by rule {childClass.Rule}: the row has content of its own, so it stays and {KeepReferenceOutcome(parent)}"));
                         continue;
                     }
 
@@ -515,7 +558,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                         "a user exists because of its contact, so the user row goes with it; roles and organisational units are kept",
                         AdminUnitTypeColumn, "4"));
                     keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
-                        "roles and organisational units survive the deletion of the record they pointed at, only the reference is cleared"));
+                        $"roles and organisational units survive the deletion of the record they pointed at, {KeepReferenceOutcome(parent)}"));
                     if (deleteSet.Add(edge.ChildTable))
                     {
                         depth[edge.ChildTable] = depth.TryGetValue(parent, out var adminDepth) ? adminDepth + 1 : 1;
@@ -527,12 +570,56 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 linkSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, CleanupAction.DeleteLinkedRows,
                     BuildLinkReason(edge, childClass), edge.FilterColumn, edge.FilterValue));
 
+                if (edge.IsNullable
+                    && profile.KeepIds.TryGetValue(edge.ChildTable, out var survivingRows)
+                    && survivingRows.Count > 0)
+                {
+                    keepSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, parent, KeepReferenceAction(parent),
+                        $"the owner keeps records of {edge.ChildTable}, so such a row survives the deletion of the record it pointed at and {KeepReferenceOutcome(parent)}"));
+                }
+
                 if (deleteSet.Add(edge.ChildTable))
                 {
                     depth[edge.ChildTable] = depth.TryGetValue(parent, out var parentDepth) ? parentDepth + 1 : 1;
                     queue.Enqueue(edge.ChildTable);
                 }
             }
+        }
+
+        var ownedSteps = new List<PendingStep>();
+        foreach (var owned in introspection.ProductProfile?.OwnedReferences ?? new List<CleanupProfileOwnedReference>())
+        {
+            if (!deleteSet.Contains(owned.Table) || deleteSet.Contains(owned.Target))
+            {
+                continue;
+            }
+
+            if (keptTables.Contains(owned.Target) || !tableByName.TryGetValue(owned.Target, out var ownedInfo) || ownedInfo.Rows == 0)
+            {
+                continue;
+            }
+
+            if (!edges.Any(edge => string.Equals(edge.ChildTable, owned.Table, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(edge.ChildColumn, owned.Column, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(edge.ParentTable, owned.Target, StringComparison.OrdinalIgnoreCase)))
+            {
+                warnings.Add($"the profile owns {owned.Target} through {owned.Table}.{owned.Column}, but this database has no such reference, so the rule is skipped");
+                continue;
+            }
+
+            foreach (var holder in edges
+                .Where(edge => string.Equals(edge.ParentTable, owned.Target, StringComparison.OrdinalIgnoreCase))
+                .Where(edge => !string.Equals(edge.ChildTable, owned.Target, StringComparison.OrdinalIgnoreCase))
+                .Where(edge => !string.Equals(edge.ChildTable, owned.Table, StringComparison.OrdinalIgnoreCase))
+                .GroupBy(edge => edge.ChildTable + "." + edge.ChildColumn, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First())
+                .OrderBy(edge => edge.ChildTable + "." + edge.ChildColumn, StringComparer.OrdinalIgnoreCase))
+            {
+                ownedSteps.Add(new PendingStep(holder.ChildTable, holder.ChildColumn, owned.Target, CleanupAction.CollectOwnedHolderRows,
+                    $"{holder.ChildTable}.{holder.ChildColumn} points at the {owned.Target} rows that go with their owner, so these rows go first"));
+            }
+
+            ownedSteps.Add(new PendingStep(owned.Target, owned.Column, owned.Table, CleanupAction.CollectOwnedRows, owned.Reason));
         }
 
         foreach (var reverse in triggerLinks.Reverse)
@@ -573,6 +660,11 @@ public sealed class CleanupPlanner : ICleanupPlanner
             steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
         }
 
+        foreach (var step in ownedSteps)
+        {
+            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+        }
+
         foreach (var step in keepSteps.GroupBy(s => s.Table + "." + s.Column + "<-" + s.ParentTable, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
         {
             if (IsGuarded(guardedColumns, step))
@@ -585,7 +677,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
         var selfEdges = edges
             .Where(e => string.Equals(e.ChildTable, e.ParentTable, StringComparison.OrdinalIgnoreCase))
-            .Where(e => e.FromForeignKey && !e.IsDisabled)
+            .Where(e => e.FromForeignKey && (!e.IsDisabled || e.IsNullable))
             .GroupBy(e => e.ChildTable + "." + e.ChildColumn, StringComparer.OrdinalIgnoreCase)
             .Select(g => g.First())
             .GroupBy(e => e.ChildTable, StringComparer.OrdinalIgnoreCase)
@@ -604,8 +696,8 @@ public sealed class CleanupPlanner : ICleanupPlanner
                         warnings.Add($"{loop.ChildTable}.{loop.ChildColumn} points at the same table and forbids null: rows of this table are deleted by one statement, batching would break the key");
                         continue;
                     }
-                    var selfStep = new PendingStep(loop.ChildTable, loop.ChildColumn, loop.ChildTable, CleanupAction.SetNull,
-                        "the column points at the same table, so the link between deleted rows is cleared before the delete, otherwise a batch would break the key");
+                    var selfStep = new PendingStep(loop.ChildTable, loop.ChildColumn, loop.ChildTable, KeepReferenceAction(loop.ChildTable),
+                        $"the column points at the same table: rows that survive keep a valid reference, so {KeepReferenceOutcome(loop.ChildTable)}, and the link between deleted rows is released before the delete, otherwise a batch would break the key");
                     if (IsGuarded(guardedColumns, selfStep))
                     {
                         singleStatementTables.Add(selfStep.Table);
@@ -652,10 +744,10 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 {
                     bool isAuthor = AuthorColumns.Contains(edge.ChildColumn, StringComparer.OrdinalIgnoreCase);
                     var clearStep = new PendingStep(table, edge.ChildColumn, edge.ParentTable,
-                        isAuthor ? CleanupAction.RepointToSupervisor : CleanupAction.SetNull,
+                        isAuthor ? CleanupAction.RepointToSupervisor : KeepReferenceAction(edge.ParentTable),
                         isAuthor
                             ? "this row survives because it is a parent in a hierarchy the platform protects, so its author is moved to Supervisor"
-                            : "this row could not be deleted because it is a parent in a hierarchy the platform protects, so its reference to a deleted record is cleared instead");
+                            : $"this row could not be deleted because it is a parent in a hierarchy the platform protects, so {KeepReferenceOutcome(edge.ParentTable)}");
                     if (IsGuarded(guardedColumns, clearStep))
                     {
                         continue;
@@ -853,7 +945,8 @@ public sealed class CleanupPlanner : ICleanupPlanner
             steps,
             triggerDecisions,
             warnings,
-            stopEdges.Distinct().Take(200).ToList());
+            stopEdges.Distinct().Take(200).ToList(),
+            missingRepointTargets.ToList());
     }
 
     private static string BuildLinkReason(ReferenceEdge edge, CleanupTableClassification? childClass)
@@ -1074,7 +1167,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     continue;
                 }
                 order.Add(table);
-                foreach (var parent in dependents[table])
+                foreach (var parent in dependents[table].OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
                 {
                     if (!remaining.Contains(parent))
                     {

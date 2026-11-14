@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 namespace CreatioHelper.Domain.Entities.Cleanup;
 
@@ -8,4 +8,5 @@ public sealed record CleanupKeepEntry(
     string Name,
     string Reason,
     bool KeepLinkedData = true,
-    bool Mandatory = false);
+    bool Mandatory = false,
+    bool RepointTarget = false);

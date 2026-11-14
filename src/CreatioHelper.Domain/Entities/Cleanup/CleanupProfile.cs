@@ -13,4 +13,6 @@ public sealed record CleanupProfile(
     bool CollectOrphans,
     long ReloadMaxSurvivorRows,
     double ReloadMaxSurvivorShare,
-    long UnusedBlobMinBytes);
+    long UnusedBlobMinBytes,
+    IReadOnlyDictionary<string, string>? RepointTargets = null,
+    IReadOnlyList<string>? DeclaredLogTables = null);

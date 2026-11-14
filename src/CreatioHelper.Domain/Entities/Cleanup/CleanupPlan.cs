@@ -13,4 +13,5 @@ public sealed record CleanupPlan(
     IReadOnlyList<CleanupPlanStep> Steps,
     IReadOnlyList<CleanupTriggerDecision> TriggerDecisions,
     IReadOnlyList<string> Warnings,
-    IReadOnlyList<string> StopEdges);
+    IReadOnlyList<string> StopEdges,
+    IReadOnlyList<string>? MissingRepointTargets = null);

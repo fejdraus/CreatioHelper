@@ -7,7 +7,14 @@ public sealed record CleanupDecisionProfile(
     string Product,
     string Version,
     string Description,
-    IReadOnlyList<CleanupProfileEntry> Entries);
+    IReadOnlyList<CleanupProfileEntry> Entries,
+    IReadOnlyList<CleanupProfileOwnedReference>? OwnedReferences = null);
+
+public sealed record CleanupProfileOwnedReference(
+    string Table,
+    string Column,
+    string Target,
+    string Reason);
 
 public sealed record CleanupProfileEntry(
     string Table,

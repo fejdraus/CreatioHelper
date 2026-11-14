@@ -30,7 +30,8 @@ JOIN sys.columns c ON c.object_id = t.object_id
 JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'
   AND c.name NOT IN ('Id', 'CreatedOn', 'CreatedById', 'ModifiedOn', 'ModifiedById', 'ProcessListeners')
-  AND ty.name IN ('nvarchar', 'varchar', 'nchar', 'char', 'text', 'ntext', 'datetime', 'datetime2', 'date', 'varbinary', 'image')";
+  AND ty.name IN ('nvarchar', 'varchar', 'nchar', 'char', 'text', 'ntext', 'datetime', 'datetime2', 'date', 'varbinary', 'image')
+ORDER BY t.name";
 
     private const string UniqueIdSql = @"
 SELECT t.name
@@ -40,7 +41,8 @@ JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.inde
 JOIN sys.columns c ON c.object_id = i.object_id AND c.column_id = ic.column_id
 WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%' AND c.name = 'Id'
 GROUP BY t.name, i.index_id
-HAVING COUNT(*) = 1";
+HAVING COUNT(*) = 1
+ORDER BY t.name, i.index_id";
 
     private static readonly Regex IdentifierPattern = new("[A-Za-z_][A-Za-z0-9_]*", RegexOptions.Compiled);
 
@@ -208,7 +210,8 @@ BEGIN
                 ELSE (SELECT COUNT_BIG(*) FROM SysModuleInWorkplace w WHERE w.SysModuleId = m.Id) END AS Workplaces
     FROM SysModule m
     JOIN SysModuleEntity e ON e.Id = m.SysModuleEntityId
-    JOIN SysSchema s ON s.UId = e.SysEntitySchemaUId AND s.ManagerName = 'EntitySchemaManager';
+    JOIN SysSchema s ON s.UId = e.SysEntitySchemaUId AND s.ManagerName = 'EntitySchemaManager'
+    ORDER BY s.Name, Caption, m.Id;
 END";
         var captions = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         var registrations = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -343,13 +346,13 @@ WITH lk AS (
     UNION ALL
     SELECT s.Id FROM SysSchema s JOIN lk ON s.ParentId = lk.Id
 )
-SELECT s.Name FROM SysSchema s JOIN lk ON lk.Id = s.Id";
+SELECT s.Name FROM SysSchema s JOIN lk ON lk.Id = s.Id ORDER BY s.Name, s.Id";
         return await ReadStringSetAsync(connection, sql, cancellationToken);
     }
 
     private static async Task<HashSet<string>> ReadSchemaTableNamesAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
-        const string sql = "SELECT Name FROM SysSchema WHERE ManagerName = 'EntitySchemaManager'";
+        const string sql = "SELECT Name FROM SysSchema WHERE ManagerName = 'EntitySchemaManager' ORDER BY Name, Id";
         return await ReadStringSetAsync(connection, sql, cancellationToken);
     }
 
@@ -388,7 +391,8 @@ JOIN sys.dm_db_partition_stats ps ON ps.object_id = t.object_id
 LEFT JOIN sys.columns c ON c.object_id = t.object_id AND c.name = 'Id'
 LEFT JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%' 
-GROUP BY t.name";
+GROUP BY t.name
+ORDER BY t.name";
         var result = new List<CleanupTableInfo>();
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -426,7 +430,8 @@ SELECT fk.name,
 FROM sys.foreign_keys fk
 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
 JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
-JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id";
+JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+ORDER BY OBJECT_NAME(fk.parent_object_id), pc.name, OBJECT_NAME(fk.referenced_object_id), rc.name, fk.name";
         var result = new List<CleanupForeignKeyInfo>();
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -460,7 +465,8 @@ SELECT t.name,
        ISNULL(m.definition, '')
 FROM sys.triggers t
 LEFT JOIN sys.sql_modules m ON m.object_id = t.object_id
-WHERE t.parent_class = 1";
+WHERE t.parent_class = 1
+ORDER BY OBJECT_NAME(t.parent_id), t.name";
         var result = new List<CleanupTriggerInfo>();
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -498,7 +504,8 @@ LEFT JOIN SysSchema target ON target.Id = r.ReferenceSchemaId
 WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'
   AND ty.name = 'uniqueidentifier'
   AND c.name <> 'Id'
-GROUP BY t.name, c.name, c.is_nullable";
+GROUP BY t.name, c.name, c.is_nullable
+ORDER BY t.name, c.name";
 
         var fkByColumn = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var fk in foreignKeys)
@@ -605,7 +612,7 @@ FROM {Quote(pair.Table)} t
 LEFT JOIN SysSchema s ON s.UId = t.{Quote(pair.SchemaColumn)}
 WHERE t.{Quote(pair.SchemaColumn)} IS NOT NULL AND t.{Quote(pair.IdColumn)} IS NOT NULL
 GROUP BY t.{Quote(pair.SchemaColumn)}
-ORDER BY COUNT_BIG(*) DESC";
+ORDER BY COUNT_BIG(*) DESC, CONVERT(varchar(40), t.{Quote(pair.SchemaColumn)})";
             var targets = new List<CleanupPolymorphicTarget>();
             try
             {

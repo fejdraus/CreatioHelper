@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
@@ -14,13 +14,19 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 {
     private const int BatchSize = 20000;
+    private const string SingleThread = " OPTION (MAXDOP 1)";
     private const int OrphanPassLimit = 6;
+    private const string AccountTable = "Account";
+    private const string OwnCompanyAccountTypeId = "57412FAD-53E6-DF11-971B-001D60E938C6";
     private const string SupervisorUserId = "7F3B869F-34F3-4F20-AB4D-7480A5FDF647";
     private const string SupervisorContactId = "410006E1-CA4E-4502-A9EC-E54D922D2C00";
     private const string AccountUnitTypes = "4, 5, 7";
     private const string StagingPrefix = "_ch_del_";
     private const string ReverseStagingPrefix = "_ch_rgc_";
     private const string FrontierPrefix = "_ch_frn_";
+    private const string KeepPrefix = "_ch_keep_";
+    private const string KeepFrontierPrefix = "_ch_kfr_";
+    private const string KeepPendingPrefix = "_ch_kpn_";
     private const string PendingPrefix = "_ch_pnd_";
 
     public async Task<CleanupRunResult> ExecuteAsync(
@@ -51,19 +57,6 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         await EnsureResumeColumnsAsync(connection, cancellationToken);
 
         var unfinished = await ReadUnfinishedRunAsync(connection, cancellationToken);
-        if (unfinished is not null && !resume)
-        {
-            return new CleanupRunResult(unfinished.Value, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
-                "blocked", 0, 0, 0, 0, stepResults, invariants,
-                new List<string> { $"run {unfinished.Value} is still open in this database: finish it with --resume, or cancel it, before starting a new one" });
-        }
-
-        if (resume && unfinished is null)
-        {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
-                "nothing-to-resume", 0, 0, 0, 0, stepResults, invariants,
-                new List<string> { "no unfinished run is open in this database: there is nothing to resume" });
-        }
 
         string liveFingerprint = await ReadFingerprintAsync(connection, cancellationToken);
         if (!string.Equals(liveFingerprint, plan.SchemaFingerprint, StringComparison.OrdinalIgnoreCase))
@@ -73,45 +66,53 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                 new List<string> { "the schema changed after the plan was built: run the planner again" });
         }
 
+        var withoutTarget = TablesWithoutRepointTarget(plan, profile);
+        if (withoutTarget.Count > 0)
+        {
+            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+                "no-repoint-target", 0, 0, 0, 0, stepResults, invariants,
+                new List<string> { "no kept record is marked as the target of the repoint for: " + string.Join(", ", withoutTarget) + ". References of surviving rows to deleted records of these tables would be emptied. Mark one kept record per table as the target, then build the plan again" });
+        }
+
         var probes = BuildOrphanProbes(introspection);
         Guid runId;
         Snapshot before;
         long materialized;
         var alreadyDone = new HashSet<int>();
 
-        if (resume)
+        var carried = unfinished is null ? null : await ReadResumeStateAsync(connection, unfinished.Value, cancellationToken);
+        if (unfinished is not null
+            && (carried is null
+                || !string.Equals(carried.Fingerprint, plan.SchemaFingerprint, StringComparison.OrdinalIgnoreCase)
+                || carried.StepCount != plan.Steps.Count))
+        {
+            notes.Add($"run {unfinished.Value} does not match this plan, so it is closed and the cleanup starts a new one");
+            await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET Status = 'cancelled', FinishedOn = SYSDATETIME() WHERE Id = '" + unfinished.Value + "'", cancellationToken);
+            carried = null;
+            unfinished = null;
+        }
+
+        if (carried is not null)
         {
             runId = unfinished!.Value;
-            var resumeState = await ReadResumeStateAsync(connection, runId, cancellationToken);
-            if (resumeState is null)
-            {
-                return new CleanupRunResult(runId, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
-                    "cannot-resume", 0, 0, 0, 0, stepResults, invariants,
-                    new List<string> { $"run {runId} does not carry the state a resume needs: cancel it and start a new run" });
-            }
-
-            if (!string.Equals(resumeState.Fingerprint, plan.SchemaFingerprint, StringComparison.OrdinalIgnoreCase)
-                || resumeState.StepCount != plan.Steps.Count)
-            {
-                return new CleanupRunResult(runId, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
-                    "cannot-resume", 0, 0, 0, 0, stepResults, invariants,
-                    new List<string> { $"the plan does not match run {runId}: it was built over {resumeState.StepCount} step(s) against a different schema or profile. Rebuild the plan from the same decision files, or cancel the run" });
-            }
-
-            before = resumeState.Before;
-            alreadyDone = resumeState.FinishedSteps;
-            materialized = resumeState.Materialized;
-            notes.Add($"resumed run {runId}: {alreadyDone.Count} of {plan.Steps.Count} step(s) were already finished, the working sets are reused as they are");
+            before = carried.Before;
+            alreadyDone = carried.FinishedSteps;
+            materialized = carried.Materialized;
+            notes.Add($"the cleanup carries on from what the database records: {alreadyDone.Count} of {plan.Steps.Count} step(s) are already marked done, the working sets are reused as they are");
             await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET Status = 'running' WHERE Id = '" + runId + "'", cancellationToken);
         }
         else
         {
             runId = Guid.NewGuid();
+            await InsertRunAsync(connection, runId, plan, dryRun, cancellationToken);
+            await SetPhaseAsync(connection, runId, "measuring the database before the run", cancellationToken);
             before = await SnapshotAsync(connection, probes, cancellationToken);
-            await InsertRunAsync(connection, runId, plan, dryRun, before, cancellationToken);
+            await SaveBeforeAsync(connection, runId, before, cancellationToken);
+            await SetPhaseAsync(connection, runId, $"writing the step list: {plan.Steps.Count:N0} step(s)", cancellationToken);
             await InsertStepsAsync(connection, runId, plan, cancellationToken);
-            materialized = await MaterializeAsync(connection, plan, profile, notes, cancellationToken);
+            materialized = await MaterializeAsync(connection, runId, introspection, plan, profile, notes, cancellationToken);
             await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET MaterializedRows = " + materialized + " WHERE Id = '" + runId + "'", cancellationToken);
+            await SetPhaseAsync(connection, runId, string.Empty, cancellationToken);
         }
 
         long affectedTotal = 0;
@@ -129,6 +130,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         {
             var supervisor = await ReadSupervisorContactAsync(connection, cancellationToken);
             var supervisorUnit = await ReadSupervisorUnitAsync(connection, cancellationToken);
+            var ownCompany = await ReadOwnCompanyAccountAsync(connection, profile, cancellationToken);
             foreach (var step in plan.Steps)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -166,7 +168,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     {
                         try
                         {
-                            affected = await RunStepAsync(connection, introspection, runId, step, supervisor, supervisorUnit, planned, profile, cancellationToken);
+                            affected = await RunStepAsync(connection, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, cancellationToken);
                             break;
                         }
                         catch (SqlException transientError) when (IsTransient(transientError) && attempt < TransientRetries)
@@ -240,7 +242,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 
         await using var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);
-        var empty = new CleanupRunProgress(false, 0, 0, 0, string.Empty, string.Empty, Array.Empty<CleanupStepTrace>());
+        var empty = new CleanupRunProgress(false, 0, 0, 0, string.Empty, string.Empty, string.Empty, Array.Empty<CleanupStepTrace>());
         if (!await ObjectExistsAsync(connection, "_ch_cleanup_run", cancellationToken))
         {
             return empty;
@@ -250,18 +252,20 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 DECLARE @run uniqueidentifier = (SELECT TOP 1 Id FROM _ch_cleanup_run WHERE Status = 'running' ORDER BY StartedOn DESC);
 IF @run IS NULL
     SELECT CONVERT(bit, 0) AS Running, CONVERT(bigint, 0) AS Finished, CONVERT(bigint, 0) AS Total,
-           CONVERT(bigint, 0) AS Touched, CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName;
+           CONVERT(bigint, 0) AS Touched, CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName,
+           CONVERT(nvarchar(200), '') AS Phase;
 ELSE
     SELECT CONVERT(bit, 1) AS Running,
         (SELECT COUNT_BIG(*) FROM _ch_cleanup_step WHERE RunId = @run AND Status IN ('done', 'skipped', 'failed')) AS Finished,
         (SELECT TOP 1 StepCount FROM _ch_cleanup_run WHERE Id = @run) AS Total,
         (SELECT ISNULL(SUM(AffectedRows), 0) FROM _ch_cleanup_step WHERE RunId = @run) AS Touched,
         ISNULL((SELECT TOP 1 TableName FROM _ch_cleanup_step WHERE RunId = @run AND StartedOn IS NOT NULL ORDER BY StartedOn DESC, StepNumber DESC), '') AS TableName,
-        ISNULL((SELECT TOP 1 ActionName FROM _ch_cleanup_step WHERE RunId = @run AND StartedOn IS NOT NULL ORDER BY StartedOn DESC, StepNumber DESC), '') AS ActionName;";
+        ISNULL((SELECT TOP 1 ActionName FROM _ch_cleanup_step WHERE RunId = @run AND StartedOn IS NOT NULL ORDER BY StartedOn DESC, StepNumber DESC), '') AS ActionName,
+        ISNULL((SELECT TOP 1 Phase FROM _ch_cleanup_run WHERE Id = @run), '') AS Phase;";
 
         bool running;
         long finished, total, touched;
-        string table, action;
+        string table, action, phase;
         await using (var command = new SqlCommand(headSql, connection) { CommandTimeout = 0 })
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -276,6 +280,7 @@ ELSE
             touched = reader.GetInt64(3);
             table = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
             action = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
+            phase = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
         }
 
         if (!running)
@@ -307,7 +312,7 @@ ORDER BY StepNumber";
             }
         }
 
-        return new CleanupRunProgress(true, finished, total, touched, table, action, recent);
+        return new CleanupRunProgress(true, finished, total, touched, table, action, phase, recent);
     }
 
     public async Task<IReadOnlyList<string>> ReadOtherSessionsAsync(string connectionString, CancellationToken cancellationToken)
@@ -335,6 +340,56 @@ ORDER BY COUNT(*) DESC";
         }
 
         return found;
+    }
+
+    public async Task<string> DisconnectOtherSessionsAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        var builder = new SqlConnectionStringBuilder(connectionString);
+        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
+        {
+            builder.TrustServerCertificate = true;
+        }
+
+        await using var connection = new SqlConnection(builder.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        const string sql = @"
+SET NOCOUNT ON;
+DECLARE @closed int = 0;
+DECLARE @failed int = 0;
+DECLARE @session int;
+DECLARE sessions CURSOR LOCAL FAST_FORWARD FOR
+    SELECT s.session_id
+    FROM sys.dm_exec_sessions s
+    WHERE s.database_id = DB_ID() AND s.session_id <> @@SPID AND s.is_user_process = 1;
+OPEN sessions;
+FETCH NEXT FROM sessions INTO @session;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    BEGIN TRY
+        EXEC('KILL ' + @session);
+        SET @closed = @closed + 1;
+    END TRY
+    BEGIN CATCH
+        SET @failed = @failed + 1;
+    END CATCH
+    FETCH NEXT FROM sessions INTO @session;
+END
+CLOSE sessions;
+DEALLOCATE sessions;
+SELECT @closed AS Closed, @failed AS Failed;";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        int closed = 0;
+        int failed = 0;
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            closed = reader.GetInt32(0);
+            failed = reader.GetInt32(1);
+        }
+
+        return failed == 0
+            ? $"{closed} connection(s) closed"
+            : $"{closed} connection(s) closed, {failed} refused to close";
     }
 
     public async Task<string> CancelOpenRunAsync(string connectionString, CancellationToken cancellationToken)
@@ -371,6 +426,8 @@ ORDER BY COUNT(*) DESC";
 
     private static async Task<long> MaterializeAsync(
         SqlConnection connection,
+        Guid runId,
+        SchemaIntrospectionResult introspection,
         CleanupPlan plan,
         CleanupProfile profile,
         List<string> notes,
@@ -385,6 +442,7 @@ ORDER BY COUNT(*) DESC";
             .OrderByDescending(g => g.Min(s => s.Order))
             .ToList();
 
+        await SetPhaseAsync(connection, runId, $"preparing the working sets: {tables.Count:N0} table(s)", cancellationToken);
         foreach (var group in tables.Where(g => g.Any(s => s.UsesStaging)))
         {
             if (await ObjectExistsAsync(connection, group.Key, cancellationToken))
@@ -395,9 +453,13 @@ ORDER BY COUNT(*) DESC";
             }
         }
 
-        total += await CollectAsync(connection, tables, profile, notes, cancellationToken);
+        var staged = await StagedTablesAsync(connection, tables, notes, cancellationToken);
+        var outgoing = BuildOutgoing(staged, notes);
+        await ProtectAsync(connection, runId, staged, outgoing, profile, notes, cancellationToken);
+        total += await CollectAsync(connection, runId, staged, outgoing, profile, notes, cancellationToken);
+        await ReleaseKeptLinksAsync(connection, runId, introspection, outgoing, profile, notes, cancellationToken);
 
-        foreach (var step in plan.Steps.Where(s => s.Action == CleanupAction.ReverseGarbageCollect))
+        foreach (var step in plan.Steps.Where(s => s.Action is CleanupAction.ReverseGarbageCollect or CleanupAction.CollectOwnedRows))
         {
             if (step.Column is null || step.ParentTable is null)
             {
@@ -426,10 +488,251 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
         return total;
     }
 
-    private static async Task<long> CollectAsync(
+    private static List<string> KeptWithDataIds(CleanupProfile profile, string table)
+    {
+        if (!profile.KeepIds.TryGetValue(table, out var ids) || ids.Count == 0)
+        {
+            return new List<string>();
+        }
+
+        if (!profile.KeepRecordDropDataIds.TryGetValue(table, out var dropData) || dropData.Count == 0)
+        {
+            return ids.ToList();
+        }
+
+        var cascadeOnly = new HashSet<string>(dropData, StringComparer.OrdinalIgnoreCase);
+        return ids.Where(id => !cascadeOnly.Contains(id)).ToList();
+    }
+
+    private static async Task ProtectAsync(
+        SqlConnection connection,
+        Guid runId,
+        Dictionary<string, List<CleanupPlanStep>> staged,
+        Dictionary<string, List<CleanupPlanStep>> outgoing,
+        CleanupProfile profile,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
+        foreach (string table in staged.Keys)
+        {
+            await CreateStagingAsync(connection, KeepPrefix + table, cancellationToken);
+            await CreateStagingAsync(connection, KeepFrontierPrefix + table, cancellationToken);
+            await CreateStagingAsync(connection, KeepPendingPrefix + table, cancellationToken);
+        }
+
+        var queue = new Queue<string>();
+        var queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total = 0;
+        foreach (string table in staged.Keys)
+        {
+            var ids = KeptWithDataIds(profile, table);
+            if (ids.Count == 0)
+            {
+                continue;
+            }
+
+            var values = ids.Select(id => "'" + id.Replace("'", "''") + "'");
+            string seed = $@"
+INSERT INTO {Quote(KeepPendingPrefix + table)} (Id)
+SELECT DISTINCT t.Id
+FROM {Quote(table)} t
+WHERE t.Id IN ({string.Join(", ", values)})
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + table)} d WHERE d.Id = t.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPendingPrefix + table)} q WHERE q.Id = t.Id)";
+            if (await ExecuteAsync(connection, seed, cancellationToken) > 0 && queued.Add(table))
+            {
+                queue.Enqueue(table);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string table = queue.Dequeue();
+            queued.Remove(table);
+            await SetPhaseAsync(connection, runId, $"protecting kept records: {table}, {total:N0} row(s) held, {queue.Count:N0} table(s) queued", cancellationToken);
+            long promoted = await PromoteAsync(connection, table, KeepPrefix, KeepFrontierPrefix, KeepPendingPrefix, cancellationToken);
+            if (promoted == 0)
+            {
+                continue;
+            }
+
+            total += promoted;
+            if (!outgoing.TryGetValue(table, out var edges))
+            {
+                continue;
+            }
+
+            foreach (var step in edges)
+            {
+                if (step.Column is null || step.ParentTable is null)
+                {
+                    continue;
+                }
+
+                string filter = step.FilterColumn is null || step.FilterValue is null
+                    ? string.Empty
+                    : $" AND c.{Quote(step.FilterColumn)} = '{step.FilterValue.Replace("'", "''")}'";
+                string push = $@"
+INSERT INTO {Quote(KeepPendingPrefix + step.Table)} (Id)
+SELECT DISTINCT c.Id
+FROM {Quote(step.Table)} c
+JOIN {Quote(KeepFrontierPrefix + step.ParentTable)} f ON f.Id = c.{Quote(step.Column)}
+WHERE NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} d WHERE d.Id = c.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPendingPrefix + step.Table)} q WHERE q.Id = c.Id){filter}";
+                if (await ExecuteAsync(connection, push, cancellationToken) > 0 && queued.Add(step.Table))
+                {
+                    queue.Enqueue(step.Table);
+                }
+            }
+        }
+
+        await ReleaseFrontierAsync(connection, KeepFrontierPrefix, cancellationToken);
+        await ReleaseFrontierAsync(connection, KeepPendingPrefix, cancellationToken);
+        if (total > 0)
+        {
+            notes.Add($"{total:N0} row(s) are held back because they belong to a record kept with its data: they stay out of the delete set and their links to deleted records are released");
+        }
+    }
+
+    private static async Task ReleaseKeptLinksAsync(
+        SqlConnection connection,
+        Guid runId,
+        SchemaIntrospectionResult introspection,
+        Dictionary<string, List<CleanupPlanStep>> outgoing,
+        CleanupProfile profile,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
+        var ownCompany = await ReadOwnCompanyAccountAsync(connection, profile, cancellationToken);
+        var carrying = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var edges in outgoing.Values)
+        {
+            foreach (var step in edges)
+            {
+                if (carrying.Contains(step.Table))
+                {
+                    continue;
+                }
+
+                string keep = KeepPrefix + step.Table;
+                if (!await ObjectExistsAsync(connection, keep, cancellationToken))
+                {
+                    continue;
+                }
+
+                long rows = Convert.ToInt64(await ScalarAsync(connection, $"SELECT COUNT_BIG(*) FROM {Quote(keep)}", cancellationToken));
+                if (rows > 0)
+                {
+                    carrying.Add(step.Table);
+                }
+            }
+        }
+
+        if (carrying.Count == 0)
+        {
+            return;
+        }
+
+        var dropped = new List<string>();
+        long released = 0;
+        long forced = 0;
+        for (int pass = 0; pass < OrphanPassLimit; pass++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await SetPhaseAsync(connection, runId, $"releasing links of kept rows: pass {pass + 1} of {OrphanPassLimit}, {released:N0} released so far", cancellationToken);
+            long moved = 0;
+            foreach (var edges in outgoing.Values)
+            {
+                foreach (var step in edges)
+                {
+                    if (step.Column is null || step.ParentTable is null || !carrying.Contains(step.Table))
+                    {
+                        continue;
+                    }
+
+                    string join = $@"
+FROM {Quote(step.Table)} c
+JOIN {Quote(KeepPrefix + step.Table)} k ON k.Id = c.Id
+JOIN {Quote(StagingPrefix + step.ParentTable)} d ON d.Id = c.{Quote(step.Column)}";
+                    string? replacement = ReplacementFor(step.ParentTable, ownCompany);
+                    bool nullable = IsNullableColumn(introspection, step.Table, step.Column);
+                    if (nullable || replacement is not null)
+                    {
+                        string value = replacement is not null ? "'" + replacement + "'" : "NULL";
+                        long cleared = await ExecuteAsync(connection, $"UPDATE c SET c.{Quote(step.Column)} = {value}{join}", cancellationToken);
+                        moved += cleared;
+                        released += cleared;
+                        continue;
+                    }
+
+                    long given = await ExecuteAsync(connection, $@"
+INSERT INTO {Quote(StagingPrefix + step.Table)} (Id)
+SELECT DISTINCT c.Id{join}
+WHERE NOT EXISTS (SELECT 1 FROM {Quote(StagingPrefix + step.Table)} s WHERE s.Id = c.Id)", cancellationToken);
+                    if (given == 0)
+                    {
+                        continue;
+                    }
+
+                    await ExecuteAsync(connection, $@"
+DELETE k
+FROM {Quote(KeepPrefix + step.Table)} k
+JOIN {Quote(StagingPrefix + step.Table)} s ON s.Id = k.Id", cancellationToken);
+                    moved += given;
+                    forced += given;
+                    dropped.Add($"{step.Table}.{step.Column} -> {step.ParentTable}");
+                }
+            }
+
+            if (moved == 0)
+            {
+                break;
+            }
+        }
+
+        if (released > 0)
+        {
+            notes.Add($"{released:N0} link(s) of held back rows were released: the column was emptied or moved to the supervisor so the parent row can go");
+        }
+
+        if (forced > 0)
+        {
+            notes.Add($"{forced:N0} held back row(s) are deleted after all because the column that points at a deleted record cannot be emptied and has no replacement: " + string.Join("; ", dropped.Distinct().Take(5)));
+        }
+    }
+
+    private static string? ReplacementFor(string parentTable, Guid? ownCompany)
+    {
+        if (string.Equals(parentTable, "Contact", StringComparison.OrdinalIgnoreCase))
+        {
+            return SupervisorContactId;
+        }
+
+        if (string.Equals(parentTable, "SysAdminUnit", StringComparison.OrdinalIgnoreCase))
+        {
+            return SupervisorUserId;
+        }
+
+        if (string.Equals(parentTable, AccountTable, StringComparison.OrdinalIgnoreCase) && ownCompany is not null)
+        {
+            return ownCompany.Value.ToString();
+        }
+
+        return null;
+    }
+
+    private static bool IsNullableColumn(SchemaIntrospectionResult introspection, string table, string column)
+    {
+        return introspection.ForeignKeys.Any(fk =>
+            string.Equals(fk.ParentTable, table, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(fk.ParentColumn, column, StringComparison.OrdinalIgnoreCase)
+            && fk.IsParentColumnNullable);
+    }
+
+    private static async Task<Dictionary<string, List<CleanupPlanStep>>> StagedTablesAsync(
         SqlConnection connection,
         List<IGrouping<string, CleanupPlanStep>> tables,
-        CleanupProfile profile,
         List<string> notes,
         CancellationToken cancellationToken)
     {
@@ -450,6 +753,13 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
             staged[group.Key] = group.Where(s => s.UsesStaging).OrderBy(s => s.Order).ToList();
         }
 
+        return staged;
+    }
+
+    private static Dictionary<string, List<CleanupPlanStep>> BuildOutgoing(
+        Dictionary<string, List<CleanupPlanStep>> staged,
+        List<string> notes)
+    {
         var outgoing = new Dictionary<string, List<CleanupPlanStep>>(StringComparer.OrdinalIgnoreCase);
         var unreachable = new List<string>();
         foreach (var steps in staged.Values)
@@ -477,6 +787,23 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
             }
         }
 
+        if (unreachable.Count > 0)
+        {
+            notes.Add($"{unreachable.Count} edge(s) point at a parent that has no working set and were never walked: " + string.Join("; ", unreachable.Take(5)));
+        }
+
+        return outgoing;
+    }
+
+    private static async Task<long> CollectAsync(
+        SqlConnection connection,
+        Guid runId,
+        Dictionary<string, List<CleanupPlanStep>> staged,
+        Dictionary<string, List<CleanupPlanStep>> outgoing,
+        CleanupProfile profile,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
         var queue = new Queue<string>();
         var queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var visits = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -484,8 +811,10 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
         long edgesRun = 0;
         long edgesCarrying = 0;
 
+        int seedDone = 0;
         foreach (var pair in staged)
         {
+            await SetPhaseAsync(connection, runId, $"marking rows to delete: {pair.Key}, table {++seedDone:N0} of {staged.Count:N0}", cancellationToken);
             long seeded = 0;
             foreach (var step in pair.Value)
             {
@@ -512,6 +841,7 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
             string table = queue.Dequeue();
             queued.Remove(table);
             visits[table] = visits.TryGetValue(table, out int seen) ? seen + 1 : 1;
+            await SetPhaseAsync(connection, runId, $"following links to delete: {table}, {total:N0} row(s) marked, {queue.Count:N0} table(s) queued", cancellationToken);
 
             long promoted = await PromoteFrontierAsync(connection, table, cancellationToken);
             if (promoted == 0)
@@ -544,11 +874,6 @@ WHERE p.{Quote(step.Column)} IS NOT NULL
 
         var deepest = visits.OrderByDescending(v => v.Value).FirstOrDefault();
         notes.Add($"the delete set closed on an empty queue, so the order the tables were walked in cannot leave rows behind: {edgesRun:N0} edge(s) executed, {edgesCarrying:N0} carried rows, the longest chain made {deepest.Value} round(s) through {deepest.Key}");
-        if (unreachable.Count > 0)
-        {
-            notes.Add($"{unreachable.Count} edge(s) point at a parent that has no working set and were never walked: " + string.Join("; ", unreachable.Take(5)));
-        }
-
         await ReleaseFrontierAsync(connection, FrontierPrefix, cancellationToken);
         await ReleaseFrontierAsync(connection, PendingPrefix, cancellationToken);
         return total;
@@ -569,7 +894,8 @@ INSERT INTO {Quote(PendingPrefix + step.Table)} (Id)
 SELECT DISTINCT t.Id
 FROM {Quote(step.Table)} t
 WHERE NOT EXISTS (SELECT 1 FROM {Quote(StagingPrefix + step.Table)} d WHERE d.Id = t.Id)
-  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = t.Id){keep}{rootFilter}";
+  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = t.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = t.Id){keep}{rootFilter}";
         return await ExecuteAsync(connection, sql, cancellationToken);
     }
 
@@ -593,18 +919,30 @@ FROM {Quote(step.Table)} c
 LEFT JOIN {Quote(step.ParentTable)} p ON p.Id = c.{Quote(step.Column)}
 WHERE c.{Quote(step.Column)} IS NOT NULL AND p.Id IS NULL{filter}
   AND NOT EXISTS (SELECT 1 FROM {Quote(StagingPrefix + step.Table)} d WHERE d.Id = c.Id)
-  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = c.Id)";
+  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = c.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = c.Id)";
         return await ExecuteAsync(connection, sql, cancellationToken);
     }
 
-    private static async Task<long> PromoteFrontierAsync(
+    private static Task<long> PromoteFrontierAsync(
         SqlConnection connection,
         string table,
         CancellationToken cancellationToken)
     {
-        string frontier = Quote(FrontierPrefix + table);
-        string pending = Quote(PendingPrefix + table);
-        string main = Quote(StagingPrefix + table);
+        return PromoteAsync(connection, table, StagingPrefix, FrontierPrefix, PendingPrefix, cancellationToken);
+    }
+
+    private static async Task<long> PromoteAsync(
+        SqlConnection connection,
+        string table,
+        string mainPrefix,
+        string frontierPrefix,
+        string pendingPrefix,
+        CancellationToken cancellationToken)
+    {
+        string frontier = Quote(frontierPrefix + table);
+        string pending = Quote(pendingPrefix + table);
+        string main = Quote(mainPrefix + table);
         string move = $@"
 DELETE FROM {frontier};
 INSERT INTO {frontier} (Id)
@@ -631,13 +969,23 @@ DELETE FROM {pending};";
             ? string.Empty
             : $" AND c.{Quote(step.FilterColumn)} = '{step.FilterValue.Replace("'", "''")}'";
         string childKeep = BuildKeepPredicate(profile, step.Table, "c");
+        if (step.Table.StartsWith("Sys", StringComparison.OrdinalIgnoreCase))
+        {
+            var staying = KeptRowIds(profile, step.ParentTable);
+            if (staying.Count > 0)
+            {
+                string stayingIds = string.Join(", ", staying.Select(id => "'" + id.Replace("'", "''") + "'"));
+                childKeep += $" AND (c.{Quote(step.Column)} IS NULL OR c.{Quote(step.Column)} NOT IN ({stayingIds}))";
+            }
+        }
         string sql = $@"
 INSERT INTO {Quote(PendingPrefix + step.Table)} (Id)
 SELECT DISTINCT c.Id
 FROM {Quote(step.Table)} c
 JOIN {Quote(FrontierPrefix + step.ParentTable)} f ON f.Id = c.{Quote(step.Column)}
 WHERE NOT EXISTS (SELECT 1 FROM {Quote(StagingPrefix + step.Table)} d WHERE d.Id = c.Id)
-  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = c.Id){filter}{childKeep}";
+  AND NOT EXISTS (SELECT 1 FROM {Quote(PendingPrefix + step.Table)} q WHERE q.Id = c.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = c.Id){filter}{childKeep}";
         return await ExecuteAsync(connection, sql, cancellationToken);
     }
 
@@ -678,6 +1026,17 @@ IF @sql <> N'' EXEC sp_executesql @sql;";
         return string.Empty;
     }
 
+    private static List<string> KeptRowIds(CleanupProfile profile, string table)
+    {
+        var always = AlwaysKeptIds(table);
+        if (!profile.KeepIds.TryGetValue(table, out var ids) || ids.Count == 0)
+        {
+            return always;
+        }
+
+        return ids.Concat(always).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     private static List<string> AlwaysKeptIds(string table)
     {
         if (string.Equals(table, "SysAdminUnit", StringComparison.OrdinalIgnoreCase))
@@ -707,8 +1066,8 @@ IF @sql <> N'' EXEC sp_executesql @sql;";
         }
 
         var cascadeOnly = new HashSet<string>(dropData, StringComparer.OrdinalIgnoreCase);
-        return ids.Where(id => !cascadeOnly.Contains(id))
-            .Concat(always)
+        return ids.Concat(always)
+            .Where(id => !cascadeOnly.Contains(id))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
@@ -716,12 +1075,19 @@ IF @sql <> N'' EXEC sp_executesql @sql;";
     private static string CascadeOnlyExclusion(CleanupProfile profile, string table, string alias)
     {
         string structural = StructuralKeepPredicate(table, alias);
-        if (!profile.KeepRecordDropDataIds.TryGetValue(table, out var ids) || ids.Count == 0)
+        var spared = new List<string>(AlwaysKeptIds(table));
+        if (profile.KeepRecordDropDataIds.TryGetValue(table, out var ids))
+        {
+            spared.AddRange(ids);
+        }
+
+        var unique = spared.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (unique.Count == 0)
         {
             return structural;
         }
 
-        var values = ids.Select(id => "'" + id.Replace("'", "''") + "'");
+        var values = unique.Select(id => "'" + id.Replace("'", "''") + "'");
         return structural + " AND " + alias + ".Id NOT IN (" + string.Join(", ", values) + ")";
     }
 
@@ -732,18 +1098,35 @@ IF @sql <> N'' EXEC sp_executesql @sql;";
         CleanupPlanStep step,
         Guid? supervisor,
         Guid? supervisorUnit,
+        Guid? ownCompany,
         long planned,
         CleanupProfile profile,
         CancellationToken cancellationToken)
     {
         long affected = 0;
 
+        string heldBack = await HasRowsAsync(connection, KeepPrefix + step.Table, cancellationToken)
+            ? $"NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = t.Id)"
+            : string.Empty;
         if (step.Action == CleanupAction.DeleteAllRows && !step.UsesStaging)
         {
+            var plainConditions = new List<string>();
+            if (heldBack.Length > 0)
+            {
+                plainConditions.Add(heldBack);
+            }
+
+            string plainSpared = CascadeOnlyExclusion(profile, step.Table, "t");
+            if (plainSpared.Length > 0)
+            {
+                plainConditions.Add(plainSpared.Substring(" AND ".Length));
+            }
+
+            string plainHeld = plainConditions.Count == 0 ? string.Empty : " WHERE " + string.Join(" AND ", plainConditions);
             while (true)
             {
                 await using var plainTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
-                string plainSql = $"DELETE TOP ({BatchSize}) FROM {Quote(step.Table)}";
+                string plainSql = $"DELETE TOP ({BatchSize}) t FROM {Quote(step.Table)} t{plainHeld}{SingleThread}";
                 long plainBatch = await ExecuteAsync(connection, plainSql, cancellationToken, plainTransaction);
                 affected += plainBatch;
                 await MarkStepAsync(connection, plainTransaction, runId, step.Order, plainBatch == 0 ? "done" : "running", planned, affected, null, cancellationToken);
@@ -770,18 +1153,38 @@ IF @sql <> N'' EXEC sp_executesql @sql;";
             {
                 await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
                 string top = step.Strategy == CleanupStrategy.SingleStatement ? string.Empty : $"TOP ({BatchSize}) ";
-                string leafOnly = step.SelfReferenceColumn is null
-                    ? string.Empty
-                    : $" WHERE NOT EXISTS (SELECT 1 FROM {Quote(step.Table)} child WHERE child.{Quote(step.SelfReferenceColumn)} = t.Id)";
-                string spared = CascadeOnlyExclusion(profile, step.Table, "t");
-                if (spared.Length > 0 && leafOnly.Length == 0)
+                var conditions = new List<string>();
+                if (step.SelfReferenceColumn is not null)
                 {
-                    spared = " WHERE" + spared.Substring(" AND".Length);
+                    conditions.Add($"NOT EXISTS (SELECT 1 FROM {Quote(step.Table)} child WHERE child.{Quote(step.SelfReferenceColumn)} = t.Id)");
                 }
+
+                string spared = CascadeOnlyExclusion(profile, step.Table, "t");
+                if (spared.Length > 0)
+                {
+                    conditions.Add(spared.Substring(" AND ".Length));
+                }
+
+                if (step.Table.StartsWith("Sys", StringComparison.OrdinalIgnoreCase) && step.Column is not null && step.ParentTable is not null)
+                {
+                    var staying = KeptRowIds(profile, step.ParentTable);
+                    if (staying.Count > 0)
+                    {
+                        string stayingIds = string.Join(", ", staying.Select(id => "'" + id.Replace("'", "''") + "'"));
+                        conditions.Add($"(t.{Quote(step.Column)} IS NULL OR t.{Quote(step.Column)} NOT IN ({stayingIds}))");
+                    }
+                }
+
+                if (heldBack.Length > 0)
+                {
+                    conditions.Add(heldBack);
+                }
+
+                string where = conditions.Count == 0 ? string.Empty : " WHERE " + string.Join(" AND ", conditions);
                 string sql = $@"
 DELETE {top}t
 FROM {Quote(step.Table)} t
-JOIN {staging} d ON d.Id = t.{Quote(joinColumn)}{leafOnly}{spared}";
+JOIN {staging} d ON d.Id = t.{Quote(joinColumn)}{where}{(top.Length == 0 ? string.Empty : SingleThread)}";
                 long batch = await ExecuteAsync(connection, sql, cancellationToken, transaction);
                 affected += batch;
                 await MarkStepAsync(connection, transaction, runId, step.Order, batch == 0 ? "done" : "running", planned, affected, null, cancellationToken);
@@ -804,8 +1207,11 @@ JOIN {staging} d ON d.Id = t.{Quote(joinColumn)}{leafOnly}{spared}";
             string clearFilter = step.FilterColumn is null || step.FilterValue is null
                 ? string.Empty
                 : $" AND c.{Quote(step.FilterColumn)} = '{step.FilterValue.Replace("'", "''")}'";
-            string newValue = step.Action == CleanupAction.RepointOrphanAuthor && supervisor is not null
-                ? "'" + supervisor.Value + "'"
+            Guid? author = step.Action == CleanupAction.RepointOrphanAuthor
+                ? RepointTarget(profile, step.ParentTable) ?? supervisor
+                : null;
+            string newValue = author is not null
+                ? "'" + author.Value + "'"
                 : "NULL";
             await using var clearTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
             string clearSql = $@"
@@ -816,6 +1222,51 @@ WHERE c.{Quote(step.Column)} IS NOT NULL AND p.Id IS NULL{clearFilter}";
             affected = await ExecuteAsync(connection, clearSql, cancellationToken, clearTransaction);
             await MarkStepAsync(connection, clearTransaction, runId, step.Order, "done", planned, affected, null, cancellationToken);
             await clearTransaction.CommitAsync(cancellationToken);
+            return affected;
+        }
+
+        if (step.Action is CleanupAction.CollectOwnedRows or CleanupAction.CollectOwnedHolderRows)
+        {
+            string ownedSetTable = step.Action == CleanupAction.CollectOwnedRows
+                ? ReverseStagingPrefix + step.Table
+                : ReverseStagingPrefix + (step.ParentTable ?? string.Empty);
+            if (!await ObjectExistsAsync(connection, ownedSetTable, cancellationToken))
+            {
+                await MarkStepAsync(connection, null, runId, step.Order, "skipped", planned, 0, "the set of owned rows is gone", cancellationToken);
+                return 0;
+            }
+
+            string ownedStaging = Quote(ownedSetTable);
+            string stillHeld = string.Empty;
+            if (step.Action == CleanupAction.CollectOwnedRows)
+            {
+                var holders = introspection.ForeignKeys
+                    .Where(fk => string.Equals(fk.ReferencedTable, step.Table, StringComparison.OrdinalIgnoreCase))
+                    .Where(fk => !string.Equals(fk.ParentTable, step.Table, StringComparison.OrdinalIgnoreCase))
+                    .Where(fk => !fk.IsDisabled)
+                    .GroupBy(fk => fk.ParentTable + "." + fk.ParentColumn, StringComparer.OrdinalIgnoreCase)
+                    .Select(group => group.First())
+                    .Select(fk => $"NOT EXISTS (SELECT 1 FROM {Quote(fk.ParentTable)} h WHERE h.{Quote(fk.ParentColumn)} = t.Id)")
+                    .ToList();
+                if (holders.Count > 0)
+                {
+                    stillHeld = " WHERE " + string.Join(" AND ", holders);
+                }
+            }
+
+            await using var ownedTransaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
+            string ownedSql = step.Action == CleanupAction.CollectOwnedRows
+                ? $@"
+DELETE t
+FROM {Quote(step.Table)} t
+JOIN {ownedStaging} d ON d.Id = t.Id{stillHeld}"
+                : $@"
+DELETE t
+FROM {Quote(step.Table)} t
+JOIN {ownedStaging} d ON d.Id = t.{Quote(step.Column!)}";
+            affected += await ExecuteAsync(connection, ownedSql, cancellationToken, ownedTransaction);
+            await MarkStepAsync(connection, ownedTransaction, runId, step.Order, "done", planned, affected, null, cancellationToken);
+            await ownedTransaction.CommitAsync(cancellationToken);
             return affected;
         }
 
@@ -857,6 +1308,8 @@ JOIN {staging} d ON d.Id = t.Id{stillUsed}";
                     break;
                 }
             }
+
+            await MarkStepAsync(connection, null, runId, step.Order, "done", planned, affected, null, cancellationToken);
             return affected;
         }
 
@@ -873,18 +1326,53 @@ JOIN {staging} d ON d.Id = t.Id{stillUsed}";
                 return 0;
             }
 
-            Guid? replacement = string.Equals(step.ParentTable, "SysAdminUnit", StringComparison.OrdinalIgnoreCase)
-                ? supervisorUnit
-                : supervisor;
+            Guid? chosen = RepointTarget(profile, step.ParentTable);
+            Guid? replacement = chosen ?? supervisor;
+            Guid? keepReplacement = chosen;
+            if (chosen is null)
+            {
+                if (string.Equals(step.ParentTable, "SysAdminUnit", StringComparison.OrdinalIgnoreCase))
+                {
+                    replacement = supervisorUnit;
+                    keepReplacement = supervisorUnit;
+                }
+                else if (string.Equals(step.ParentTable, AccountTable, StringComparison.OrdinalIgnoreCase))
+                {
+                    replacement = ownCompany;
+                    keepReplacement = ownCompany;
+                }
+                else if (string.Equals(step.ParentTable, "Contact", StringComparison.OrdinalIgnoreCase))
+                {
+                    keepReplacement = supervisor;
+                }
+            }
+
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
+            string survivors = string.Empty;
+            if (step.Action == CleanupAction.SetNull && keepReplacement is not null)
+            {
+                var kept = KeptRowIds(profile, step.Table);
+                if (kept.Count > 0)
+                {
+                    string ids = string.Join(", ", kept.Select(id => "'" + id.Replace("'", "''") + "'"));
+                    string moveSql = $@"
+UPDATE t SET t.{Quote(step.Column)} = '{keepReplacement.Value}'
+FROM {Quote(step.Table)} t
+JOIN {Quote(parentStaging)} p ON p.Id = t.{Quote(step.Column)}
+WHERE t.Id IN ({ids}) AND t.Id <> '{keepReplacement.Value}'";
+                    affected += await ExecuteAsync(connection, moveSql, cancellationToken, transaction);
+                    survivors = $" WHERE t.Id NOT IN ({ids}) OR t.Id = '{keepReplacement.Value}'";
+                }
+            }
+
             string value = step.Action == CleanupAction.SetNull || replacement is null
                 ? "NULL"
                 : "'" + replacement.Value.ToString() + "'";
-            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
             string sql = $@"
 UPDATE t SET t.{Quote(step.Column)} = {value}
 FROM {Quote(step.Table)} t
-JOIN {Quote(parentStaging)} p ON p.Id = t.{Quote(step.Column)}";
-            affected = await ExecuteAsync(connection, sql, cancellationToken, transaction);
+JOIN {Quote(parentStaging)} p ON p.Id = t.{Quote(step.Column)}{survivors}";
+            affected += await ExecuteAsync(connection, sql, cancellationToken, transaction);
             await MarkStepAsync(connection, transaction, runId, step.Order, "done", planned, affected, null, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return affected;
@@ -932,7 +1420,8 @@ JOIN {Quote(parentStaging)} p ON p.Id = t.{Quote(step.Column)}";
         string staging = step.Action switch
         {
             CleanupAction.DeleteLinkedRows or CleanupAction.DeleteAllRows or CleanupAction.DeleteOrphans => StagingPrefix + step.Table,
-            CleanupAction.ReverseGarbageCollect => ReverseStagingPrefix + step.Table,
+            CleanupAction.ReverseGarbageCollect or CleanupAction.CollectOwnedRows => ReverseStagingPrefix + step.Table,
+            CleanupAction.CollectOwnedHolderRows => ReverseStagingPrefix + (step.ParentTable ?? string.Empty),
             _ => StagingPrefix + (step.ParentTable ?? string.Empty)
         };
 
@@ -941,7 +1430,7 @@ JOIN {Quote(parentStaging)} p ON p.Id = t.{Quote(step.Column)}";
             return 0;
         }
 
-        if (step.Action is CleanupAction.SetNull or CleanupAction.RepointToSupervisor)
+        if (step.Action is CleanupAction.SetNull or CleanupAction.RepointToSupervisor or CleanupAction.CollectOwnedHolderRows)
         {
             if (step.Column is null)
             {
@@ -1101,6 +1590,75 @@ WHERE c.{Quote(probe.ChildColumn)} IS NOT NULL AND p.{Quote(probe.ParentColumn)}
         return value?.ToString() ?? string.Empty;
     }
 
+    private static Guid? RepointTarget(CleanupProfile profile, string? parentTable)
+    {
+        if (parentTable is null || profile.RepointTargets is null)
+        {
+            return null;
+        }
+
+        if (!profile.RepointTargets.TryGetValue(parentTable, out var raw) || !Guid.TryParse(raw, out var id))
+        {
+            return null;
+        }
+
+        return KeptRowIds(profile, parentTable).Contains(id.ToString(), StringComparer.OrdinalIgnoreCase) ? id : null;
+    }
+
+    private static IReadOnlyList<string> TablesWithoutRepointTarget(CleanupPlan plan, CleanupProfile profile)
+    {
+        var missing = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (plan.MissingRepointTargets is not null)
+        {
+            foreach (var table in plan.MissingRepointTargets)
+            {
+                missing.Add(table);
+            }
+        }
+
+        foreach (var step in plan.Steps)
+        {
+            if (step.Action is not (CleanupAction.RepointToSupervisor or CleanupAction.RepointOrphanAuthor) || step.ParentTable is null)
+            {
+                continue;
+            }
+
+            if (RepointTarget(profile, step.ParentTable) is not null)
+            {
+                continue;
+            }
+
+            if (KeptRowIds(profile, step.ParentTable).Count > 0)
+            {
+                missing.Add(step.ParentTable);
+            }
+        }
+
+        return missing.ToList();
+    }
+
+    private static async Task<Guid?> ReadOwnCompanyAccountAsync(SqlConnection connection, CleanupProfile profile, CancellationToken cancellationToken)
+    {
+        if (!await ObjectExistsAsync(connection, AccountTable, cancellationToken))
+        {
+            return null;
+        }
+
+        var kept = KeptRowIds(profile, AccountTable);
+        if (kept.Count == 0)
+        {
+            return null;
+        }
+
+        string values = string.Join(", ", kept.Select(id => "'" + id.Replace("'", "''") + "'"));
+        string sql = $@"
+SELECT TOP 1 a.Id
+FROM {Quote(AccountTable)} a
+WHERE a.Id IN ({values})
+ORDER BY CASE WHEN a.TypeId = '{OwnCompanyAccountTypeId}' THEN 0 ELSE 1 END, a.Id";
+        return await ScalarAsync(connection, sql, cancellationToken) is Guid found ? found : null;
+    }
+
     private static async Task<Guid?> ReadSupervisorUnitAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
         const string sql = "SELECT TOP 1 Id FROM SysAdminUnit WHERE Name = 'Supervisor'";
@@ -1131,7 +1689,8 @@ CREATE TABLE _ch_cleanup_run (
     BeforeFingerprint nvarchar(64) NULL,
     BeforeProcessStateRows bigint NULL,
     BeforeOrphans bigint NULL,
-    MaterializedRows bigint NULL
+    MaterializedRows bigint NULL,
+    Phase nvarchar(200) NULL
 );
 IF OBJECT_ID('_ch_cleanup_step') IS NULL
 CREATE TABLE _ch_cleanup_step (
@@ -1177,7 +1736,8 @@ CREATE TABLE _ch_cleanup_schema_change (
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeFingerprint') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeFingerprint nvarchar(64) NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeProcessStateRows') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeProcessStateRows bigint NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeOrphans') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeOrphans bigint NULL;
-IF COL_LENGTH('_ch_cleanup_run', 'MaterializedRows') IS NULL ALTER TABLE _ch_cleanup_run ADD MaterializedRows bigint NULL;";
+IF COL_LENGTH('_ch_cleanup_run', 'MaterializedRows') IS NULL ALTER TABLE _ch_cleanup_run ADD MaterializedRows bigint NULL;
+IF COL_LENGTH('_ch_cleanup_run', 'Phase') IS NULL ALTER TABLE _ch_cleanup_run ADD Phase nvarchar(200) NULL;";
         await ExecuteAsync(connection, sql, cancellationToken);
     }
 
@@ -1228,20 +1788,41 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
 
     private sealed record ResumeState(string Fingerprint, int StepCount, Snapshot Before, HashSet<int> FinishedSteps, long Materialized);
 
-    private static async Task InsertRunAsync(SqlConnection connection, Guid runId, CleanupPlan plan, bool dryRun, Snapshot before, CancellationToken cancellationToken)
+    private static async Task InsertRunAsync(SqlConnection connection, Guid runId, CleanupPlan plan, bool dryRun, CancellationToken cancellationToken)
     {
         const string sql = @"
-INSERT INTO _ch_cleanup_run (Id, ProfileName, StartedOn, Status, SchemaFingerprint, DryRun, StepCount, BeforeFingerprint, BeforeProcessStateRows, BeforeOrphans)
-VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @beforeFingerprint, @beforeProcess, @beforeOrphans)";
+INSERT INTO _ch_cleanup_run (Id, ProfileName, StartedOn, Status, SchemaFingerprint, DryRun, StepCount, Phase)
+VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @phase)";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@id", runId);
         command.Parameters.AddWithValue("@profile", plan.ProfileName);
         command.Parameters.AddWithValue("@fingerprint", plan.SchemaFingerprint);
         command.Parameters.AddWithValue("@dry", dryRun);
         command.Parameters.AddWithValue("@steps", plan.Steps.Count);
-        command.Parameters.AddWithValue("@beforeFingerprint", before.Fingerprint);
-        command.Parameters.AddWithValue("@beforeProcess", before.ProcessStateRows);
-        command.Parameters.AddWithValue("@beforeOrphans", before.Orphans);
+        command.Parameters.AddWithValue("@phase", "starting");
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task SaveBeforeAsync(SqlConnection connection, Guid runId, Snapshot before, CancellationToken cancellationToken)
+    {
+        const string sql = @"
+UPDATE _ch_cleanup_run
+SET BeforeFingerprint = @fingerprint, BeforeProcessStateRows = @process, BeforeOrphans = @orphans
+WHERE Id = @id";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@id", runId);
+        command.Parameters.AddWithValue("@fingerprint", before.Fingerprint);
+        command.Parameters.AddWithValue("@process", before.ProcessStateRows);
+        command.Parameters.AddWithValue("@orphans", before.Orphans);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task SetPhaseAsync(SqlConnection connection, Guid runId, string phase, CancellationToken cancellationToken)
+    {
+        const string sql = "UPDATE _ch_cleanup_run SET Phase = @phase WHERE Id = @id";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@id", runId);
+        command.Parameters.AddWithValue("@phase", phase.Length == 0 ? (object)DBNull.Value : phase);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -1386,7 +1967,7 @@ SELECT t.name, SUM(p.rows)
 FROM sys.tables t
 JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
 WHERE SCHEMA_NAME(t.schema_id) = 'dbo'
-  AND (t.name LIKE '{StagingPrefix}%' OR t.name LIKE '{ReverseStagingPrefix}%' OR t.name LIKE '{FrontierPrefix}%' OR t.name LIKE '{PendingPrefix}%')
+  AND (t.name LIKE '{StagingPrefix}%' OR t.name LIKE '{ReverseStagingPrefix}%' OR t.name LIKE '{FrontierPrefix}%' OR t.name LIKE '{PendingPrefix}%' OR t.name LIKE '{KeepPrefix}%' OR t.name LIKE '{KeepFrontierPrefix}%' OR t.name LIKE '{KeepPendingPrefix}%')
 GROUP BY t.name";
         await using (var command = new SqlCommand(query, connection) { CommandTimeout = 0 })
         {
@@ -1433,6 +2014,18 @@ IF OBJECT_ID(N'{name.Replace("'", "''")}') IS NULL
 CREATE TABLE {Quote(name)} (Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED);
 DELETE FROM {Quote(name)};";
         await ExecuteAsync(connection, sql, cancellationToken);
+    }
+
+    private static async Task<bool> HasRowsAsync(SqlConnection connection, string name, CancellationToken cancellationToken)
+    {
+        if (!await ObjectExistsAsync(connection, name, cancellationToken))
+        {
+            return false;
+        }
+
+        await using var command = new SqlCommand($"SELECT TOP (1) 1 FROM {Quote(name)}", connection) { CommandTimeout = 0 };
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return value is not null && value is not DBNull;
     }
 
     private static async Task<bool> ObjectExistsAsync(SqlConnection connection, string name, CancellationToken cancellationToken)

@@ -19,11 +19,6 @@
       "Reason": "platform table of this product: the decision holds for every database of the same product and version"
     },
     {
-      "Table": "LDAPUserInLDAPGroup",
-      "Action": "Empty",
-      "Reason": "platform table of this product: the decision holds for every database of the same product and version"
-    },
-    {
       "Table": "MailboxSyncSettings",
       "Action": "Clean",
       "Reason": "platform table of this product: the decision holds for every database of the same product and version"
@@ -182,6 +177,14 @@
       "Table": "SysUserInRole",
       "Action": "Clean",
       "Reason": "platform table of this product: the decision holds for every database of the same product and version"
+    }
+  ],
+  "OwnedReferences": [
+    {
+      "Table": "SysAdminUnit",
+      "Column": "LDAPElementId",
+      "Target": "LDAPElement",
+      "Reason": "the entry of the directory belongs to the user it was synchronised into: when the user goes, its entry and the membership rows that point at it go with it, and entries of surviving users stay"
     }
   ]
 }
