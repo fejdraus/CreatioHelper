@@ -14,4 +14,8 @@ public interface ICleanupSettingsProfileStore
     Task SaveAsync(string scope, CleanupSettingsProfile profile, CancellationToken cancellationToken);
 
     Task DeleteAsync(string scope, string name, CancellationToken cancellationToken);
+
+    Task<CleanupSettingsProfile?> ReadFileAsync(string path, CancellationToken cancellationToken);
+
+    Task WriteFileAsync(string path, CleanupSettingsProfile profile, CancellationToken cancellationToken);
 }

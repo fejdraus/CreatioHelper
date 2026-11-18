@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -1129,6 +1129,7 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnSitePathChanged(string? value)
     {
         _ = CleanupVm.ShowOpenRunAsync();
+        _ = CleanupVm.ShowStoredPlanAsync();
         _ = CleanupVm.ShowStoredDecisionsAsync();
         RefreshSiteOperationsAvailability();
         SaveServerSettings();
@@ -1142,9 +1143,25 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(IsSkipServerRestartAvailable));
         InvalidateLocalStatus();
     }
+    [ObservableProperty]
+    private bool _isCleanupTabSelected;
+
+    partial void OnIsCleanupTabSelectedChanged(bool value)
+    {
+        if (!value)
+        {
+            return;
+        }
+
+        _ = CleanupVm.ShowOpenRunAsync();
+        _ = CleanupVm.ShowStoredPlanAsync();
+    }
+
     partial void OnSelectedIisSiteChanged(IisSiteInfo? value)
     {
         _ = CleanupVm.ShowStoredDecisionsAsync();
+        _ = CleanupVm.ShowOpenRunAsync();
+        _ = CleanupVm.ShowStoredPlanAsync();
         OnPropertyChanged(nameof(SelectedIisSiteVersion));
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanRestartLocalIis));

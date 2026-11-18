@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using CreatioHelper.Domain.Enums;
@@ -20,6 +20,10 @@ public class SettingsWindowViewModel : INotifyPropertyChanged
     private bool _isDownloadProgressVisible;
     private double _downloadProgressPercent;
     private bool _isDownloadIndeterminate;
+    private int _orphanProbeLanes = 4;
+    private bool _suspendUpdateTriggersOnRepoint;
+    private bool _restoreDisabledIndexes;
+    private bool _rebuildEmptyFilteredIndexes;
 
     public IReadOnlyList<UpdateChannel> AvailableChannels { get; } = new[] { UpdateChannel.Stable, UpdateChannel.Beta };
 
@@ -201,6 +205,62 @@ public class SettingsWindowViewModel : INotifyPropertyChanged
                 return;
             }
             _isDownloadIndeterminate = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public int OrphanProbeLanes
+    {
+        get => _orphanProbeLanes;
+        set
+        {
+            if (_orphanProbeLanes == value)
+            {
+                return;
+            }
+            _orphanProbeLanes = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool RebuildEmptyFilteredIndexes
+    {
+        get => _rebuildEmptyFilteredIndexes;
+        set
+        {
+            if (_rebuildEmptyFilteredIndexes == value)
+            {
+                return;
+            }
+            _rebuildEmptyFilteredIndexes = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool RestoreDisabledIndexes
+    {
+        get => _restoreDisabledIndexes;
+        set
+        {
+            if (_restoreDisabledIndexes == value)
+            {
+                return;
+            }
+            _restoreDisabledIndexes = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool SuspendUpdateTriggersOnRepoint
+    {
+        get => _suspendUpdateTriggersOnRepoint;
+        set
+        {
+            if (_suspendUpdateTriggersOnRepoint == value)
+            {
+                return;
+            }
+            _suspendUpdateTriggersOnRepoint = value;
             OnPropertyChanged();
         }
     }

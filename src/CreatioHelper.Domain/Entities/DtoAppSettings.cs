@@ -35,6 +35,20 @@ public class DtoAppSettings
         set => _rollingRestartBatchSize = value < 1 ? 1 : value;
     }
 
+    private int _orphanProbeLanes = 4;
+
+    public int OrphanProbeLanes
+    {
+        get => _orphanProbeLanes;
+        set => _orphanProbeLanes = value < 1 ? 1 : value > 16 ? 16 : value;
+    }
+
+    public bool SuspendUpdateTriggersOnRepoint { get; set; }
+
+    public bool RestoreDisabledIndexes { get; set; }
+
+    public bool RebuildEmptyFilteredIndexes { get; set; }
+
     public bool EnableFileCopySynchronization { get; set; } = true;
 
     /// <summary>

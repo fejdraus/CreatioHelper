@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -208,6 +208,10 @@ namespace CreatioHelper
             var dialog = new SettingsWindow(
                 settings.UpdateCheckEnabled,
                 settings.UpdateChannel,
+                settings.OrphanProbeLanes,
+                settings.SuspendUpdateTriggersOnRepoint,
+                settings.RestoreDisabledIndexes,
+                settings.RebuildEmptyFilteredIndexes,
                 _updateService,
                 _operationsService);
             var result = await dialog.ShowDialog<SettingsResult?>(this);
@@ -218,6 +222,10 @@ namespace CreatioHelper
 
             settings.UpdateCheckEnabled = result.UpdateCheckEnabled;
             settings.UpdateChannel = result.UpdateChannel;
+            settings.OrphanProbeLanes = result.OrphanProbeLanes;
+            settings.SuspendUpdateTriggersOnRepoint = result.SuspendUpdateTriggersOnRepoint;
+            settings.RestoreDisabledIndexes = result.RestoreDisabledIndexes;
+            settings.RebuildEmptyFilteredIndexes = result.RebuildEmptyFilteredIndexes;
             _appSettingsManager.Save(settings);
 
             try

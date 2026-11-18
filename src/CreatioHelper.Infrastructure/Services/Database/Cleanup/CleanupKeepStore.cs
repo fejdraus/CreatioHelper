@@ -25,7 +25,8 @@ public sealed class CleanupKeepStore : ICleanupKeepStore
                     x.First().Name,
                     string.Join("; ", x.Select(e => e.Reason).Distinct(StringComparer.OrdinalIgnoreCase)),
                     true,
-                    x.All(e => e.KeepLinkedData))).ToList(),
+                    x.All(e => e.KeepLinkedData),
+                    x.Any(e => e.RepointTarget))).ToList(),
                 StringComparer.OrdinalIgnoreCase);
         await File.WriteAllTextAsync(path, JsonSerializer.Serialize(payload, Options), cancellationToken);
     }
@@ -44,11 +45,11 @@ public sealed class CleanupKeepStore : ICleanupKeepStore
         {
             foreach (var record in pair.Value.Where(r => r.Keep))
             {
-                result.Add(new CleanupKeepEntry(pair.Key, record.Id, record.Name ?? string.Empty, record.Reason ?? "listed in the keep file", record.KeepLinkedData));
+                result.Add(new CleanupKeepEntry(pair.Key, record.Id, record.Name ?? string.Empty, record.Reason ?? "listed in the keep file", record.KeepLinkedData, false, record.RepointTarget));
             }
         }
         return result;
     }
 
-    private sealed record KeepRecord(Guid Id, string? Name, string? Reason, bool Keep, bool KeepLinkedData = true);
+    private sealed record KeepRecord(Guid Id, string? Name, string? Reason, bool Keep, bool KeepLinkedData = true, bool RepointTarget = false);
 }

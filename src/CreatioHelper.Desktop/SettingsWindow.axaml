@@ -1,4 +1,4 @@
-﻿<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:CreatioHelper.ViewModels"
         x:Class="CreatioHelper.SettingsWindow"
@@ -133,6 +133,52 @@
                                  IsIndeterminate="{Binding IsDownloadIndeterminate}"
                                  IsVisible="{Binding IsDownloadProgressVisible}"/>
                 </StackPanel>
+            </StackPanel>
+        </Border>
+        </TabItem>
+
+        <TabItem Header="Database">
+        <Border BorderBrush="{DynamicResource AboutDividerBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="12"
+                Margin="0,8,0,0">
+            <StackPanel Spacing="6">
+                <TextBlock Text="Cleanup measurement" FontWeight="SemiBold"/>
+                <TextBlock Text="More readers count orphans sooner, at a higher peak disk queue."
+                           TextWrapping="Wrap"
+                           FontSize="11"
+                           Foreground="{DynamicResource AboutMutedBrush}"/>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock Text="Parallel readers:" VerticalAlignment="Center" Width="120"/>
+                    <NumericUpDown Value="{Binding OrphanProbeLanes, Mode=TwoWay}"
+                                   Minimum="1"
+                                   Maximum="16"
+                                   Increment="1"
+                                   FormatString="0"
+                                   Width="120"/>
+                </StackPanel>
+                <TextBlock Text="Update triggers" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <TextBlock Text="They fire on every repointed reference and cost hours."
+                           TextWrapping="Wrap"
+                           FontSize="11"
+                           Foreground="{DynamicResource AboutMutedBrush}"/>
+                <CheckBox Content="Suspend update triggers during repoint steps"
+                          IsChecked="{Binding SuspendUpdateTriggersOnRepoint, Mode=TwoWay}"/>
+                <TextBlock Text="Disabled indexes" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <TextBlock Text="A disabled index makes its step scan the whole table."
+                           TextWrapping="Wrap"
+                           FontSize="11"
+                           Foreground="{DynamicResource AboutMutedBrush}"/>
+                <CheckBox Content="Rebuild disabled indexes the steps need before the run"
+                          IsChecked="{Binding RestoreDisabledIndexes, Mode=TwoWay}"/>
+                <TextBlock Text="Indexes emptied by a filter" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <TextBlock Text="A filter no row satisfies leaves the index enabled and empty."
+                           TextWrapping="Wrap"
+                           FontSize="11"
+                           Foreground="{DynamicResource AboutMutedBrush}"/>
+                <CheckBox Content="Rebuild indexes whose filter no row can satisfy"
+                          IsChecked="{Binding RebuildEmptyFilteredIndexes, Mode=TwoWay}"/>
             </StackPanel>
         </Border>
         </TabItem>

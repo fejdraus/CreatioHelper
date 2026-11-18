@@ -4,6 +4,7 @@ namespace CreatioHelper.Domain.Entities.Cleanup;
 
 public sealed record CleanupRunProgress(
     bool RunInProgress,
+    bool RunIsAlive,
     long StepsFinished,
     long StepsTotal,
     long RowsAffected,

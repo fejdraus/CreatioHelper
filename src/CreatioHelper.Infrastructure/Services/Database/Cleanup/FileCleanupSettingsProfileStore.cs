@@ -84,6 +84,24 @@ public sealed class FileCleanupSettingsProfileStore : ICleanupSettingsProfileSto
         return Task.CompletedTask;
     }
 
+    public async Task<CleanupSettingsProfile?> ReadFileAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = File.OpenRead(path);
+        return await JsonSerializer.DeserializeAsync<CleanupSettingsProfile>(stream, SerializerOptions, cancellationToken);
+    }
+
+    public async Task WriteFileAsync(string path, CleanupSettingsProfile profile, CancellationToken cancellationToken)
+    {
+        string? folder = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(folder))
+        {
+            Directory.CreateDirectory(folder);
+        }
+
+        string json = JsonSerializer.Serialize(profile, SerializerOptions);
+        await File.WriteAllTextAsync(path, json, new UTF8Encoding(false), cancellationToken);
+    }
+
     private string FolderFor(string scope)
     {
         return Path.Combine(_root, ScopeFolderName(scope));

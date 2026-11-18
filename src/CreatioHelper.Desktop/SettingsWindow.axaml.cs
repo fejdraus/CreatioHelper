@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using Avalonia.Controls;
 using Avalonia.Media;
@@ -43,7 +43,7 @@ public partial class SettingsWindow : Window
         Ring2.RenderTransform = new RotateTransform(360d - seconds / 1.5d % 1d * 360d);
     }
 
-    public SettingsWindow(bool updateCheckEnabled, UpdateChannel updateChannel, IUpdateService updateService, Services.IOperationsService? operationsService = null)
+    public SettingsWindow(bool updateCheckEnabled, UpdateChannel updateChannel, int orphanProbeLanes, bool suspendUpdateTriggersOnRepoint, bool restoreDisabledIndexes, bool rebuildEmptyFilteredIndexes, IUpdateService updateService, Services.IOperationsService? operationsService = null)
     {
         InitializeComponent();
         _updateService = updateService;
@@ -52,6 +52,10 @@ public partial class SettingsWindow : Window
         {
             UpdateCheckEnabled = updateCheckEnabled,
             UpdateChannel = updateChannel,
+            OrphanProbeLanes = orphanProbeLanes,
+            SuspendUpdateTriggersOnRepoint = suspendUpdateTriggersOnRepoint,
+            RestoreDisabledIndexes = restoreDisabledIndexes,
+            RebuildEmptyFilteredIndexes = rebuildEmptyFilteredIndexes,
             CurrentVersion = updateService.CurrentVersion,
             LatestVersion = updateService.LastSeenVersion,
         };
@@ -225,6 +229,10 @@ public partial class SettingsWindow : Window
         {
             UpdateCheckEnabled = _viewModel.UpdateCheckEnabled,
             UpdateChannel = _viewModel.UpdateChannel,
+            OrphanProbeLanes = _viewModel.OrphanProbeLanes,
+            SuspendUpdateTriggersOnRepoint = _viewModel.SuspendUpdateTriggersOnRepoint,
+            RestoreDisabledIndexes = _viewModel.RestoreDisabledIndexes,
+            RebuildEmptyFilteredIndexes = _viewModel.RebuildEmptyFilteredIndexes,
         });
     }
 
@@ -280,4 +288,11 @@ public class SettingsResult
 {
     public bool UpdateCheckEnabled { get; set; }
     public UpdateChannel UpdateChannel { get; set; }
+    public int OrphanProbeLanes { get; set; }
+
+    public bool SuspendUpdateTriggersOnRepoint { get; set; }
+
+    public bool RestoreDisabledIndexes { get; set; }
+
+    public bool RebuildEmptyFilteredIndexes { get; set; }
 }

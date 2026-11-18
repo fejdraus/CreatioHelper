@@ -477,17 +477,18 @@
             </Grid>
                 </Grid>
             </TabItem>
-            <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}">
+            <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}" IsSelected="{Binding IsCleanupTabSelected, Mode=TwoWay}">
                 <Grid Margin="5" RowDefinitions="Auto,*" DataContext="{Binding CleanupVm}">
                     <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
                         <Button Content="Build plan" Command="{Binding BuildPlanCommand}" IsEnabled="{Binding CanBuildPlan}"/>
                         <Button Content="Save decisions" Command="{Binding SaveDecisionsCommand}" IsEnabled="{Binding CanSaveDecisions}"/>
-
-                        <Button Content="Revert" Command="{Binding RevertDecisionsCommand}" IsEnabled="{Binding CanSaveDecisions}"
-                                ToolTip.Tip="Read the decisions from the database again and lose everything changed since the last save"/>
                         <Button Content="Run cleanup" Command="{Binding RunCleanupCommand}" IsEnabled="{Binding CanRunCleanup}" IsVisible="{Binding !IsRunning}"/>
                         <Button Content="Stop cleanup" Command="{Binding RunCleanupCancelCommand}" IsVisible="{Binding IsRunning}"
                                 ToolTip.Tip="Stop the run after the step that is executing right now; the rows already deleted stay deleted"/>
+                        <Button Content="Load stored plan" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
+                                ToolTip.Tip="Load the plan and the decisions kept in the database by the last run, instead of building a new plan. An unfinished run is continued from where it stopped; a finished one is run again from the beginning"/>
+                        <Button Content="Cancel cleanup" Command="{Binding ResetRunStateCommand}" IsVisible="{Binding CanResetRun}"
+                                ToolTip.Tip="The database still holds a run that no one is executing: mark it as cancelled so a new run can start from the beginning. Use it after the application died mid-run"/>
                         <CheckBox Content="I understand the cleanup deletes rows for good" IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>
                         <Border Width="1" Background="#40808080" Margin="4,2" IsVisible="{Binding PlanWasBuilt}"/>
                         <TextBlock Text="Profile" VerticalAlignment="Center" IsVisible="{Binding PlanWasBuilt}"/>
@@ -498,12 +499,23 @@
                         <Button Content="Apply" Command="{Binding ApplySettingsProfileCommand}" IsEnabled="{Binding IsIdle}"
                                 IsVisible="{Binding PlanWasBuilt}"
                                 ToolTip.Tip="Replace the settings on screen with the ones saved in the profile, then build the plan again"/>
-                        <Button Content="Save as" Command="{Binding SaveSettingsProfileCommand}" IsEnabled="{Binding IsIdle}"
+                        <Button Content="Manage ▾" IsEnabled="{Binding IsIdle}"
                                 IsVisible="{Binding PlanWasBuilt}"
-                                ToolTip.Tip="Save the settings on screen as a profile on this computer"/>
-                        <Button Content="Delete" Command="{Binding DeleteSettingsProfileCommand}" IsEnabled="{Binding IsIdle}"
-                                IsVisible="{Binding PlanWasBuilt}"
-                                ToolTip.Tip="Delete the chosen profile from this computer"/>
+                                ToolTip.Tip="Save, delete, export or import the profiles kept on this computer">
+                            <Button.Flyout>
+                                <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                                    <MenuItem Header="Save as…" Command="{Binding SaveSettingsProfileCommand}"
+                                              ToolTip.Tip="Save the settings on screen as a profile on this computer"/>
+                                    <MenuItem Header="Delete" Command="{Binding DeleteSettingsProfileCommand}"
+                                              ToolTip.Tip="Delete the chosen profile from this computer"/>
+                                    <Separator/>
+                                    <MenuItem Header="Export…" Command="{Binding ExportSettingsProfileCommand}"
+                                              ToolTip.Tip="Write the chosen profile to a file you can carry to another computer"/>
+                                    <MenuItem Header="Import…" Command="{Binding ImportSettingsProfileCommand}"
+                                              ToolTip.Tip="Read a profile from a file and keep it for this site"/>
+                                </MenuFlyout>
+                            </Button.Flyout>
+                        </Button>
                     </StackPanel>
                     <Grid Grid.Row="1" Margin="0,8,0,0" RowDefinitions="Auto,*">
                     <StackPanel Grid.Row="0" Margin="0,0,0,8" Spacing="4">

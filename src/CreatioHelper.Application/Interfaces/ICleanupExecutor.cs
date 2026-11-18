@@ -19,6 +19,10 @@ public interface ICleanupExecutor
 
     Task<string> CancelOpenRunAsync(string connectionString, CancellationToken cancellationToken);
 
+    Task<CleanupOpenRun?> ReadOpenRunAsync(string connectionString, CancellationToken cancellationToken);
+
+    Task<CleanupOpenRun?> ReadLastPlanAsync(string connectionString, CancellationToken cancellationToken);
+
     Task<CleanupRunProgress> ReadProgressAsync(string connectionString, int afterStep, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<string>> ReadOtherSessionsAsync(string connectionString, CancellationToken cancellationToken);

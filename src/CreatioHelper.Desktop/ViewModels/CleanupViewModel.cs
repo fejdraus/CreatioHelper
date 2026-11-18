@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -32,6 +33,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly Func<string?> _resolveSitePath;
 
     private SchemaIntrospectionResult? _introspection;
+    private CleanupOpenRun? _storedRun;
     private IReadOnlyList<CleanupTableClassification> _classes = Array.Empty<CleanupTableClassification>();
     private CleanupPlan? _plan;
     private CleanupProfile? _profile;
@@ -47,6 +49,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly Dictionary<string, bool> _keepDataChoice = new(StringComparer.OrdinalIgnoreCase);
     private List<string> _storedRoots = new();
     private int _lastTracedStep;
+    private int _runEpoch;
+    private Avalonia.Threading.DispatcherTimer? _liveRunWatch;
     public static string ExecutionLogPath { get; } = "cleanup-log.txt";
 
     public static string WarningsLogPath { get; } = "cleanup-warnings.txt";
@@ -72,6 +76,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanSaveDecisions))]
     [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
     [NotifyPropertyChangedFor(nameof(IsIdle))]
+    [NotifyPropertyChangedFor(nameof(CanResetRun))]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
     private bool _isBusy;
 
     [ObservableProperty]
@@ -107,10 +113,31 @@ public sealed partial class CleanupViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
     [NotifyPropertyChangedFor(nameof(ProgressValue))]
+    [NotifyPropertyChangedFor(nameof(CanResetRun))]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
     private bool _isRunning;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanResetRun))]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
     private bool _hasOpenRun;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
+    [NotifyPropertyChangedFor(nameof(CanResetRun))]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
+    private bool _hasLiveRunElsewhere;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    private bool _isContinuation;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    private bool _hasStoredPlan;
 
     [ObservableProperty]
     private bool _saveExecutionLogToFile;
@@ -240,7 +267,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public ObservableCollection<string> ExecutionLog { get; } = new();
 
-    public bool ShowProgressBar => IsBuilding || IsRunning;
+    public bool ShowProgressBar => IsBuilding || IsRunning || HasLiveRunElsewhere;
 
     public double ProgressValue => IsBuilding ? BuildProgress : RunProgress;
 
@@ -451,9 +478,13 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public bool IsIdle => !IsBusy;
 
-    public bool CanBuildPlan => !IsBusy;
+    public bool CanBuildPlan => !IsBusy && !HasLiveRunElsewhere;
 
-    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps;
+    public bool CanResetRun => HasOpenRun && !IsRunning && !IsBusy && !HasLiveRunElsewhere;
+
+    public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere;
+
+    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere;
 
     public bool CanSaveDecisions => !IsSaving && !IsBusy && HasUnsavedDecisions;
 
@@ -988,6 +1019,114 @@ public sealed partial class CleanupViewModel : ObservableObject
         ApplySettingsProfile(profile);
     }
 
+    [RelayCommand]
+    private async Task ExportSettingsProfileAsync()
+    {
+        string? name = SelectedSettingsProfile;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            await _dialogs.InfoAsync("Nothing to export", "Choose a profile first, or save the settings on screen as one.");
+            return;
+        }
+
+        CleanupSettingsProfile? profile;
+        try
+        {
+            profile = await _settingsProfiles.LoadAsync(ProfileScope(), name, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be read: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be read", ex.Message);
+            return;
+        }
+
+        if (profile is null)
+        {
+            await _dialogs.ErrorAsync("The profile could not be read", $"{name} no longer exists on this computer.");
+            await RefreshSettingsProfilesAsync();
+            return;
+        }
+
+        string? path = await _dialogs.SaveFilePickerAsync("Export the profile", name + ".json", new[] { "*.json" });
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            await _settingsProfiles.WriteFileAsync(path, profile, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be exported: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be exported", ex.Message);
+            return;
+        }
+
+        Report($"the profile {name} is written to {path}");
+    }
+
+    [RelayCommand]
+    private async Task ImportSettingsProfileAsync()
+    {
+        string? path = await _dialogs.OpenFilePickerAsync("Import a profile", new[] { "*.json" });
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        CleanupSettingsProfile? profile;
+        try
+        {
+            profile = await _settingsProfiles.ReadFileAsync(path, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the file could not be read as a profile: " + ex.Message);
+            await _dialogs.ErrorAsync("The file could not be read as a profile", ex.Message);
+            return;
+        }
+
+        if (profile is null)
+        {
+            await _dialogs.ErrorAsync("The file could not be read as a profile", "The file holds no profile.");
+            return;
+        }
+
+        string fallback = Path.GetFileNameWithoutExtension(path);
+        string? name = await _dialogs.PromptAsync(
+            "Import the profile",
+            "Name to save it under on this computer",
+            string.IsNullOrWhiteSpace(profile.Name) ? fallback : profile.Name);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return;
+        }
+
+        if (SettingsProfiles.Contains(name, StringComparer.CurrentCultureIgnoreCase)
+            && !await _dialogs.ConfirmAsync("The profile exists", $"Replace the settings saved under {name}?"))
+        {
+            return;
+        }
+
+        try
+        {
+            await _settingsProfiles.SaveAsync(ProfileScope(), profile with { Name = name }, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile could not be saved: " + ex.Message);
+            await _dialogs.ErrorAsync("The profile could not be saved", ex.Message);
+            return;
+        }
+
+        await RefreshSettingsProfilesAsync();
+        SelectedSettingsProfile = name;
+        Report($"the profile {name} is imported from {path}");
+    }
+
     private CleanupSettingsProfile BuildSettingsProfile(string name)
     {
         var released = _droppedKeeps
@@ -1295,6 +1434,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        bool showingStoredPlan = _storedRun is not null;
+
         string? sitePath = _resolveSitePath();
         if (string.IsNullOrWhiteSpace(sitePath))
         {
@@ -1303,7 +1444,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        if (KeepRows.Count > 0 && !KeepRows.Any(entry => string.Equals(entry.Table, AccountTable, StringComparison.OrdinalIgnoreCase)))
+        if (!showingStoredPlan && KeepRows.Count > 0 && !KeepRows.Any(entry => string.Equals(entry.Table, AccountTable, StringComparison.OrdinalIgnoreCase)))
         {
             Report("the keep list holds no account: add one before building the plan, because references of surviving rows to deleted accounts are moved to it instead of being emptied");
             await _dialogs.ErrorAsync("No account is kept", "Add at least one account to the records to keep before building the plan. References of surviving rows to deleted accounts are moved to that account instead of being emptied.");
@@ -1441,11 +1582,23 @@ public sealed partial class CleanupViewModel : ObservableObject
                 })
                 .ToList();
 
-            _profile = BuildProfile(keepEntries, chosenRoots, CollectOverrides());
             var classes = _classes;
-            var runProfile = _profile;
-            var planProgress = new Progress<double>(value => BuildProgress = 76 + value * 0.21);
-            _plan = await Task.Run(() => _planner.BuildPlan(introspection, classes, runProfile, planProgress), cancellationToken);
+            if (_storedRun is not null)
+            {
+                _plan = _storedRun.Plan;
+                _profile = _storedRun.Profile;
+                Report(_storedRun.StillOpen
+                    ? $"the plan of the unfinished run {_storedRun.RunId} is shown: {_plan.Steps.Count:N0} step(s), {_storedRun.FinishedSteps:N0} already done"
+                    : $"the plan of run {_storedRun.RunId} is shown as the database kept it: {_plan.Steps.Count:N0} step(s)");
+            }
+            else
+            {
+                _profile = BuildProfile(keepEntries, chosenRoots, CollectOverrides());
+                var runProfile = _profile;
+                var planProgress = new Progress<double>(value => BuildProgress = 76 + value * 0.21);
+                _plan = await Task.Run(() => _planner.BuildPlan(introspection, classes, runProfile, planProgress), cancellationToken);
+            }
+
             BuildProgress = 97;
 
             foreach (var entry in keepEntries.GroupBy(e => e.Table + "|" + e.Id).Select(g => g.First()))
@@ -1585,7 +1738,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             _rootsChosenByOwner = SectionRows.Count > 0;
             PlanMatchesDecisions = true;
             RefreshDecisionState();
-            if (HasUnsavedDecisions)
+            if (HasUnsavedDecisions && !showingStoredPlan)
             {
                 IsSaving = true;
                 try
@@ -1719,13 +1872,25 @@ public sealed partial class CleanupViewModel : ObservableObject
             ?? accounts[0];
     }
 
-    private async Task UpdateRunProgressAsync(string connectionString)
+    private async Task UpdateRunProgressAsync(string connectionString, int epoch)
     {
         try
         {
             var progress = await _executor.ReadProgressAsync(connectionString, _lastTracedStep, CancellationToken.None);
+            if (epoch != _runEpoch)
+            {
+                return;
+            }
+
             if (!progress.RunInProgress || progress.StepsTotal == 0)
             {
+                if (HasLiveRunElsewhere)
+                {
+                    HasLiveRunElsewhere = false;
+                    StopLiveRunWatch();
+                    RunStateText = string.Empty;
+                    Report("the cleanup that was running on this database elsewhere has finished");
+                }
                 return;
             }
 
@@ -1835,8 +2000,190 @@ public sealed partial class CleanupViewModel : ObservableObject
         };
     }
 
+    [RelayCommand]
+    private async Task ContinueCleanupAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy)
+        {
+            Report("the cleanup cannot start: another operation is running");
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        CleanupOpenRun? carried;
+        IsBusy = true;
+        try
+        {
+            Report("reading the plan and the decisions kept in the database");
+            carried = await _executor.ReadLastPlanAsync(connectionString, cancellationToken);
+            if (carried is null)
+            {
+                Report("the database holds no plan to load: build one");
+                await _dialogs.ErrorAsync(
+                    "No plan in the database",
+                    "No run of this database carries a plan with its decisions, so there is nothing to load. Press Build plan.");
+                return;
+            }
+
+            _storedRun = carried;
+            IsContinuation = carried.StillOpen;
+            ShowStoredOutcome(carried);
+        }
+        catch (OperationCanceledException)
+        {
+            Report("reading the open run was stopped");
+            return;
+        }
+        catch (Exception ex)
+        {
+            Report("the open run could not be read: " + ex.Message);
+            await _dialogs.ErrorAsync("The open run could not be read", ex.Message);
+            return;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+
+        await BuildPlanAsync(cancellationToken);
+        _storedRun = null;
+        Report("tick the confirmation and press Run cleanup to use this plan");
+    }
+
+    private void ShowStoredOutcome(CleanupOpenRun stored)
+    {
+        var outcome = stored.Outcome;
+        if (outcome is null)
+        {
+            return;
+        }
+
+        RunReport.Clear();
+        string duration = outcome.FinishedOn is null
+            ? "not finished"
+            : $"{(outcome.FinishedOn.Value - outcome.StartedOn).TotalMinutes:N1} min";
+        RunReport.Add($"run {stored.RunId} of {outcome.StartedOn.LocalDateTime:yyyy-MM-dd HH:mm}: {outcome.Status}, {duration}");
+        RunReport.Add(string.Empty);
+        if (outcome.RowsBefore > 0)
+        {
+            RunReport.Add($"rows before   {outcome.RowsBefore,14:N0}");
+            RunReport.Add($"rows deleted  {outcome.RowsBefore - outcome.RowsAfter,14:N0}");
+            RunReport.Add($"rows left     {outcome.RowsAfter,14:N0}");
+        }
+        else
+        {
+            RunReport.Add("rows before and after are not in the journal of this run: it was written by a version that did not keep them");
+        }
+
+        RunReport.Add(string.Empty);
+        RunReport.Add($"rows marked   {outcome.RowsMaterialized,14:N0}");
+        RunReport.Add($"row operations{outcome.RowsAffected,14:N0}");
+        RunReport.Add(string.Empty);
+        if (outcome.Invariants.Count > 0)
+        {
+            RunReport.Add($"checks        {outcome.Invariants.Count(entry => entry.Passed)} of {outcome.Invariants.Count} passed");
+            foreach (var invariant in outcome.Invariants.Where(entry => !entry.Passed))
+            {
+                RunReport.Add($"  FAILED {invariant.Name}: observed {invariant.Observed}");
+            }
+        }
+        else
+        {
+            RunReport.Add("checks        not in the journal of this run");
+        }
+
+        RunReport.Add($"steps         {outcome.StepsDone:N0} done, {outcome.StepsSkipped:N0} had nothing to do, {outcome.FailedSteps.Count:N0} failed");
+        foreach (var failed in outcome.FailedSteps)
+        {
+            RunReport.Add("  " + failed);
+        }
+
+        Report($"the report of run {stored.RunId} is restored from the database");
+    }
+
+    [RelayCommand]
+    private async Task ResetRunStateAsync()
+    {
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        if (!await _dialogs.ConfirmAsync(
+            "Release the open run",
+            "Mark the run that the database still holds as cancelled, so a new run can start from the beginning? The rows already deleted stay deleted, and the next run rebuilds its working sets."))
+        {
+            return;
+        }
+
+        IsBusy = true;
+        try
+        {
+            string outcome = await _executor.CancelOpenRunAsync(connectionString, CancellationToken.None);
+            Report(outcome);
+            HasOpenRun = false;
+            IsPreparing = false;
+            RunProgress = 0;
+            RunStateText = string.Empty;
+            _lastTracedStep = 0;
+        }
+        catch (Exception ex)
+        {
+            Report("the open run could not be cancelled: " + ex.Message);
+            await _dialogs.ErrorAsync("The open run could not be cancelled", ex.Message);
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+    }
+
+    public async Task ShowStoredPlanAsync()
+    {
+        if (IsBusy || IsRunning || IsPreparing)
+        {
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var stored = await _executor.ReadLastPlanAsync(connectionString, CancellationToken.None);
+            HasStoredPlan = stored is not null;
+            if (stored is null)
+            {
+                Report("no run of this database carries a plan with its decisions, so there is nothing to load: build a plan");
+                return;
+            }
+
+            Report(stored.StillOpen
+                ? $"the database holds run {stored.RunId} unfinished: {stored.Plan.Steps.Count:N0} step(s), {stored.FinishedSteps:N0} already done. Load stored plan continues it"
+                : $"the database keeps the plan of run {stored.RunId}: {stored.Plan.Steps.Count:N0} step(s). Load it with Load stored plan instead of building a new one");
+        }
+        catch (Exception ex)
+        {
+            Report("the stored plan could not be read: " + ex.Message);
+        }
+    }
+
     public async Task ShowOpenRunAsync()
     {
+        if (IsBusy || IsRunning || IsPreparing)
+        {
+            return;
+        }
+
         string? connectionString = TryGetConnectionString();
         if (connectionString is null)
         {
@@ -1846,16 +2193,39 @@ public sealed partial class CleanupViewModel : ObservableObject
         try
         {
             var progress = await _executor.ReadProgressAsync(connectionString, _lastTracedStep, CancellationToken.None);
+            if (IsBusy || IsRunning || IsPreparing)
+            {
+                return;
+            }
+
             if (!progress.RunInProgress || progress.StepsTotal == 0)
             {
+                if (HasLiveRunElsewhere)
+                {
+                    HasLiveRunElsewhere = false;
+                    StopLiveRunWatch();
+                    RunStateText = string.Empty;
+                    Report("the cleanup that was running on this database elsewhere has finished");
+                }
                 return;
             }
 
             IsRunning = false;
             HasOpenRun = true;
             IsPreparing = false;
+            HasLiveRunElsewhere = progress.RunIsAlive;
+            if (progress.RunIsAlive)
+            {
+                StartLiveRunWatch();
+            }
+            else
+            {
+                StopLiveRunWatch();
+            }
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
-            RunStateText = Describe(progress, "an unfinished run waits here") + "; Run cleanup continues it";
+            RunStateText = progress.RunIsAlive
+                ? Describe(progress, "a cleanup of this database is running elsewhere") + "; wait for it to finish"
+                : Describe(progress, "an unfinished run waits here") + "; Run cleanup continues it";
             Report(RunStateText);
         }
         catch (Exception ex)
@@ -1864,94 +2234,29 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
-    private async Task RevertDecisionsAsync()
+    private void StartLiveRunWatch()
     {
-        if (IsBusy)
+        if (_liveRunWatch is not null)
         {
             return;
         }
 
-        if (!HasUnsavedDecisions)
+        _liveRunWatch = new Avalonia.Threading.DispatcherTimer(
+            TimeSpan.FromSeconds(15),
+            Avalonia.Threading.DispatcherPriority.Background,
+            async (_, _) => await ShowOpenRunAsync());
+        _liveRunWatch.Start();
+    }
+
+    private void StopLiveRunWatch()
+    {
+        if (_liveRunWatch is null)
         {
-            Report("nothing to drop: the decisions on screen are the ones stored in the database");
             return;
         }
 
-        string? connectionString = TryGetConnectionString();
-        if (connectionString is null)
-        {
-            return;
-        }
-
-        CleanupDecisions stored;
-        try
-        {
-            stored = await _decisions.LoadAsync(connectionString, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            Report("the stored decisions could not be read: " + ex.Message);
-            await _dialogs.ErrorAsync("The stored decisions could not be read", ex.Message);
-            return;
-        }
-
-        _savedOverrides.Clear();
-        _manualKeeps.Clear();
-        _droppedKeeps.Clear();
-        _declaredLogs.Clear();
-        _repointTargets.Clear();
-        _keepDataChoice.Clear();
-        _keptBySection.Clear();
-        _rootsChosenByOwner = false;
-        _plan = null;
-        PlanHasSteps = false;
-        PlanWasBuilt = false;
-        PlanWaitsForRepointTargets = false;
-
-        foreach (var table in stored.Tables)
-        {
-            _savedOverrides[table.Table] = table.Action;
-        }
-
-        _manualKeeps.AddRange(stored.KeptRecords);
-        LoadRepointTargets(stored.KeptRecords);
-        ApplyStoredOptions(stored.Options);
-        foreach (var table in stored.LogTables ?? new List<string>())
-        {
-            _declaredLogs.Add(table);
-        }
-
-        foreach (var kept in stored.KeptRecords)
-        {
-            _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
-        }
-
-        foreach (var released in stored.ReleasedRecords)
-        {
-            _droppedKeeps.Add(released);
-        }
-
-        _storedRoots = stored.Roots.ToList();
-        _savedSignature = Signature(stored);
-
-        ClearKeepRows();
-        ClearSectionRows();
-        ClearLogTableRows();
-        foreach (var row in TableRows)
-        {
-            row.PropertyChanged -= OnTableRowChanged;
-        }
-
-        TableRows.Clear();
-        Warnings.Clear();
-        RefreshVisibleTables();
-        RefreshVisibleSections();
-        RefreshVisibleKeeps();
-        RefreshVisibleLogTables();
-        PlanMatchesDecisions = false;
-        RefreshDecisionState();
-        Report($"the decisions were read from the database again: {stored.Roots.Count} root(s), {stored.KeptRecords.Count} record(s) kept, {stored.Tables.Count} table decision(s), {(stored.LogTables ?? new List<string>()).Count} journal(s). Everything changed since the last save is gone; build the plan to fill the lists again");
+        _liveRunWatch.Stop();
+        _liveRunWatch = null;
     }
 
     public async Task ShowStoredDecisionsAsync()
@@ -2207,7 +2512,11 @@ public sealed partial class CleanupViewModel : ObservableObject
                 }
             }
 
-            await StoreDecisionsAsync(connectionString, cancellationToken);
+            if (!IsContinuation)
+            {
+                await StoreDecisionsAsync(connectionString, cancellationToken);
+            }
+
             var open = await _executor.ReadProgressAsync(connectionString, 0, cancellationToken);
             bool resume = open.RunInProgress;
             IsRunning = true;
@@ -2235,10 +2544,11 @@ public sealed partial class CleanupViewModel : ObservableObject
                 : $"running the cleanup on {connection.DbCatalog}: {_plan.Steps.Count:N0} step(s), this takes tens of minutes");
 
             RunProgress = resume ? RunProgress : 0;
+            int epoch = ++_runEpoch;
             var ticker = new Avalonia.Threading.DispatcherTimer(
                 TimeSpan.FromSeconds(2),
                 Avalonia.Threading.DispatcherPriority.Background,
-                async (_, _) => await UpdateRunProgressAsync(connectionString));
+                async (_, _) => await UpdateRunProgressAsync(connectionString, epoch));
             ticker.Start();
             CleanupRunResult result;
             try
@@ -2248,8 +2558,10 @@ public sealed partial class CleanupViewModel : ObservableObject
             finally
             {
                 ticker.Stop();
+                _runEpoch++;
                 IsRunning = false;
                 IsPreparing = false;
+                RunStateText = string.Empty;
             }
 
             long deleted = result.RowsBefore - result.RowsAfter;
