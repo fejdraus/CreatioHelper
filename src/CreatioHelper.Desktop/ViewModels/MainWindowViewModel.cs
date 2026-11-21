@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -116,7 +116,7 @@ public partial class MainWindowViewModel : ObservableObject
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
-        CleanupVm = new CleanupViewModel(schemaIntrospector, cleanupClassifier, cleanupPlanner, cleanupKeepResolver, cleanupKeepStore, cleanupOverrideStore, cleanupExecutor, cleanupDecisionStore, cleanupSettingsProfiles, connStringsEditor, dialogService, output, GetResolvedSitePath);
+        CleanupVm = new CleanupViewModel(schemaIntrospector, cleanupClassifier, cleanupPlanner, cleanupKeepResolver, cleanupKeepStore, cleanupOverrideStore, cleanupExecutor, cleanupDecisionStore, cleanupSettingsProfiles, connStringsEditor, dialogService, output, operationsService, GetResolvedSitePath, ResolveLocalIisServer);
         ConnStrVm.ConfigSaved += (_, _) => RefreshDataStores();
         CleanupVm.PropertyChanged += (_, args) =>
         {
@@ -137,6 +137,7 @@ public partial class MainWindowViewModel : ObservableObject
                 OnPropertyChanged(nameof(AreControlsEnabled));
                 RefreshSiteOperationsAvailability();
                 OnPropertyChanged(nameof(CanRestartLocalIis));
+                OnPropertyChanged(nameof(CanRestartLocalService));
                 if (!_operationsService.IsBusy)
                 {
                     _ = Dispatcher.UIThread.InvokeAsync(RefreshMetricsAsync);
@@ -330,6 +331,7 @@ public partial class MainWindowViewModel : ObservableObject
     private string? _sitePath;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRestartLocalService))]
     private string? _serviceName;
 
     [ObservableProperty]
@@ -543,6 +545,12 @@ public partial class MainWindowViewModel : ObservableObject
         IsIisMode &&
         SelectedIisSite != null &&
         !string.IsNullOrWhiteSpace(SelectedIisSite.PoolName) &&
+        !IsBusy;
+
+    public bool CanRestartLocalService =>
+        IsWindows &&
+        IsFolderMode &&
+        !string.IsNullOrWhiteSpace(ServiceName) &&
         !IsBusy;
 
 
@@ -919,13 +927,67 @@ public partial class MainWindowViewModel : ObservableObject
 
         _output.Clear();
         _output.WriteSeparator("Restart IIS pool and site");
+        var local = BuildIisServer();
+        if (local is null)
+        {
+            _output.WriteLine("[INFO] No IIS site selected — cannot restart pool/site.");
+            return;
+        }
+        await _operationsService.RestartAllIisAsync(new[] { local });
+    }
+
+    [RelayCommand]
+    private async Task RestartLocalService()
+    {
+        if (!CanRestartLocalService)
+        {
+            _output.WriteLine("[INFO] No service is configured — cannot restart it.");
+            return;
+        }
+
         var local = new ServerInfo
         {
             Name = new ServerName(Environment.MachineName),
-            SiteName = SelectedIisSite.IsVirtualApp ? string.Empty : (SelectedIisSite.Name ?? string.Empty),
-            PoolName = SelectedIisSite.PoolName ?? string.Empty
+            ServiceName = ServiceName
         };
-        await _operationsService.RestartAllIisAsync(new[] { local });
+
+        _output.Clear();
+        _output.WriteSeparator("Restart service");
+        await _operationsService.RestartLocalServerAsync(local, SitePath ?? string.Empty, ServiceName);
+    }
+
+    private ServerInfo? BuildIisServer()
+    {
+        if (SelectedIisSite is null)
+        {
+            return null;
+        }
+
+        return new ServerInfo
+        {
+            Name = new ServerName(Environment.MachineName),
+            SiteName = SelectedIisSite.SiteName,
+            PoolName = SelectedIisSite.OwnPoolName
+        };
+    }
+
+    private ServerInfo? ResolveLocalIisServer()
+    {
+        if (IsIisMode)
+        {
+            return BuildIisServer();
+        }
+
+        if (string.IsNullOrWhiteSpace(ServiceName))
+        {
+            return null;
+        }
+
+        return new ServerInfo
+        {
+            Name = new ServerName(Environment.MachineName),
+            ServiceName = ServiceName
+        };
     }
 
     [RelayCommand]
@@ -1106,6 +1168,7 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanUseIisBulkOperations));
         OnPropertyChanged(nameof(CanRestartLocalIis));
+        OnPropertyChanged(nameof(CanRestartLocalService));
         OnPropertyChanged(nameof(SkipServerRestartText));
         OnPropertyChanged(nameof(IsSkipServerRestartAvailable));
         RefreshSiteOperationsAvailability();
@@ -1144,7 +1207,14 @@ public partial class MainWindowViewModel : ObservableObject
         InvalidateLocalStatus();
     }
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStatusBarVisible))]
     private bool _isCleanupTabSelected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStatusBarVisible))]
+    private bool _isDeploymentTabSelected = true;
+
+    public bool IsStatusBarVisible => IsDeploymentTabSelected || IsCleanupTabSelected;
 
     partial void OnIsCleanupTabSelectedChanged(bool value)
     {

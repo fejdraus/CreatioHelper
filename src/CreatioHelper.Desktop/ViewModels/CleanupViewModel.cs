@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
@@ -9,10 +9,12 @@ using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
 using CreatioHelper.Services;
 using CreatioHelper.Shared.Interfaces;
+using CreatioHelper.Shared.Utils;
 
 namespace CreatioHelper.ViewModels;
 
@@ -30,7 +32,9 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly IConnectionStringsEditor _connectionStrings;
     private readonly IDialogService _dialogs;
     private readonly IOutputWriter _output;
+    private readonly IOperationsService _operations;
     private readonly Func<string?> _resolveSitePath;
+    private readonly Func<ServerInfo?> _resolveLocalServer;
 
     private SchemaIntrospectionResult? _introspection;
     private CleanupOpenRun? _storedRun;
@@ -66,14 +70,12 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly HashSet<string> _droppedKeeps = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _releasedNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CleanupOverrideAction> _savedOverrides = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly string[] ForeignConnectionKeys = { "Port", "Host", "Username", "Database", "SSL Mode", "Pooling Mode" };
 
     [ObservableProperty]
     private string _databaseName = string.Empty;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
-    [NotifyPropertyChangedFor(nameof(CanSaveDecisions))]
     [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
     [NotifyPropertyChangedFor(nameof(IsIdle))]
     [NotifyPropertyChangedFor(nameof(CanResetRun))]
@@ -172,12 +174,10 @@ public sealed partial class CleanupViewModel : ObservableObject
     private bool _isBuilding;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSaveDecisions))]
     private bool _isSaving;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
-    [NotifyPropertyChangedFor(nameof(CanSaveDecisions))]
     private bool _hasUnsavedDecisions;
 
     [ObservableProperty]
@@ -187,6 +187,25 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     [ObservableProperty]
     private string _runStateText = string.Empty;
+
+    [ObservableProperty]
+    private string _runStateLabel = string.Empty;
+
+    [ObservableProperty]
+    private string _runStepsText = string.Empty;
+
+    [ObservableProperty]
+    private string _runOperationsText = string.Empty;
+
+    [ObservableProperty]
+    private string _runElapsedText = string.Empty;
+
+    [ObservableProperty]
+    private string _runCurrentText = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasRunNote))]
+    private string _runNoteText = string.Empty;
 
     [ObservableProperty]
     private bool _isPreparing;
@@ -288,7 +307,9 @@ public sealed partial class CleanupViewModel : ObservableObject
         IConnectionStringsEditor connectionStrings,
         IDialogService dialogs,
         IOutputWriter output,
-        Func<string?> resolveSitePath)
+        IOperationsService operations,
+        Func<string?> resolveSitePath,
+        Func<ServerInfo?> resolveLocalServer)
     {
         _introspector = introspector;
         _classifier = classifier;
@@ -302,9 +323,51 @@ public sealed partial class CleanupViewModel : ObservableObject
         _connectionStrings = connectionStrings;
         _dialogs = dialogs;
         _output = output;
+        _operations = operations;
         _resolveSitePath = resolveSitePath;
+        _resolveLocalServer = resolveLocalServer;
         WatchCollectionForFile(Warnings, WarningsLogPath, () => SaveWarningsToFile, () => SaveWarningsToFile = false);
         WatchCollectionForFile(RunReport, RunReportLogPath, () => SaveRunReportToFile, () => SaveRunReportToFile = false);
+    }
+
+    private async Task<bool> StopSiteAsync()
+    {
+        var local = _resolveLocalServer();
+        if (local is null
+            || (string.IsNullOrWhiteSpace(local.SiteName)
+                && string.IsNullOrWhiteSpace(local.PoolName)
+                && string.IsNullOrWhiteSpace(local.ServiceName)))
+        {
+            Report("nothing of this machine is selected to serve this database, so nothing was stopped: stop by hand every node that serves it, or the rows it writes break the plan this run was built from");
+            return true;
+        }
+
+        string sitePath = _resolveSitePath() ?? string.Empty;
+        Report($"stopping what serves this database, and waiting until it is fully stopped, so that the database does not change between the plan and the run: {Describe(local)}");
+        bool stopped = await _operations.StopLocalServerAsync(local, sitePath, local.ServiceName);
+        if (!stopped)
+        {
+            Report($"the cleanup does not go on: {Describe(local)} did not reach the stopped state, and a running site writes rows the plan cannot see. The output of the Deployment tab says which one refused");
+            return false;
+        }
+
+        Report("it stays stopped when the cleanup finishes: start it by hand once the database is the way its owner wants it");
+        return true;
+    }
+
+    private static string Describe(ServerInfo server)
+    {
+        if (!string.IsNullOrWhiteSpace(server.ServiceName))
+        {
+            return $"service {server.ServiceName}";
+        }
+
+        if (string.IsNullOrWhiteSpace(server.SiteName))
+        {
+            return $"pool {server.PoolName}, the site itself is left alone because this one is an application nested in it";
+        }
+
+        return $"site {server.SiteName}, pool {server.PoolName}";
     }
 
     private void Report(string message)
@@ -485,8 +548,6 @@ public sealed partial class CleanupViewModel : ObservableObject
     public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere;
 
     public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere;
-
-    public bool CanSaveDecisions => !IsSaving && !IsBusy && HasUnsavedDecisions;
 
     public ObservableCollection<CleanupSectionRow> VisibleSectionRows => _visibleSections;
 
@@ -1451,6 +1512,12 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        if (!await StopSiteAsync())
+        {
+            await _dialogs.ErrorAsync("The site is still running", "The cleanup did not build a plan: the site or its application pool did not reach the stopped state. A running site writes rows the plan cannot see. Stop it by hand and build the plan again.");
+            return;
+        }
+
         IsBusy = true;
         if (HasUnsavedDecisions)
         {
@@ -1523,6 +1590,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         ClearSectionRows();
         Warnings.Clear();
         RunReport.Clear();
+        bool planBuilt = false;
         try
         {
             IsBuilding = true;
@@ -1551,6 +1619,14 @@ public sealed partial class CleanupViewModel : ObservableObject
             _classes = await Task.Run(() => _classifier.Classify(introspection), cancellationToken);
             BuildProgress = 72;
             Report($"{connection.DbCatalog}: product {(_introspection.Product.Product.Length == 0 ? "not recognised" : _introspection.Product.Product)}, configuration {(_introspection.Product.ConfigurationVersion.Length == 0 ? "unknown" : _introspection.Product.ConfigurationVersion)}, culture {(_introspection.Product.PrimaryCulture.Length == 0 ? "unknown" : _introspection.Product.PrimaryCulture)}");
+            var namedPairs = _introspection.PolymorphicPairs.Where(p => p.SchemaColumnHoldsName && p.Targets.Count > 0).ToList();
+            var uidPairs = _introspection.PolymorphicPairs.Where(p => !p.SchemaColumnHoldsName && p.Targets.Count > 0).ToList();
+            Report($"polymorphic references: {namedPairs.Count:N0} pair(s) addressed by schema name, {uidPairs.Count:N0} by schema identifier");
+            foreach (var pair in namedPairs.Concat(uidPairs).OrderByDescending(p => p.Targets.Sum(t => t.Rows)).Take(10))
+            {
+                string targets = string.Join(", ", pair.Targets.OrderByDescending(t => t.Rows).Take(5).Select(t => t.SchemaName + " " + t.Rows.ToString("N0")));
+                Report($"  {pair.Table}.{pair.IdColumn} by {pair.SchemaColumn}: {targets}");
+            }
             await LoadSavedDecisionsAsync(connectionString, cancellationToken);
             if (!ownerHasChosen && _storedRoots.Count > 0)
             {
@@ -1762,6 +1838,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             ThinnedTables = TableRows.Count(r => r.PlannedAction == "rows linked to deleted records");
             UntouchedTables = TableRows.Count(r => !r.Planned);
             UntouchedSystemTables = TableRows.Count(r => !r.Planned && r.IsSystemTable);
+            planBuilt = _plan is not null;
         }
         catch (Exception ex)
         {
@@ -1888,7 +1965,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 {
                     HasLiveRunElsewhere = false;
                     StopLiveRunWatch();
-                    RunStateText = string.Empty;
+                    ClearRunState();
                     Report("the cleanup that was running on this database elsewhere has finished");
                 }
                 return;
@@ -1897,6 +1974,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             IsPreparing = progress.Phase.Length > 0;
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
             RunStateText = Describe(progress, IsRunning ? "running" : "stopped");
+            ApplyRunState(progress, IsRunning ? "running" : "stopped", string.Empty);
             AppendExecutionLog(progress);
         }
         catch (Exception ex)
@@ -1909,13 +1987,86 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         if (progress.Phase.Length > 0)
         {
-            return $"{state}: {progress.Phase}";
+            return $"{state}: {progress.Phase}{DescribeBorrowed(progress)}";
         }
 
         string where = progress.CurrentTable.Length == 0
             ? string.Empty
-            : $", now on {progress.CurrentTable} {progress.CurrentAction}";
-        return $"{state}: step {progress.StepsFinished:N0} of {progress.StepsTotal:N0}, {progress.RowsAffected:N0} row operation(s) so far{where}";
+            : progress.CurrentStepSeconds > 0
+                ? $", now on step {progress.CurrentStepNumber:N0} {progress.CurrentTable} {progress.CurrentAction}, held there for {DescribeElapsed(progress.CurrentStepSeconds)}"
+                : $", last step {progress.CurrentStepNumber:N0} {progress.CurrentTable} {progress.CurrentAction}";
+        return $"{state}: {progress.StepsFinished:N0} of {progress.StepsTotal:N0} step(s) finished, {progress.RowsDeleted:N0} row(s) deleted so far{where}{DescribeBorrowed(progress)}";
+    }
+
+    private static string DescribeElapsed(double seconds)
+    {
+        if (seconds < 90)
+        {
+            return $"{seconds:N0} second(s)";
+        }
+
+        if (seconds < 5400)
+        {
+            return $"{seconds / 60:N0} minute(s)";
+        }
+
+        return $"{seconds / 3600:N1} hour(s)";
+    }
+
+    public bool HasRunNote => RunNoteText.Length > 0;
+
+    private void ApplyRunState(CleanupRunProgress progress, string state, string note)
+    {
+        RunStateLabel = state;
+        RunStepsText = progress.StepsTotal == 0
+            ? "not known yet"
+            : $"{progress.StepsFinished:N0} of {progress.StepsTotal:N0}";
+        RunOperationsText = $"{progress.RowsDeleted:N0}";
+        RunElapsedText = progress.CurrentStepSeconds > 0 ? DescribeElapsed(progress.CurrentStepSeconds) : "-";
+        if (progress.Phase.Length > 0)
+        {
+            RunCurrentText = progress.Phase;
+        }
+        else if (progress.CurrentTable.Length > 0)
+        {
+            RunCurrentText = $"step {progress.CurrentStepNumber:N0}   {progress.CurrentTable} - {progress.CurrentAction}";
+        }
+        else
+        {
+            RunCurrentText = "-";
+        }
+
+        string borrowed = progress.BorrowedIndexes == 0
+            ? string.Empty
+            : $"{progress.BorrowedIndexes:N0} index(es) are still borrowed from the schema, so the site must stay stopped until this run finishes or is closed";
+        if (note.Length > 0 && borrowed.Length > 0)
+        {
+            RunNoteText = note + "; " + borrowed;
+            return;
+        }
+
+        RunNoteText = note + borrowed;
+    }
+
+    private void ClearRunState()
+    {
+        RunStateText = string.Empty;
+        RunStateLabel = string.Empty;
+        RunStepsText = string.Empty;
+        RunOperationsText = string.Empty;
+        RunElapsedText = string.Empty;
+        RunCurrentText = string.Empty;
+        RunNoteText = string.Empty;
+    }
+
+    private static string DescribeBorrowed(CleanupRunProgress progress)
+    {
+        if (progress.BorrowedIndexes == 0)
+        {
+            return string.Empty;
+        }
+
+        return $"; {progress.BorrowedIndexes:N0} index(es) are still borrowed from the schema, so the site must stay stopped until this run finishes or is closed";
     }
 
     private void AppendExecutionLog(CleanupRunProgress progress)
@@ -2052,6 +2203,11 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         await BuildPlanAsync(cancellationToken);
         _storedRun = null;
+        if (_plan is not null)
+        {
+            _savedSignature = Signature(CurrentDecisions());
+            RefreshDecisionState();
+        }
         Report("tick the confirmation and press Run cleanup to use this plan");
     }
 
@@ -2130,7 +2286,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             HasOpenRun = false;
             IsPreparing = false;
             RunProgress = 0;
-            RunStateText = string.Empty;
+            ClearRunState();
             _lastTracedStep = 0;
         }
         catch (Exception ex)
@@ -2151,7 +2307,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        string? connectionString = TryGetConnectionString();
+        string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
             return;
@@ -2184,7 +2340,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        string? connectionString = TryGetConnectionString();
+        string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
             return;
@@ -2204,7 +2360,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 {
                     HasLiveRunElsewhere = false;
                     StopLiveRunWatch();
-                    RunStateText = string.Empty;
+                    ClearRunState();
                     Report("the cleanup that was running on this database elsewhere has finished");
                 }
                 return;
@@ -2226,6 +2382,10 @@ public sealed partial class CleanupViewModel : ObservableObject
             RunStateText = progress.RunIsAlive
                 ? Describe(progress, "a cleanup of this database is running elsewhere") + "; wait for it to finish"
                 : Describe(progress, "an unfinished run waits here") + "; Run cleanup continues it";
+            ApplyRunState(
+                progress,
+                progress.RunIsAlive ? "running elsewhere" : "unfinished run",
+                progress.RunIsAlive ? "wait for it to finish" : "Run cleanup continues it");
             Report(RunStateText);
         }
         catch (Exception ex)
@@ -2261,7 +2421,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public async Task ShowStoredDecisionsAsync()
     {
-        string? connectionString = TryGetConnectionString();
+        string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
             return;
@@ -2363,19 +2523,25 @@ public sealed partial class CleanupViewModel : ObservableObject
             .ToList();
     }
 
-    public string? TryGetConnectionString()
+    public string? TryGetConnectionString(bool quiet = false)
     {
         string? sitePath = _resolveSitePath();
         if (string.IsNullOrWhiteSpace(sitePath))
         {
-            Report("pick a site first: the cleanup reads its connection string");
+            if (!quiet)
+            {
+                Report("pick a site first: the cleanup reads its connection string");
+            }
             return null;
         }
 
         var connection = _connectionStrings.Read(sitePath);
         if (!connection.RawEntries.TryGetValue("db", out var connectionString) || string.IsNullOrWhiteSpace(connectionString))
         {
-            Report("the site has no db connection string");
+            if (!quiet)
+            {
+                Report("the site has no db connection string");
+            }
             return null;
         }
 
@@ -2483,6 +2649,13 @@ public sealed partial class CleanupViewModel : ObservableObject
                 return;
             }
 
+            if (!await StopSiteAsync())
+            {
+                ConfirmExecute = false;
+                await _dialogs.ErrorAsync("The site is still running", "The cleanup did not start: the site or its application pool did not reach the stopped state. A running site writes rows that break the plan this run was built from. Stop it by hand and run the cleanup again.");
+                return;
+            }
+
             var sessions = await _executor.ReadOtherSessionsAsync(connectionString, cancellationToken);
             if (sessions.Count > 0)
             {
@@ -2561,7 +2734,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 _runEpoch++;
                 IsRunning = false;
                 IsPreparing = false;
-                RunStateText = string.Empty;
+                ClearRunState();
             }
 
             long deleted = result.RowsBefore - result.RowsAfter;
@@ -2603,38 +2776,6 @@ public sealed partial class CleanupViewModel : ObservableObject
         finally
         {
             IsBusy = false;
-        }
-    }
-
-    [RelayCommand]
-    private async Task SaveDecisionsAsync(CancellationToken cancellationToken)
-    {
-        if (_plan is null || _introspection is null)
-        {
-            Report("build a plan first");
-            return;
-        }
-
-        string? connectionString = TryGetConnectionString();
-        if (connectionString is null)
-        {
-            return;
-        }
-
-        IsSaving = true;
-        try
-        {
-            string summary = await StoreDecisionsAsync(connectionString, cancellationToken);
-            await _dialogs.InfoAsync("Decisions stored", summary);
-        }
-        catch (Exception ex)
-        {
-            Report("the decisions could not be stored: " + ex.Message);
-            await _dialogs.ErrorAsync("The decisions could not be stored", ex.Message);
-        }
-        finally
-        {
-            IsSaving = false;
         }
     }
 
@@ -2690,25 +2831,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private static string? DescribeUnsupportedDatabase(string dbType, string connectionString)
     {
-        if (!string.IsNullOrWhiteSpace(dbType) && !dbType.Contains("MS SQL", StringComparison.OrdinalIgnoreCase))
-        {
-            return $"this site runs on {dbType}, and the cleanup is written for MS SQL Server only";
-        }
-
-        var keys = connectionString
-            .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(part => part.Split('=', 2)[0].Trim())
-            .Where(key => key.Length > 0)
-            .ToList();
-        var foreign = keys
-            .Where(key => ForeignConnectionKeys.Contains(key, StringComparer.OrdinalIgnoreCase))
-            .ToList();
-        if (foreign.Count > 0)
-        {
-            return $"the db connection string of this site carries {string.Join(", ", foreign)}, which MS SQL does not accept: it reads as a PostgreSQL string, and the cleanup is written for MS SQL Server only";
-        }
-
-        return null;
+        return CleanupDatabaseSupport.Describe(dbType, connectionString);
     }
 
     private static bool TryReadDecision(string? decision, out CleanupOverrideAction action)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -88,6 +88,12 @@ public static class CleanupIntrospectCommand
         WriteCoverage(result.GuidColumns, output);
 
         output.WriteLine($"Polymorphic pairs found by structure: {result.PolymorphicPairs.Count}");
+        foreach (var pair in result.PolymorphicPairs.OrderByDescending(p => p.Targets.Sum(t => t.Rows)).Take(20))
+        {
+            string kind = pair.SchemaColumnHoldsName ? "by schema name" : "by schema identifier";
+            string targets = string.Join(", ", pair.Targets.OrderByDescending(t => t.Rows).Take(5).Select(t => t.SchemaName + " " + t.Rows.ToString("N0")));
+            output.WriteLine($"  {pair.Table}.{pair.IdColumn} [{pair.SchemaColumn}, {kind}] -> {targets}");
+        }
         foreach (var carrier in result.PersonalDataCarriers.OrderByDescending(c => c.Rows).Take(10))
         {
             output.WriteLine($"  PD carrier: {carrier.Table}.{carrier.Column} [{carrier.Reason}] rows {carrier.Rows:N0}");

@@ -6,7 +6,8 @@ public sealed record CleanupPolymorphicPair(
     string Table,
     string IdColumn,
     string SchemaColumn,
-    IReadOnlyList<CleanupPolymorphicTarget> Targets);
+    IReadOnlyList<CleanupPolymorphicTarget> Targets,
+    bool SchemaColumnHoldsName = false);
 
 public sealed record CleanupPolymorphicTarget(
     string SchemaUId,

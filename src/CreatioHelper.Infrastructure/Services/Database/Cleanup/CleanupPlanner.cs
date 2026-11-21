@@ -14,8 +14,9 @@ public sealed class CleanupPlanner : ICleanupPlanner
     {
         return step.Action switch
         {
-            CleanupAction.ReverseGarbageCollect or CleanupAction.CollectUnusedBlobs => 0,
-            CleanupAction.CollectOwnedRows or CleanupAction.CollectOwnedHolderRows => 3,
+            CleanupAction.CollectUnusedBlobs => 0,
+            CleanupAction.ReverseGarbageCollect
+                or CleanupAction.CollectOwnedRows or CleanupAction.CollectOwnedHolderRows => 3,
             CleanupAction.SetNull or CleanupAction.ClearOrphanReference
                 or CleanupAction.RepointToSupervisor or CleanupAction.RepointOrphanAuthor => 1,
             _ => 2
@@ -24,6 +25,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
     private const string SystemTablePrefix = "Sys";
     private const string AccountTable = "Account";
+    private const string ImageStoreTable = "SysImage";
     private const string SupervisorUserId = "7F3B869F-34F3-4F20-AB4D-7480A5FDF647";
     private const string SupervisorContactId = "410006E1-CA4E-4502-A9EC-E54D922D2C00";
 
@@ -432,7 +434,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
                 bool targetIsRoot = accepted.Contains(edge.ParentTable, StringComparer.OrdinalIgnoreCase);
                 bool rowIsAnEntity = tableByName.TryGetValue(edge.ChildTable, out var entityInfo) && entityInfo.HasSchema && entityInfo.HasOwnContent;
-                if (edge.IsNullable && !targetIsRoot && rowIsAnEntity)
+                if (edge.IsNullable && !targetIsRoot && rowIsAnEntity && edge.FilterColumn is null)
                 {
                     clearSteps.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, edge.ParentTable, CleanupAction.ClearOrphanReference,
                         "the reference points at a record that does not exist, but the column allows null and the target is not a root of the profile, so only the reference is cleared",
@@ -440,10 +442,23 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     continue;
                 }
 
+                string orphanReason;
+                if (edge.FilterColumn is not null)
+                {
+                    orphanReason = "the row points at a record that does not exist through a reference that carries its target in " + edge.FilterColumn
+                        + ": clearing it would leave a row naming a target it can no longer identify, so the row is deleted rather than cleared";
+                }
+                else if (rowIsAnEntity)
+                {
+                    orphanReason = "the row points at a record that does not exist: garbage left by earlier deletions, not linked to this run";
+                }
+                else
+                {
+                    orphanReason = "the row points at a record that does not exist and this table is not an entity of the system, so the row has no meaning without the reference and is deleted rather than cleared";
+                }
+
                 orphanRoots.Add(new PendingStep(edge.ChildTable, edge.ChildColumn, edge.ParentTable, CleanupAction.DeleteOrphans,
-                    rowIsAnEntity
-                        ? "the row points at a record that does not exist: garbage left by earlier deletions, not linked to this run"
-                        : "the row points at a record that does not exist and this table is not an entity of the system, so the row has no meaning without the reference and is deleted rather than cleared",
+                    orphanReason,
                     edge.FilterColumn, edge.FilterValue));
             }
         }
@@ -629,7 +644,10 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 continue;
             }
             reverseSteps.Add(new PendingStep(reverse.Target, reverse.Column, reverse.ParentTable, CleanupAction.ReverseGarbageCollect,
-                $"trigger {reverse.Trigger} removes rows of {reverse.Target} pointed at by {reverse.ParentTable}.{reverse.Column}, and the reference runs the other way, so the closure never reaches them"));
+                $"trigger {reverse.Trigger} removes rows of {reverse.Target} pointed at by {reverse.ParentTable}.{reverse.Column} without asking who else points at them, so the trigger is held back while {reverse.ParentTable} is deleted and this step collects the rows nobody else holds",
+                null,
+                null,
+                reverse.Trigger));
         }
 
         if (profile.UnusedBlobMinBytes > 0)
@@ -640,6 +658,13 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 {
                     continue;
                 }
+
+                if (string.Equals(store, ImageStoreTable, StringComparison.OrdinalIgnoreCase))
+                {
+                    warnings.Add($"{store} is left to the steps built from the delete triggers: an image belongs to the row that points at it, and the application can also name one from its own code, so size and HasRef are not enough to call it unused");
+                    continue;
+                }
+
                 reverseSteps.Add(new PendingStep(store, null, null, CleanupAction.CollectUnusedBlobs,
                     $"rows of {store} larger than {profile.UnusedBlobMinBytes:N0} bytes that no enabled foreign key holds and that the platform itself marks as unreferenced through HasRef: a stored file of that size is uploaded content, not a shipped icon"));
             }
@@ -1018,7 +1043,8 @@ public sealed class CleanupPlanner : ICleanupPlanner
             step.FilterColumn,
             step.FilterValue,
             protectedSelf.TryGetValue(step.Table, out var selfColumn) ? selfColumn : null,
-            step.Reason + "; " + strategyReason + (usesStaging ? string.Empty : "; the table has no Id column, so its rows are deleted by joining the parent set directly"));
+            step.Reason + "; " + strategyReason + (usesStaging ? string.Empty : "; the table has no Id column, so its rows are deleted by joining the parent set directly"),
+            step.Trigger);
     }
 
     private static CleanupStrategy ChooseStrategy(
@@ -1319,12 +1345,13 @@ public sealed class CleanupPlanner : ICleanupPlanner
         {
             foreach (var target in pair.Targets)
             {
-                string key = pair.Table + "." + pair.IdColumn + "[" + target.SchemaUId + "]->" + target.SchemaName;
+                string discriminator = pair.SchemaColumnHoldsName ? target.SchemaName : target.SchemaUId;
+                string key = pair.Table + "." + pair.IdColumn + "[" + discriminator + "]->" + target.SchemaName;
                 if (!seen.Add(key))
                 {
                     continue;
                 }
-                edges.Add(new ReferenceEdge(pair.Table, pair.IdColumn, target.SchemaName, true, false, false, pair.SchemaColumn, target.SchemaUId));
+                edges.Add(new ReferenceEdge(pair.Table, pair.IdColumn, target.SchemaName, true, false, false, pair.SchemaColumn, discriminator));
             }
         }
 
@@ -1399,5 +1426,6 @@ public sealed class CleanupPlanner : ICleanupPlanner
         CleanupAction Action,
         string Reason,
         string? FilterColumn = null,
-        string? FilterValue = null);
+        string? FilterValue = null,
+        string? Trigger = null);
 }

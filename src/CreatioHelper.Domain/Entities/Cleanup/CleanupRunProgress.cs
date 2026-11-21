@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 
 namespace CreatioHelper.Domain.Entities.Cleanup;
 
@@ -11,7 +11,11 @@ public sealed record CleanupRunProgress(
     string CurrentTable,
     string CurrentAction,
     string Phase,
-    IReadOnlyList<CleanupStepTrace> RecentSteps);
+    IReadOnlyList<CleanupStepTrace> RecentSteps,
+    int CurrentStepNumber = 0,
+    double CurrentStepSeconds = 0,
+    long BorrowedIndexes = 0,
+    long RowsDeleted = 0);
 
 public sealed record CleanupStepTrace(
     int StepNumber,

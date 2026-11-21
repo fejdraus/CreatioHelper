@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using CreatioHelper.Application.Extensions;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Operations;
@@ -203,7 +203,6 @@ internal static class CliEntryPoint
             HasRemoteServers = settings.IsServerPanelVisible && settings.ServerList.Count > 0,
             SkipRedisClear = cli.HasFlag("no-redis-clear"),
             SkipServerRestart = cli.HasFlag("no-iis-restart"),
-            IisPoolOnly = site.IsVirtualApp,
             QuickInstall = cli.HasFlag("quick-install")
         };
 
@@ -255,18 +254,10 @@ internal static class CliEntryPoint
         if (!servers.Any())
         {
             var site = ResolveSiteContext(settings, output);
-            var resolvedName = site?.Name ?? settings.SelectedIisSiteName;
-            if (!string.IsNullOrWhiteSpace(resolvedName))
+            var local = BuildLocalServer(site, site?.Name ?? settings.SelectedIisSiteName, serviceName: null);
+            if (local is not null)
             {
-                servers = new[]
-                {
-                    new ServerInfo
-                    {
-                        Name = new CreatioHelper.Domain.ValueObjects.ServerName(Environment.MachineName),
-                        SiteName = site?.IsVirtualApp == true ? string.Empty : (resolvedName ?? string.Empty),
-                        PoolName = site?.PoolName ?? string.Empty
-                    }
-                };
+                servers = new[] { local };
             }
         }
 
@@ -341,8 +332,91 @@ internal static class CliEntryPoint
         }
     }
 
+    private static bool CleanupDatabaseIsSupported(IServiceProvider provider, CliArgs cli, IOutputWriter output)
+    {
+        string? connectionString = cli.Get("connection");
+        string dbType = string.Empty;
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            string? sitePath = cli.Get("site");
+            if (string.IsNullOrWhiteSpace(sitePath))
+            {
+                return true;
+            }
+
+            var data = provider.GetRequiredService<IConnectionStringsEditor>().Read(sitePath);
+            dbType = data.DbType;
+            data.RawEntries.TryGetValue("db", out connectionString);
+        }
+
+        string? problem = CleanupDatabaseSupport.Describe(dbType, connectionString ?? string.Empty);
+        if (problem is null)
+        {
+            return true;
+        }
+
+        output.WriteLine("[ERROR] " + problem);
+        return false;
+    }
+
+    private static async Task<bool> StopSiteForCleanupAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
+    {
+        string? sitePath = cli.Get("site");
+        if (string.IsNullOrWhiteSpace(sitePath))
+        {
+            output.WriteLine("[WARN] No --site is given, so nothing of this machine was stopped: stop by hand every node that serves this database, or the rows it writes break the plan.");
+            return true;
+        }
+
+        IisSiteInfo? served;
+        try
+        {
+            served = FindIisSiteByPath(sitePath);
+        }
+        catch (Exception ex)
+        {
+            output.WriteLine($"[ERROR] The cleanup does not go on: the IIS configuration of this machine cannot be read, so the site serving {sitePath} cannot be stopped ({ex.Message.Trim()}). Run this command as an administrator, or stop the site and its application pool by hand.");
+            return false;
+        }
+
+        var localServer = BuildLocalServer(served, served?.Name, cli.Get("service-name"));
+        if (localServer is null)
+        {
+            output.WriteLine($"[WARN] Nothing of this machine was found to serve {sitePath}, so nothing was stopped: stop by hand every node that serves this database, or the rows it writes break the plan.");
+            return true;
+        }
+
+        string what = !string.IsNullOrWhiteSpace(localServer.ServiceName)
+            ? $"service {localServer.ServiceName}"
+            : string.IsNullOrWhiteSpace(localServer.SiteName)
+                ? $"pool {localServer.PoolName}, the site itself is left alone because this one is an application nested in it"
+                : $"site {localServer.SiteName}, pool {localServer.PoolName}";
+        output.WriteLine($"[INFO] Stopping what serves this database, and waiting until it is fully stopped, so that the database does not change between the plan and the run: {what}");
+
+        var orchestrator = provider.GetRequiredService<IDeploymentOrchestrator>();
+        bool stopped = await orchestrator.StopLocalServerAsync(localServer, sitePath, localServer.ServiceName, ct);
+        if (!stopped)
+        {
+            output.WriteLine($"[ERROR] The cleanup does not go on: {what} did not reach the stopped state, and a running site writes rows the plan cannot see.");
+            return false;
+        }
+
+        output.WriteLine("[INFO] It stays stopped when the cleanup finishes: start it by hand once the database is the way its owner wants it.");
+        return true;
+    }
+
     private static async Task<int> RunCleanupRunAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
     {
+        if (!CleanupDatabaseIsSupported(provider, cli, output))
+        {
+            return 2;
+        }
+
+        if (!await StopSiteForCleanupAsync(provider, cli, output, ct))
+        {
+            return 1;
+        }
+
         return await CleanupRunCommand.RunAsync(
             provider.GetRequiredService<IDbSchemaIntrospector>(),
             provider.GetRequiredService<ICleanupClassifier>(),
@@ -373,6 +447,16 @@ internal static class CliEntryPoint
 
     private static async Task<int> RunCleanupPlanAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
     {
+        if (!CleanupDatabaseIsSupported(provider, cli, output))
+        {
+            return 2;
+        }
+
+        if (!await StopSiteForCleanupAsync(provider, cli, output, ct))
+        {
+            return 1;
+        }
+
         return await CleanupPlanCommand.RunAsync(
             provider.GetRequiredService<IDbSchemaIntrospector>(),
             provider.GetRequiredService<ICleanupClassifier>(),
@@ -398,6 +482,11 @@ internal static class CliEntryPoint
 
     private static async Task<int> RunCleanupIntrospectAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
     {
+        if (!CleanupDatabaseIsSupported(provider, cli, output))
+        {
+            return 2;
+        }
+
         var introspector = provider.GetRequiredService<IDbSchemaIntrospector>();
         var classifier = provider.GetRequiredService<ICleanupClassifier>();
         return await CleanupIntrospectCommand.RunAsync(
@@ -472,9 +561,8 @@ internal static class CliEntryPoint
         {
             SitePath = site.Path,
             IsIisMode = effectiveIisMode,
-            IisSiteName = site.Name,
-            IisPoolName = site.PoolName,
-            IisPoolOnly = site.IsVirtualApp,
+            IisSiteName = site.SiteName,
+            IisPoolName = site.OwnPoolName,
             ServiceName = settings.ServiceName,
             InstallPackageData = !cli.HasFlag("no-package-data"),
             IgnoreSqlScriptBackwardCompatibilityCheck = cli.HasFlag("ignore-sql-compatibility"),
@@ -586,6 +674,30 @@ internal static class CliEntryPoint
         if (dict.TryGetValue("owner", out var owner)) server.SshSudoOwner = owner;
         if (dict.TryGetValue("sudo-pass", out var sudoPass)) server.SshSudoPassword = sudoPass;
         return server;
+    }
+
+    private static ServerInfo? BuildLocalServer(IisSiteInfo? site, string? resolvedName, string? serviceName)
+    {
+        if (!string.IsNullOrWhiteSpace(resolvedName))
+        {
+            return new ServerInfo
+            {
+                Name = new CreatioHelper.Domain.ValueObjects.ServerName(Environment.MachineName),
+                SiteName = site is not null ? site.SiteName : resolvedName,
+                PoolName = site?.OwnPoolName ?? string.Empty
+            };
+        }
+
+        if (!string.IsNullOrWhiteSpace(serviceName))
+        {
+            return new ServerInfo
+            {
+                Name = new CreatioHelper.Domain.ValueObjects.ServerName(Environment.MachineName),
+                ServiceName = serviceName
+            };
+        }
+
+        return null;
     }
 
     private static IisSiteInfo? ResolveSiteContext(AppSettings s, IOutputWriter output)

@@ -47,10 +47,10 @@
         </ResourceDictionary>
     </Window.Resources>
 
-    <Grid ColumnDefinitions="*,Auto">
-        <TabControl x:Name="MainTabControl" Grid.Column="0">
-            <TabItem Header="Deployment" IsEnabled="{Binding !CleanupVm.IsBusy}">
-                <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,*,Auto" Margin="5">
+    <Grid ColumnDefinitions="*,Auto" RowDefinitions="*,Auto">
+        <TabControl x:Name="MainTabControl" Grid.Row="0" Grid.Column="0">
+            <TabItem Header="Deployment" IsEnabled="{Binding !CleanupVm.IsBusy}" IsSelected="{Binding IsDeploymentTabSelected, Mode=TwoWay}">
+                <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,*" Margin="5">
                     <Grid Grid.Row="0" Margin="0,0,0,5" VerticalAlignment="Center">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -295,6 +295,17 @@
                         Margin="10,0,0,0"
                         ToolTip.Tip="Restart local IIS application pool and website for the selected site."/>
 
+                <Button x:Name="RestartLocalServiceButton"
+                        Grid.Column="2"
+                        Content="Restart service"
+                        Command="{Binding RestartLocalServiceCommand}"
+                        IsVisible="{Binding CanRestartLocalService}"
+                        HorizontalAlignment="Left"
+                        Width="140"
+                        Height="32"
+                        Margin="10,0,0,0"
+                        ToolTip.Tip="Restart the Windows service that runs this site."/>
+
                 <Button x:Name="RestoreConfigurationButton"
                         Grid.Column="2"
                         Content="Restore"
@@ -414,82 +425,20 @@
                 </avalonEdit:TextEditor>
             </Border>
 
-            <Grid Grid.Row="8" ColumnDefinitions="*,Auto" Margin="0,3,0,0">
-                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
-                            IsVisible="{Binding IsLocalStatusVisible}">
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalVersionText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="App version:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalVersionText}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalDbName, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· DB:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalDbName}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalRedisDb, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· Redis DB:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalRedisDb}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalPoolStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· Pool:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalPoolStatus}"
-                                   Foreground="{Binding LocalPoolStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalSiteStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· Site:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalSiteStatus}"
-                                   Foreground="{Binding LocalSiteStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalServiceStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· Service:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalServiceStatus}"
-                                   Foreground="{Binding LocalServiceStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalAppHealth, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· App:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalAppHealth}"
-                                   Foreground="{Binding LocalAppHealth, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
-                    </StackPanel>
-
-                </StackPanel>
-
-                <HyperlinkButton Grid.Column="1"
-                                 Content="Powered by Banza"
-                                 NavigateUri="https://banzait.com/"
-                                 FontSize="12"
-                                 Foreground="Gray"
-                                 Opacity="1"
-                                 Padding="0"
-                                 HorizontalAlignment="Right"
-                                 VerticalAlignment="Center"/>
-            </Grid>
                 </Grid>
             </TabItem>
             <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}" IsSelected="{Binding IsCleanupTabSelected, Mode=TwoWay}">
                 <Grid Margin="5" RowDefinitions="Auto,*" DataContext="{Binding CleanupVm}">
                     <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
                         <Button Content="Build plan" Command="{Binding BuildPlanCommand}" IsEnabled="{Binding CanBuildPlan}"/>
-                        <Button Content="Save decisions" Command="{Binding SaveDecisionsCommand}" IsEnabled="{Binding CanSaveDecisions}"/>
                         <Button Content="Run cleanup" Command="{Binding RunCleanupCommand}" IsEnabled="{Binding CanRunCleanup}" IsVisible="{Binding !IsRunning}"/>
                         <Button Content="Stop cleanup" Command="{Binding RunCleanupCancelCommand}" IsVisible="{Binding IsRunning}"
                                 ToolTip.Tip="Stop the run after the step that is executing right now; the rows already deleted stay deleted"/>
-                        <Button Content="Load stored plan" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
-                                ToolTip.Tip="Load the plan and the decisions kept in the database by the last run, instead of building a new plan. An unfinished run is continued from where it stopped; a finished one is run again from the beginning"/>
+                        <Button Content="Last decisions" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
+                                ToolTip.Tip="Take the decisions the last run was started with, from the journal of this database, and build the plan on them. Use it when this machine has no decision files, or when the decisions were changed after that run began. An unfinished run is continued from where it stopped; a finished one is run again from the beginning"/>
                         <Button Content="Cancel cleanup" Command="{Binding ResetRunStateCommand}" IsVisible="{Binding CanResetRun}"
                                 ToolTip.Tip="The database still holds a run that no one is executing: mark it as cancelled so a new run can start from the beginning. Use it after the application died mid-run"/>
-                        <CheckBox Content="I understand the cleanup deletes rows for good" IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>
+                        <CheckBox Content="I understand the risk" ToolTip.Tip="The cleanup deletes rows for good: there is no undo, so the database must be a copy or have a backup you can return to." IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>
                         <Border Width="1" Background="#40808080" Margin="4,2" IsVisible="{Binding PlanWasBuilt}"/>
                         <TextBlock Text="Profile" VerticalAlignment="Center" IsVisible="{Binding PlanWasBuilt}"/>
                         <ComboBox MinWidth="160" ItemsSource="{Binding SettingsProfiles}"
@@ -522,8 +471,21 @@
                         <ProgressBar Minimum="0" Maximum="100" Height="16" ShowProgressText="{Binding !IsPreparing}"
                                      Value="{Binding ProgressValue}" IsVisible="{Binding ShowProgressBar}"
                                      IsIndeterminate="{Binding IsPreparing}"/>
-                        <TextBlock FontSize="12" Opacity="0.8" TextWrapping="Wrap"
-                                   Text="{Binding RunStateText}" IsVisible="{Binding HasOpenRun}"/>
+                        <Border IsVisible="{Binding HasOpenRun}" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="10,7">
+                            <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="10" RowSpacing="4">
+                                <TextBlock Grid.Row="0" Grid.Column="0" Text="State" FontSize="11" Opacity="0.6" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="0" Grid.Column="1" Text="{Binding RunStateLabel}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="0" Grid.Column="2" Text="Steps" FontSize="11" Opacity="0.6" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="0" Grid.Column="3" Text="{Binding RunStepsText}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Rows deleted" FontSize="11" Opacity="0.6" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding RunOperationsText}" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="1" Grid.Column="2" Text="Elapsed" FontSize="11" Opacity="0.6" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="1" Grid.Column="3" Text="{Binding RunElapsedText}" FontSize="13" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="2" Grid.Column="0" Text="Now" FontSize="11" Opacity="0.6" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="3" Text="{Binding RunCurrentText}" FontSize="13" FontFamily="Cascadia Code,Consolas,Monospace" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                                <TextBlock Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="4" Text="{Binding RunNoteText}" IsVisible="{Binding HasRunNote}" FontSize="11" Opacity="0.75" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                            </Grid>
+                        </Border>
                     </StackPanel>
                     <TabControl Grid.Row="1" Padding="0" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
                         <TabItem Header="Sections">
@@ -1250,7 +1212,7 @@
             </TabItem>
         </TabControl>
 
-        <Border Grid.Column="1"
+        <Border Grid.Row="0" Grid.Column="1"
                 Width="350"
                 Background="{DynamicResource ThemeBackgroundBrush}"
                 BorderBrush="{DynamicResource ThemeBorderBrush}"
@@ -1486,5 +1448,66 @@
                 </ScrollViewer>
             </Grid>
         </Border>
+        <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto" Margin="5,3,5,5" IsVisible="{Binding IsStatusBarVisible}">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
+                            IsVisible="{Binding IsLocalStatusVisible}">
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalVersionText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="App version:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalVersionText}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalDbName, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· DB:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalDbName}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalRedisDb, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· Redis DB:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalRedisDb}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalPoolStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· Pool:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalPoolStatus}"
+                                   Foreground="{Binding LocalPoolStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalSiteStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· Site:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalSiteStatus}"
+                                   Foreground="{Binding LocalSiteStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalServiceStatus, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· Service:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalServiceStatus}"
+                                   Foreground="{Binding LocalServiceStatus, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="4"
+                                IsVisible="{Binding LocalAppHealth, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
+                        <TextBlock FontSize="12" Foreground="Gray" Text="· App:"/>
+                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalAppHealth}"
+                                   Foreground="{Binding LocalAppHealth, Converter={x:Static converters:StatusToColorConverter.Instance}}"/>
+                    </StackPanel>
+
+                </StackPanel>
+
+                <HyperlinkButton Grid.Column="1"
+                                 Content="Powered by Banza"
+                                 NavigateUri="https://banzait.com/"
+                                 FontSize="12"
+                                 Foreground="Gray"
+                                 Opacity="1"
+                                 Padding="0"
+                                 HorizontalAlignment="Right"
+                                 VerticalAlignment="Center"/>
+            </Grid>
     </Grid>
 </Window>

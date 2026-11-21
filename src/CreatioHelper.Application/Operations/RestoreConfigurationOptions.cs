@@ -1,4 +1,4 @@
-using CreatioHelper.Domain.Entities;
+﻿using CreatioHelper.Domain.Entities;
 
 namespace CreatioHelper.Application.Operations;
 
@@ -8,7 +8,6 @@ public class RestoreConfigurationOptions
     public bool IsIisMode { get; set; }
     public string? IisSiteName { get; set; }
     public string? IisPoolName { get; set; }
-    public bool IisPoolOnly { get; set; }
     public string? ServiceName { get; set; }
 
     public bool InstallPackageData { get; set; } = true;

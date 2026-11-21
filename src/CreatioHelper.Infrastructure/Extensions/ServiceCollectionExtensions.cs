@@ -1,4 +1,4 @@
-﻿using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Infrastructure.Services;
 using CreatioHelper.Infrastructure.Services.Configuration;
 using CreatioHelper.Infrastructure.Services.Database;
@@ -26,7 +26,9 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 
+using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 namespace CreatioHelper.Infrastructure.Extensions;
 
 public static class ServiceCollectionExtensions
@@ -58,6 +60,11 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ICleanupSettingsProfileStore, FileCleanupSettingsProfileStore>();
         services.AddTransient<ICleanupClassifier, CleanupClassifier>();
         services.AddTransient<ICleanupPlanner, CleanupPlanner>();
+        services.AddTransient<ICleanupJournalRepository, MsSqlCleanupJournalRepository>();
+        services.AddTransient<ICleanupSchemaRepository, MsSqlCleanupSchemaRepository>();
+        services.AddTransient<ICleanupWorkingSetRepository, MsSqlCleanupWorkingSetRepository>();
+        services.AddTransient<ICleanupDataRepository, MsSqlCleanupDataRepository>();
+        services.AddSingleton<ICleanupSessionFactory, MsSqlCleanupSessionFactory>();
         services.AddTransient<ICleanupExecutor, MsSqlCleanupExecutor>();
         services.AddTransient<ICleanupKeepResolver, MsSqlCleanupKeepResolver>();
         services.AddTransient<ICleanupKeepStore, CleanupKeepStore>();

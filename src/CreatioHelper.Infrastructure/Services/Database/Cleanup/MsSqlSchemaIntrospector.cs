@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -56,7 +56,7 @@ ORDER BY t.name, i.index_id";
 
         await using var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);
-        await ExecuteAsync(connection, "SET QUOTED_IDENTIFIER ON", cancellationToken);
+        await ExecuteAsync(connection, "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON; SET NUMERIC_ROUNDABORT OFF;", cancellationToken);
 
         string serverVersion = connection.ServerVersion ?? "unknown";
         string fingerprint = Convert.ToString(await ScalarAsync(connection, CleanupFingerprint.Sql, cancellationToken)) ?? string.Empty;
@@ -83,7 +83,9 @@ ORDER BY t.name, i.index_id";
         progress?.Report(48);
         var guidColumns = await ReadGuidColumnsAsync(connection, foreignKeys, cancellationToken);
         progress?.Report(62);
-        var pairs = await ResolvePolymorphicTargetsAsync(connection, BuildPolymorphicPairs(guidColumns), progress, cancellationToken);
+        var schemaNameColumns = await ReadSchemaNameColumnsAsync(connection, cancellationToken);
+        var introspectedTableNames = new HashSet<string>(tables.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
+        var pairs = await ResolvePolymorphicTargetsAsync(connection, BuildPolymorphicPairs(guidColumns, schemaNameColumns), introspectedTableNames, progress, cancellationToken);
         progress?.Report(78);
         var resolved = ApplyPolymorphicResolution(guidColumns, pairs);
         var carriers = await ReadPersonalDataCarriersAsync(connection, foreignKeys, cancellationToken);
@@ -546,7 +548,43 @@ ORDER BY t.name, c.name";
         return result;
     }
 
-    private static List<CleanupPolymorphicPair> BuildPolymorphicPairs(List<CleanupGuidColumnInfo> guidColumns)
+    private static readonly string[] SchemaNameSuffixes = { "SchemaName", "EntityName", "ObjectName" };
+    private static readonly string[] GenericRecordColumns = { "EntityId", "RecordId", "MasterRecordId" };
+
+    private static async Task<List<SchemaNameColumn>> ReadSchemaNameColumnsAsync(
+        SqlConnection connection,
+        CancellationToken cancellationToken)
+    {
+        const string sql = @"
+SELECT t.name AS table_name, c.name AS column_name
+FROM sys.tables t
+JOIN sys.columns c ON c.object_id = t.object_id
+JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'
+  AND ty.name IN ('nvarchar', 'varchar')
+  AND (c.name LIKE '%SchemaName' OR c.name LIKE '%EntityName' OR c.name LIKE '%ObjectName')
+ORDER BY t.name, c.name";
+
+        var result = new List<SchemaNameColumn>();
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result.Add(new SchemaNameColumn(reader.GetString(0), reader.GetString(1)));
+        }
+        return result;
+    }
+
+    private static List<CleanupPolymorphicPair> BuildPolymorphicPairs(
+        List<CleanupGuidColumnInfo> guidColumns,
+        List<SchemaNameColumn> schemaNameColumns)
+    {
+        var result = BuildUidPairs(guidColumns);
+        result.AddRange(BuildNamePairs(guidColumns, schemaNameColumns));
+        return result;
+    }
+
+    private static List<CleanupPolymorphicPair> BuildUidPairs(List<CleanupGuidColumnInfo> guidColumns)
     {
         const string suffix = "SchemaUId";
         var result = new List<CleanupPolymorphicPair>();
@@ -590,9 +628,67 @@ ORDER BY t.name, c.name";
         return result;
     }
 
+    private static List<CleanupPolymorphicPair> BuildNamePairs(
+        List<CleanupGuidColumnInfo> guidColumns,
+        List<SchemaNameColumn> schemaNameColumns)
+    {
+        var result = new List<CleanupPolymorphicPair>();
+        var candidatesByTable = guidColumns
+            .Where(c => c.Resolution == GuidColumnResolution.Unresolved)
+            .Where(c => !c.Column.EndsWith("UId", StringComparison.OrdinalIgnoreCase))
+            .GroupBy(c => c.Table, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+
+        foreach (var group in schemaNameColumns.GroupBy(c => c.Table, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!candidatesByTable.TryGetValue(group.Key, out var candidates))
+            {
+                continue;
+            }
+
+            var discriminators = group.ToList();
+            foreach (var discriminator in discriminators)
+            {
+                string? prefix = PrefixOfSchemaNameColumn(discriminator.Column);
+                if (prefix is null)
+                {
+                    continue;
+                }
+
+                CleanupGuidColumnInfo? match = null;
+                if (prefix.Length > 0)
+                {
+                    match = candidates.FirstOrDefault(c => string.Equals(c.Column, prefix + "Id", StringComparison.OrdinalIgnoreCase));
+                }
+                if (match is null && discriminators.Count == 1)
+                {
+                    match = candidates.FirstOrDefault(c => GenericRecordColumns.Contains(c.Column, StringComparer.OrdinalIgnoreCase));
+                }
+                if (match is not null)
+                {
+                    result.Add(new CleanupPolymorphicPair(group.Key, match.Column, discriminator.Column, new List<CleanupPolymorphicTarget>(), true));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static string? PrefixOfSchemaNameColumn(string column)
+    {
+        foreach (var suffix in SchemaNameSuffixes)
+        {
+            if (column.Length >= suffix.Length && column.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+            {
+                return column.Substring(0, column.Length - suffix.Length);
+            }
+        }
+        return null;
+    }
+
     private static async Task<List<CleanupPolymorphicPair>> ResolvePolymorphicTargetsAsync(
         SqlConnection connection,
         List<CleanupPolymorphicPair> pairs,
+        HashSet<string> tableNames,
         IProgress<double>? progress,
         CancellationToken cancellationToken)
     {
@@ -606,36 +702,82 @@ ORDER BY t.name, c.name";
                 progress?.Report(62 + 16.0 * done / pairs.Count);
             }
 
-            string sql = $@"
+            var targets = pair.SchemaColumnHoldsName
+                ? await ReadNameTargetsAsync(connection, pair, tableNames, cancellationToken)
+                : await ReadUidTargetsAsync(connection, pair, cancellationToken);
+            result.Add(pair with { Targets = targets });
+        }
+        return result;
+    }
+
+    private static async Task<List<CleanupPolymorphicTarget>> ReadUidTargetsAsync(
+        SqlConnection connection,
+        CleanupPolymorphicPair pair,
+        CancellationToken cancellationToken)
+    {
+        string sql = $@"
 SELECT TOP 20 CONVERT(varchar(40), t.{Quote(pair.SchemaColumn)}) AS uid, MAX(s.Name) AS schema_name, COUNT_BIG(*) AS rows_count
 FROM {Quote(pair.Table)} t
 LEFT JOIN SysSchema s ON s.UId = t.{Quote(pair.SchemaColumn)}
 WHERE t.{Quote(pair.SchemaColumn)} IS NOT NULL AND t.{Quote(pair.IdColumn)} IS NOT NULL
 GROUP BY t.{Quote(pair.SchemaColumn)}
 ORDER BY COUNT_BIG(*) DESC, CONVERT(varchar(40), t.{Quote(pair.SchemaColumn)})";
-            var targets = new List<CleanupPolymorphicTarget>();
-            try
+        var targets = new List<CleanupPolymorphicTarget>();
+        try
+        {
+            await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
             {
-                await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken))
+                if (reader.IsDBNull(1))
                 {
-                    if (reader.IsDBNull(1))
-                    {
-                        continue;
-                    }
-                    targets.Add(new CleanupPolymorphicTarget(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
+                    continue;
                 }
+                targets.Add(new CleanupPolymorphicTarget(reader.GetString(0), reader.GetString(1), reader.GetInt64(2)));
             }
-            catch (SqlException)
-            {
-                targets.Clear();
-            }
-
-            result.Add(pair with { Targets = targets });
         }
-        return result;
+        catch (SqlException)
+        {
+            targets.Clear();
+        }
+        return targets;
     }
+
+    private static async Task<List<CleanupPolymorphicTarget>> ReadNameTargetsAsync(
+        SqlConnection connection,
+        CleanupPolymorphicPair pair,
+        HashSet<string> tableNames,
+        CancellationToken cancellationToken)
+    {
+        string sql = $@"
+SELECT TOP 20 t.{Quote(pair.SchemaColumn)} AS schema_name, COUNT_BIG(*) AS rows_count
+FROM {Quote(pair.Table)} t
+WHERE t.{Quote(pair.SchemaColumn)} IS NOT NULL AND t.{Quote(pair.SchemaColumn)} <> '' AND t.{Quote(pair.IdColumn)} IS NOT NULL
+GROUP BY t.{Quote(pair.SchemaColumn)}
+ORDER BY COUNT_BIG(*) DESC, t.{Quote(pair.SchemaColumn)}";
+        var targets = new List<CleanupPolymorphicTarget>();
+        try
+        {
+            await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                string name = reader.GetString(0);
+                if (!tableNames.Contains(name))
+                {
+                    continue;
+                }
+                targets.Add(new CleanupPolymorphicTarget(string.Empty, name, reader.GetInt64(1)));
+            }
+        }
+        catch (SqlException)
+        {
+            targets.Clear();
+        }
+        return targets;
+    }
+
+    private sealed record SchemaNameColumn(string Table, string Column);
 
     private static List<CleanupGuidColumnInfo> ApplyPolymorphicResolution(
         List<CleanupGuidColumnInfo> guidColumns,

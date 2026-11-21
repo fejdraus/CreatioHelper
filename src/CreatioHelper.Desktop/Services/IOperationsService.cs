@@ -34,6 +34,11 @@ public interface IOperationsService : INotifyPropertyChanged
     /// </summary>
     Task StopAllIisAsync(IEnumerable<ServerInfo> servers);
 
+    Task<bool> StopLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName);
+
+    Task RestartLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName);
+
+
     /// <summary>
     /// Restart (stop, wait, start) all IIS sites and application pools for servers in the list
     /// </summary>

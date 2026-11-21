@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.ValueObjects;
@@ -97,11 +97,11 @@ public class DeploymentOrchestrator : IDeploymentOrchestrator
 
                 string nestedPath = Path.Combine(sitePath, "Terrasoft.WebApp", "bin", "Terrasoft.Common.dll");
                 var poolName = options.IsIisMode ? options.IisPoolName : null;
-                var siteName = options.IsIisMode && !options.IisPoolOnly ? options.IisSiteName : null;
+                var siteName = options.IsIisMode ? options.IisSiteName : null;
 
-                if (options.IisPoolOnly)
+                if (options.IsIisMode && string.IsNullOrWhiteSpace(poolName))
                 {
-                    _output.WriteLine($"[INFO] Virtual application mode: only app pool '{poolName}' will be managed (website stop/start skipped).");
+                    _output.WriteLine("[INFO] The application runs in the pool of its site, so the pool is left running and only the website is stopped.");
                 }
 
                 var appVersion = options.SiteVersion;
@@ -561,7 +561,7 @@ public class DeploymentOrchestrator : IDeploymentOrchestrator
 
                 string nestedPath = Path.Combine(sitePath, "Terrasoft.WebApp", "bin", "Terrasoft.Common.dll");
                 var poolName = options.IsIisMode ? options.IisPoolName : null;
-                var siteName = options.IsIisMode && !options.IisPoolOnly ? options.IisSiteName : null;
+                var siteName = options.IsIisMode ? options.IisSiteName : null;
 
                 var localServerInfo = new ServerInfo
                 {
@@ -825,14 +825,35 @@ public class DeploymentOrchestrator : IDeploymentOrchestrator
         await RefreshServerStatusIfNeededAsync(server, shouldRefreshUI, cancellationToken);
     }
 
-    private async Task PerformIisOperationsAsync(IIisManager manager, ServerInfo localServerInfo, string nestedPath, bool isIisMode, string? serviceName, bool shouldRefreshUI, CancellationToken cancellationToken)
+    private async Task<(bool poolStopped, bool siteStopped, bool serviceStopped)> PerformIisOperationsAsync(IIisManager manager, ServerInfo localServerInfo, string nestedPath, bool isIisMode, string? serviceName, bool shouldRefreshUI, CancellationToken cancellationToken)
     {
         if (!File.Exists(nestedPath) && !string.IsNullOrWhiteSpace(serviceName))
         {
             localServerInfo.ServiceName = serviceName;
         }
 
-        await StopServerAsync(localServerInfo, isLocal: true, nestedPath, shouldRefreshUI, cancellationToken);
+        return await StopServerAsync(localServerInfo, isLocal: true, nestedPath, shouldRefreshUI, cancellationToken);
+    }
+
+    public async Task<bool> StopLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName, CancellationToken cancellationToken = default)
+    {
+        var stopped = await PerformIisOperationsAsync(_iisManager, localServer, NestedMarkerPath(sitePath), isIisMode: true, serviceName, shouldRefreshUI: false, cancellationToken).ConfigureAwait(false);
+        bool poolDone = string.IsNullOrWhiteSpace(localServer.PoolName) || stopped.poolStopped;
+        bool siteDone = string.IsNullOrWhiteSpace(localServer.SiteName) || stopped.siteStopped;
+        bool serviceDone = string.IsNullOrWhiteSpace(localServer.ServiceName) || stopped.serviceStopped;
+        return poolDone && siteDone && serviceDone;
+    }
+
+    public async Task RestartLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName, CancellationToken cancellationToken = default)
+    {
+        string nestedPath = NestedMarkerPath(sitePath);
+        await PerformIisOperationsAsync(_iisManager, localServer, nestedPath, isIisMode: true, serviceName, shouldRefreshUI: false, cancellationToken).ConfigureAwait(false);
+        await PerformStartupOperationsAsync(_iisManager, localServer, nestedPath, shouldRefreshUI: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string NestedMarkerPath(string sitePath)
+    {
+        return Path.Combine(sitePath, CreatioSiteLayout.WebAppDirectoryName, "bin", CreatioSiteLayout.ApplicationDllName);
     }
 
     private async Task PerformStartupOperationsAsync(IIisManager manager, ServerInfo localServerInfo, string nestedPath, bool shouldRefreshUI, CancellationToken cancellationToken)

@@ -1,4 +1,4 @@
-
+﻿
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -146,6 +146,7 @@ public class IisService
                             Name = $"{site.Name}{virtualApp.Path}",
                             Path = virtualPath,
                             PoolName = virtualApp.ApplicationPoolName ?? string.Empty,
+                            ParentPoolName = rootApp?.ApplicationPoolName ?? string.Empty,
                             Version = AppVersionHelper.GetAppVersion(virtualPath),
                             Port = bindingPort,
                             HostName = bindingHost,

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -54,9 +54,8 @@ public partial class OperationsService : ObservableObject, IOperationsService
             SitePath = viewModel.IsIisMode ? viewModel.SelectedIisSite?.Path : viewModel.SitePath,
             SiteVersion = viewModel.IsIisMode ? viewModel.SelectedIisSite?.Version : viewModel.SitePathWithVersion,
             IsIisMode = viewModel.IsIisMode,
-            IisSiteName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.Name : null,
-            IisPoolName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.PoolName : null,
-            IisPoolOnly = viewModel.IsIisMode && (viewModel.SelectedIisSite?.IsVirtualApp ?? false),
+            IisSiteName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.SiteName : null,
+            IisPoolName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.OwnPoolName : null,
             ServiceName = viewModel.ServiceName,
             PackagesPath = viewModel.PackagesPath,
             PackagesToDeleteBefore = viewModel.PackagesToDeleteBefore,
@@ -87,9 +86,8 @@ public partial class OperationsService : ObservableObject, IOperationsService
         {
             SitePath = viewModel.IsIisMode ? viewModel.SelectedIisSite?.Path : viewModel.SitePath,
             IsIisMode = viewModel.IsIisMode,
-            IisSiteName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.Name : null,
-            IisPoolName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.PoolName : null,
-            IisPoolOnly = viewModel.IsIisMode && (viewModel.SelectedIisSite?.IsVirtualApp ?? false),
+            IisSiteName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.SiteName : null,
+            IisPoolName = viewModel.IsIisMode ? viewModel.SelectedIisSite?.OwnPoolName : null,
             ServiceName = viewModel.ServiceName,
             Compile = CompileMode.Incremental,
             Servers = viewModel.ServerList.ToArray(),
@@ -218,6 +216,11 @@ public partial class OperationsService : ObservableObject, IOperationsService
     public Task StartAllIisAsync(IEnumerable<ServerInfo> servers) => _orchestrator.StartAllIisAsync(servers);
 
     public Task StopAllIisAsync(IEnumerable<ServerInfo> servers) => _orchestrator.StopAllIisAsync(servers);
+
+    public Task<bool> StopLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName) => _orchestrator.StopLocalServerAsync(localServer, sitePath, serviceName);
+
+    public Task RestartLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName) => _orchestrator.RestartLocalServerAsync(localServer, sitePath, serviceName);
+
 
     public Task RestartAllIisAsync(IEnumerable<ServerInfo> servers)
     {

@@ -17,4 +17,5 @@ public sealed record CleanupPlanStep(
     string? FilterColumn,
     string? FilterValue,
     string? SelfReferenceColumn,
-    string Reason);
+    string Reason,
+    string? Trigger = null);

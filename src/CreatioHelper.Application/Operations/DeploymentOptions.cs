@@ -1,4 +1,4 @@
-using CreatioHelper.Domain.Entities;
+﻿using CreatioHelper.Domain.Entities;
 using CreatioHelper.Shared.Interfaces;
 
 namespace CreatioHelper.Application.Operations;
@@ -10,7 +10,6 @@ public class DeploymentOptions
     public bool IsIisMode { get; set; }
     public string? IisSiteName { get; set; }
     public string? IisPoolName { get; set; }
-    public bool IisPoolOnly { get; set; }
     public string? ServiceName { get; set; }
 
     public string? PackagesPath { get; set; }
