@@ -19,13 +19,13 @@
         <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.6" />
         <PackageReference Include="Avalonia.Fonts.Inter" Version="12.1.6" />
         <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-        <PackageReference Include="LiveChartsCore.SkiaSharpView.Avalonia" Version="2.1.0-dev-798" />
+        <PackageReference Include="LiveChartsCore.SkiaSharpView.Avalonia" Version="2.2.0" />
         <PackageReference Include="MessageBox.Avalonia" Version="12.1.0" />
         <PackageReference Include="Microsoft.Web.Administration" Version="11.1.0" />
-        <PackageReference Include="System.Management" Version="10.0.15" />
-        <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.15" />
-        <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.15" />
-        <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.15" />
+        <PackageReference Include="System.Management" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.Http" Version="11.0.0" />
+        <PackageReference Include="Microsoft.Extensions.Logging" Version="11.0.0" />
     </ItemGroup>
     <ItemGroup>
         <AvaloniaXaml Include="Views\*.axaml" />
