@@ -56,6 +56,7 @@ public partial class MainWindowViewModel : ObservableObject
     private IDisposable? _localStatusTimer;
     private readonly IUIDispatcher _uiDispatcher;
     private readonly IConnectionStringsEditor _connStringsEditor;
+    private readonly ICreatioProductReader _productReader;
 
     private static readonly System.Net.Http.HttpClient _healthClient = new(new System.Net.Http.HttpClientHandler
     {
@@ -108,11 +109,13 @@ public partial class MainWindowViewModel : ObservableObject
         ICleanupOverrideStore cleanupOverrideStore,
         ICleanupExecutor cleanupExecutor,
         ICleanupDecisionStore cleanupDecisionStore,
-        ICleanupSettingsProfileStore cleanupSettingsProfiles)
+        ICleanupSettingsProfileStore cleanupSettingsProfiles,
+        ICreatioProductReader productReader)
     {
         _output = output;
         _uiDispatcher = uiDispatcher;
         _connStringsEditor = connStringsEditor;
+        _productReader = productReader;
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
@@ -423,6 +426,16 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnSiteUrlChanged(string? value)
     {
         OnPropertyChanged(nameof(HasSiteUrl));
+    }
+
+    [ObservableProperty]
+    private string? _siteProduct;
+
+    public bool HasSiteProduct => !string.IsNullOrWhiteSpace(SiteProduct);
+
+    partial void OnSiteProductChanged(string? value)
+    {
+        OnPropertyChanged(nameof(HasSiteProduct));
     }
 
     [ObservableProperty]
@@ -1257,6 +1270,7 @@ public partial class MainWindowViewModel : ObservableObject
         LocalDbName = "";
         LocalRedisDb = "";
         SiteUrl = null;
+        SiteProduct = null;
         _ = RefreshLocalStatusAsync();
     }
 
@@ -1317,6 +1331,9 @@ public partial class MainWindowViewModel : ObservableObject
                         LocalRedisDb = stores.RedisDb;
                     }, cancellationToken));
 
+                    iisPending.Add(ApplyWhenReady(ReadSiteProductAsync(site.Path, cancellationToken), StillCurrent,
+                        product => SiteProduct = product, cancellationToken));
+
                     var iisUrl = BuildIisAppUrl(site);
                     SiteUrl = iisUrl;
                     iisPending.Add(ApplyWhenReady(CheckAppHealthAsync(iisUrl, cancellationToken), StillCurrent,
@@ -1355,7 +1372,11 @@ public partial class MainWindowViewModel : ObservableObject
                     && string.Equals(SitePath, sitePath, StringComparison.Ordinal)
                     && string.Equals(ServiceName ?? "", serviceName ?? "", StringComparison.Ordinal);
 
-                var pending = new List<Task>();
+                var pending = new List<Task>
+                {
+                    ApplyWhenReady(ReadSiteProductAsync(sitePath, cancellationToken), StillCurrent,
+                        product => SiteProduct = product, cancellationToken),
+                };
                 if (!string.IsNullOrWhiteSpace(serviceName))
                 {
                     pending.Add(ApplyWhenReady(_systemServiceManager.GetServiceStateAsync(serviceName), StillCurrent,
@@ -1415,6 +1436,7 @@ public partial class MainWindowViewModel : ObservableObject
     private void ClearLocalStatus()
     {
         IsLocalStatusVisible = false;
+        SiteProduct = null;
         LocalVersionText = "";
         LocalPoolStatus = "";
         LocalSiteStatus = "";
@@ -1463,6 +1485,39 @@ public partial class MainWindowViewModel : ObservableObject
                 LocalRedisDb = t.Result.RedisDb;
             }), TaskContinuationOptions.OnlyOnRanToCompletion);
     }
+
+    private async Task<string> ReadSiteProductAsync(string? sitePath, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sitePath))
+        {
+            _productOfPath = ("", "");
+            return "";
+        }
+
+        if (string.Equals(_productOfPath.SitePath, sitePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return _productOfPath.Product;
+        }
+
+        try
+        {
+            var info = await _productReader.ReadForSiteAsync(sitePath, cancellationToken);
+            _productOfPath = (sitePath, info.Product);
+            return info.Product;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _output.WriteLine($"Could not read the installed product: {ex.Message}");
+            _productOfPath = (sitePath, "");
+            return "";
+        }
+    }
+
+    private (string SitePath, string Product) _productOfPath = ("", "");
 
     private DataStoreInfo ReadDataStores(string? sitePath)
     {

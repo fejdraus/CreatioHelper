@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using CreatioHelper.Domain.Entities;
 
 namespace CreatioHelper.Domain.Entities.Cleanup;
 
@@ -8,7 +9,7 @@ public sealed record SchemaIntrospectionResult(
     string ServerVersion,
     DateTimeOffset TakenAt,
     string SchemaFingerprint,
-    CleanupProductInfo Product,
+    CreatioProductInfo Product,
     CleanupDecisionProfile? ProductProfile,
     IReadOnlyList<CleanupTableInfo> Tables,
     IReadOnlyList<CleanupSectionInfo> Sections,

@@ -2,6 +2,7 @@ using CreatioHelper.Agent.Services;
 using CreatioHelper.Agent.Authorization;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Contracts.Requests;
+using CreatioHelper.Contracts.Responses;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Enums;
 using Microsoft.AspNetCore.Authorization;
@@ -15,17 +16,20 @@ public class WebSiteController : ControllerBase
     private readonly WebSiteRegistryService _registryService;
     private readonly IWebServerServiceFactory _webServerFactory;
     private readonly WebServerAccessStatus _accessStatus;
+    private readonly ICreatioProductReader _productReader;
     private readonly ILogger<WebSiteController> _logger;
 
     public WebSiteController(
         WebSiteRegistryService registryService,
         IWebServerServiceFactory webServerFactory,
         WebServerAccessStatus accessStatus,
+        ICreatioProductReader productReader,
         ILogger<WebSiteController> logger)
     {
         _registryService = registryService;
         _webServerFactory = webServerFactory;
         _accessStatus = accessStatus;
+        _productReader = productReader;
         _logger = logger;
     }
 
@@ -380,6 +384,46 @@ public class WebSiteController : ControllerBase
         return Ok(siteInfo);
     }
     
+    [HttpGet("{siteName}/product")]
+    [Authorize(Roles = Roles.ReadRoles)]
+    public async Task<IActionResult> GetSiteProduct(string siteName)
+    {
+        var product = await ReadSiteProductAsync(siteName);
+        if (product is null)
+        {
+            return NotFound($"Site '{siteName}' not found");
+        }
+
+        return Ok(new SiteProductResponse { Product = product });
+    }
+
+    private async Task<string?> ReadSiteProductAsync(string siteName)
+    {
+        var siteInfo = await _registryService.GetSiteInfoAsync(siteName);
+        if (siteInfo == null)
+        {
+            return null;
+        }
+
+        var sitePath = await _registryService.GetSitePathAsync(siteName);
+        if (string.IsNullOrWhiteSpace(sitePath))
+        {
+            _logger.LogDebug("The physical path of site {SiteName} is not known, so its product cannot be read", siteName);
+            return string.Empty;
+        }
+
+        try
+        {
+            var product = await _productReader.ReadForSiteAsync(sitePath, HttpContext.RequestAborted);
+            return product.Product;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to read the installed product for site {SiteName}", siteName);
+            return string.Empty;
+        }
+    }
+
     /// <summary>
     /// Check if a site exists
     /// </summary>

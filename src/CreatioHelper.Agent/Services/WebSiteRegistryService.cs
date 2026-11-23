@@ -243,6 +243,27 @@ public class WebSiteRegistryService : IDisposable
             ? (true, $"app pool '{appPool}' {(start ? "started" : "stopped")}")
             : (false, $"failed to {(start ? "start" : "stop")} app pool '{appPool}'");
     }
+
+    public async Task<string?> GetSitePathAsync(string siteName)
+    {
+        var site = await GetSiteInfoAsync(siteName);
+        if (site == null || site.EffectiveKind != WebServerKind.Iis)
+        {
+            return null;
+        }
+
+        var candidates = await GetIisCandidatesAsync();
+        foreach (var (name, physicalPath) in candidates)
+        {
+            if (name.Equals(site.ServiceName, StringComparison.OrdinalIgnoreCase))
+            {
+                return physicalPath;
+            }
+        }
+
+        return null;
+    }
+
     private async Task<List<(string Name, string PhysicalPath)>> GetIisCandidatesAsync()
     {
         var candidates = new List<(string Name, string PhysicalPath)>();

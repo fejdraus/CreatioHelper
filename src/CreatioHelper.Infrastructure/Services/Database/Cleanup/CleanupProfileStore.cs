@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
@@ -27,7 +28,7 @@ public sealed class CleanupProfileStore : ICleanupProfileStore
         return _profiles.Value;
     }
 
-    public CleanupDecisionProfile? Resolve(CleanupProductInfo product)
+    public CleanupDecisionProfile? Resolve(CreatioProductInfo product)
     {
         if (string.IsNullOrWhiteSpace(product.Product) || string.IsNullOrWhiteSpace(product.ConfigurationVersion))
         {

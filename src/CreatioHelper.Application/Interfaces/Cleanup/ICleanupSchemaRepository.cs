@@ -1,9 +1,12 @@
-﻿using CreatioHelper.Domain.Entities.Cleanup;
+﻿using CreatioHelper.Domain.Entities;
+using CreatioHelper.Domain.Entities.Cleanup;
 
 namespace CreatioHelper.Application.Interfaces.Cleanup;
 
 public interface ICleanupSchemaRepository
 {
+    Task<CreatioProductInfo> ReadProductAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
     Task<bool> ObjectExistsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default);
 
     Task<bool> HasRowsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default);

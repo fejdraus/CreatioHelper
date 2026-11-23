@@ -122,7 +122,8 @@ namespace CreatioHelper
                 provider.GetRequiredService<ICleanupOverrideStore>(),
                 provider.GetRequiredService<ICleanupExecutor>(),
                 provider.GetRequiredService<ICleanupDecisionStore>(),
-                provider.GetRequiredService<ICleanupSettingsProfileStore>());
+                provider.GetRequiredService<ICleanupSettingsProfileStore>(),
+                provider.GetRequiredService<ICreatioProductReader>());
 
             // Monitor for Syncthing configuration changes and create/update SyncthingMonitorService
             _viewModel.PropertyChanged += async (_, args) =>
@@ -753,6 +754,59 @@ namespace CreatioHelper
             {
                 writer?.WriteLine($"[ERROR] Could not copy the address: {ex.Message}");
             }
+        }
+
+        private async void SiteProductBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
+        {
+            if (DataContext is not MainWindowViewModel vm || string.IsNullOrWhiteSpace(vm.SiteProduct))
+            {
+                return;
+            }
+
+            var plain = vm.SiteProduct.Replace(" & ", " ").Replace("&", " ");
+            while (plain.Contains("  "))
+            {
+                plain = plain.Replace("  ", " ");
+            }
+
+            await CopyProductAsync(plain.Trim());
+        }
+
+        private async Task CopyProductAsync(string text)
+        {
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is null)
+            {
+                return;
+            }
+
+            var writer = App.Services?.GetService<IOutputWriter>();
+            try
+            {
+                await clipboard.SetTextAsync(text);
+                writer?.WriteLine($"[INFO] Copied to clipboard: {text}");
+            }
+            catch (Exception ex)
+            {
+                writer?.WriteLine($"[ERROR] Could not copy the product name: {ex.Message}");
+            }
+        }
+
+        private async void SiteProductBadge_PointerPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
+        {
+            if (sender is not Visual visual || !e.GetCurrentPoint(visual).Properties.IsRightButtonPressed)
+            {
+                return;
+            }
+
+            e.Handled = true;
+
+            if (DataContext is not MainWindowViewModel vm || string.IsNullOrWhiteSpace(vm.SiteProduct))
+            {
+                return;
+            }
+
+            await CopyProductAsync(vm.SiteProduct);
         }
 
         private void SiteUrlBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)

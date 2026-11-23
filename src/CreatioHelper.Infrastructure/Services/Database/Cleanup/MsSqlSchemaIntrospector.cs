@@ -6,8 +6,10 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 using Microsoft.Data.SqlClient;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
@@ -15,10 +17,12 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 public sealed class MsSqlSchemaIntrospector : IDbSchemaIntrospector
 {
     private readonly ICleanupProfileStore _profiles;
+    private readonly ICleanupSchemaRepository _schema;
 
-    public MsSqlSchemaIntrospector(ICleanupProfileStore profiles)
+    public MsSqlSchemaIntrospector(ICleanupProfileStore profiles, ICleanupSchemaRepository schema)
     {
         _profiles = profiles;
+        _schema = schema;
     }
 
     private const int OrphanProbeLimit = 20;
@@ -74,7 +78,7 @@ ORDER BY t.name, i.index_id";
         progress?.Report(30);
         var sections = await ReadSectionsAsync(connection, cancellationToken);
         progress?.Report(33);
-        var product = await ReadProductAsync(connection, cancellationToken);
+        var product = await _schema.ReadProductAsync(MsSqlCleanupSession.Wrap(connection, connectionString), cancellationToken);
         progress?.Report(35);
         var productProfile = _profiles.Resolve(product);
         var foreignKeys = await ReadForeignKeysAsync(connection, cancellationToken);
@@ -115,83 +119,6 @@ ORDER BY t.name, i.index_id";
             sweep,
             images,
             blobStores);
-    }
-
-    private static async Task<CleanupProductInfo> ReadProductAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        const string sql = @"
-DECLARE @allUsers uniqueidentifier = 'A29A3BA5-4B0D-DE11-9A51-005056C00008';
-DECLARE @version nvarchar(250) = NULL, @culture nvarchar(250) = NULL, @product nvarchar(250) = NULL;
-IF OBJECT_ID('SysSettingsValue') IS NOT NULL AND OBJECT_ID('SysSettings') IS NOT NULL
-BEGIN
-    SELECT @version = v.TextValue
-    FROM SysSettingsValue v
-    JOIN SysSettings s ON s.Id = v.SysSettingsId
-    WHERE s.Code = 'ConfigurationVersion' AND v.SysAdminUnitId = @allUsers;
-
-    IF OBJECT_ID('SysCulture') IS NOT NULL
-    BEGIN
-        SELECT @culture = c.Name
-        FROM SysSettingsValue v
-        JOIN SysSettings s ON s.Id = v.SysSettingsId
-        JOIN SysCulture c ON c.Id = v.GuidValue
-        WHERE s.Code = 'PrimaryCulture' AND v.SysAdminUnitId = @allUsers;
-    END
-END
-IF OBJECT_ID('SysPackage') IS NOT NULL
-BEGIN
-    SELECT @product = CASE
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankOnboardingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankSalesSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'Lending%')
-            THEN 'bank sales & bank customer journey & lending & marketing'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankOnboardingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankSalesSoftkey%')
-            THEN 'bank sales & bank customer journey'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesEnterprise')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'ServiceEnterpriseSoftkey')
-            THEN 'sales enterprise & marketing & service enterprise'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesEnterprise')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'CustomerCenterSoftkey')
-            THEN 'sales enterprise & marketing & customer center'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesCommerce')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'CustomerCenterSoftkey')
-            THEN 'sales commerce & marketing & customer center'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesTeam')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'CustomerCenterSoftkey')
-            THEN 'sales team & marketing & customer center'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%')
-            AND EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesTeam')
-            THEN 'sales team & marketing'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesTeam') THEN 'sales team'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesCommerce') THEN 'sales commerce'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'SalesEnterprise') THEN 'sales enterprise'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'MarketingSoftkey%') THEN 'marketing'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'CustomerCenterSoftkey') THEN 'customer center'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name = 'ServiceEnterpriseSoftkey') THEN 'service enterprise'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'Studio%') THEN 'studio'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'Lending%') THEN 'lending'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankSalesSoftkey%') THEN 'bank sales'
-        WHEN EXISTS(SELECT 1 FROM SysPackage WHERE Name LIKE 'BankOnboardingSoftkey%') THEN 'bank customer journey'
-        ELSE NULL END;
-END
-SELECT @product, @version, @culture;";
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-        {
-            return new CleanupProductInfo(string.Empty, string.Empty, string.Empty);
-        }
-
-        return new CleanupProductInfo(
-            reader.IsDBNull(0) ? string.Empty : reader.GetString(0),
-            reader.IsDBNull(1) ? string.Empty : reader.GetString(1),
-            reader.IsDBNull(2) ? string.Empty : reader.GetString(2));
     }
 
     private static async Task<List<CleanupSectionInfo>> ReadSectionsAsync(SqlConnection connection, CancellationToken cancellationToken)

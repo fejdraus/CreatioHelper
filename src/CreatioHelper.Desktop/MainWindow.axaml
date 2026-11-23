@@ -1,4 +1,4 @@
-<Window xmlns="https://github.com/avaloniaui"
+﻿<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:CreatioHelper.ViewModels"
         xmlns:domain="clr-namespace:CreatioHelper.Domain.Entities;assembly=CreatioHelper.Domain"
@@ -41,6 +41,19 @@
 
     <Window.Resources>
         <ResourceDictionary>
+            <DataTemplate x:Key="SiteProductBadge" x:DataType="vm:MainWindowViewModel">
+                <Border CornerRadius="12"
+                        Padding="12,2"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource SiteUrlBadgeBackground}"
+                        IsVisible="{Binding HasSiteProduct}"
+                        Cursor="Hand"
+                        ToolTip.Tip="Left click copies the product name without &amp;, right click copies it as shown">
+                    <TextBlock Text="{Binding SiteProduct}"
+                               Foreground="{DynamicResource SiteUrlBadgeForeground}"
+                               VerticalAlignment="Center"/>
+                </Border>
+            </DataTemplate>
             <converters:BoolToScrollBarVisibilityConverter x:Key="BoolToScrollBarVisibilityConverter"/>
             <converters:DeleteAppVersionToVisibilityConverter x:Key="DeleteAppVersionToVisibilityConverter"/>
             <converters:NotConverter x:Key="NotConverter"/>
@@ -117,6 +130,9 @@
                                    FontWeight="SemiBold"
                                    VerticalAlignment="Center"/>
                     </Border>
+                    <ContentControl ContentTemplate="{StaticResource SiteProductBadge}" Content="{Binding}"
+                                    PointerPressed="SiteProductBadge_PointerPressed"
+                                    Tapped="SiteProductBadge_Tapped"/>
                 </StackPanel>
                 <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
                     <TextBox x:Name="SitePathTextBox" Text="{Binding SitePath, Mode=TwoWay}"
@@ -146,6 +162,9 @@
                                    FontWeight="SemiBold"
                                    VerticalAlignment="Center"/>
                     </Border>
+                    <ContentControl ContentTemplate="{StaticResource SiteProductBadge}" Content="{Binding}"
+                                    PointerPressed="SiteProductBadge_PointerPressed"
+                                    Tapped="SiteProductBadge_Tapped"/>
                 </StackPanel>
                 <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
                 <Grid Grid.Column="0" Margin="0,0,5,0">
