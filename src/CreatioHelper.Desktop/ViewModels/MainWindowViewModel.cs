@@ -126,6 +126,7 @@ public partial class MainWindowViewModel : ObservableObject
             if (args.PropertyName == nameof(CleanupViewModel.IsBusy))
             {
                 OnPropertyChanged(nameof(CanUseSiteTabs));
+                ScriptsVm.CanRunSiteTools = CanUseSiteTabs;
             }
         };
         _metricsService = metricsService;
@@ -531,6 +532,7 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(HasResolvedSite));
         OnPropertyChanged(nameof(AreSiteOperationsEnabled));
         OnPropertyChanged(nameof(CanUseSiteTabs));
+        ScriptsVm.CanRunSiteTools = CanUseSiteTabs;
     }
 
     public string SyncModeButtonText

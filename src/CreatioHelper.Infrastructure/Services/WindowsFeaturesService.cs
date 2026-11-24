@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Management;
 using System.Runtime.Versioning;
@@ -21,7 +22,7 @@ public class WindowsFeaturesService : IWindowsFeaturesService
         _output = output;
     }
 
-    public async Task EnableCreatioFeaturesAsync()
+    public async Task EnableCreatioFeaturesAsync(IProgress<double>? progress = null)
     {
         var principal = new WindowsPrincipal(WindowsIdentity.GetCurrent());
         if (!principal.IsInRole(WindowsBuiltInRole.Administrator))
@@ -49,36 +50,19 @@ public class WindowsFeaturesService : IWindowsFeaturesService
         });
 
         var toEnable = new List<string>();
+        var alreadyEnabled = await ReadEnabledFeaturesAsync() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        await Task.Run(() =>
+        foreach (var feature in featuresToEnable)
         {
-            var enabled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
+            if (alreadyEnabled.Contains(feature))
             {
-                using var searcher = new ManagementObjectSearcher(
-                    "SELECT Name FROM Win32_OptionalFeature WHERE InstallState=1");
-                foreach (ManagementObject obj in searcher.Get())
-                {
-                    enabled.Add((string)obj["Name"]);
-                }
+                _output.WriteLine($"{feature} is already enabled.");
             }
-            catch (Exception ex)
+            else
             {
-                _output.WriteLine($"[WARN] Could not query feature states via WMI: {ex.Message}");
+                toEnable.Add(feature);
             }
-
-            foreach (var feature in featuresToEnable)
-            {
-                if (enabled.Contains(feature))
-                {
-                    _output.WriteLine($"{feature} is already enabled.");
-                }
-                else
-                {
-                    toEnable.Add(feature);
-                }
-            }
-        });
+        }
 
         if (toEnable.Count == 0)
         {
@@ -86,7 +70,8 @@ public class WindowsFeaturesService : IWindowsFeaturesService
             return;
         }
 
-        _output.WriteLine($"[INFO] Enabling {toEnable.Count} feature(s) via DISM...");
+        _output.WriteLine($"[INFO] Enabling {toEnable.Count} feature(s) via DISM: {string.Join(", ", toEnable)}");
+        progress?.Report(0);
 
         var featureArgs = string.Join(" ", toEnable.Select(f => $"/FeatureName:{f}"));
         var psi = new ProcessStartInfo
@@ -100,7 +85,24 @@ public class WindowsFeaturesService : IWindowsFeaturesService
         };
 
         using var process = new Process { StartInfo = psi };
-        process.OutputDataReceived += (_, e) => { if (e.Data != null) { _output.WriteLine(e.Data); } };
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data == null)
+            {
+                return;
+            }
+
+            if (TryReadPercent(e.Data, out var percent))
+            {
+                progress?.Report(percent);
+                return;
+            }
+
+            if (e.Data.Trim().Length > 0)
+            {
+                _output.WriteLine(e.Data);
+            }
+        };
         process.ErrorDataReceived += (_, e) => { if (e.Data != null) { _output.WriteLine($"[ERROR] {e.Data}"); } };
 
         process.Start();
@@ -108,12 +110,87 @@ public class WindowsFeaturesService : IWindowsFeaturesService
         process.BeginErrorReadLine();
         await process.WaitForExitAsync();
 
+        if (process.ExitCode is 0 or 3010)
+        {
+            progress?.Report(100);
+        }
+
         _output.WriteLine(process.ExitCode switch
         {
             0 => "[OK] Features enabled successfully.",
             3010 => "[OK] Features enabled. Restart required.",
             _ => $"[ERROR] DISM exited with code {process.ExitCode}.",
         });
+
+        await ReportEnabledAsync(toEnable);
+    }
+
+    private async Task ReportEnabledAsync(IReadOnlyList<string> requested)
+    {
+        var enabled = await ReadEnabledFeaturesAsync();
+        if (enabled is null || enabled.Count == 0)
+        {
+            _output.WriteLine("[WARN] Windows reported no enabled features, so this run cannot say which of the requested ones went through.");
+            return;
+        }
+
+        foreach (var feature in requested)
+        {
+            _output.WriteLine(enabled.Contains(feature)
+                ? $"[OK] {feature} is enabled."
+                : $"[WARN] {feature} is still not enabled.");
+        }
+    }
+
+    private async Task<HashSet<string>?> ReadEnabledFeaturesAsync()
+    {
+        HashSet<string>? enabled = null;
+        await Task.Run(() =>
+        {
+            var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using var searcher = new ManagementObjectSearcher(
+                    "SELECT Name FROM Win32_OptionalFeature WHERE InstallState=1");
+                foreach (ManagementObject obj in searcher.Get())
+                {
+                    found.Add((string)obj["Name"]);
+                }
+
+                enabled = found;
+            }
+            catch (Exception ex)
+            {
+                _output.WriteLine($"[WARN] Could not read feature states via WMI: {ex.Message}");
+            }
+        });
+
+        return enabled;
+    }
+
+    private static bool TryReadPercent(string line, out double percent)
+    {
+        percent = 0;
+        var trimmed = line.Trim();
+        if (!trimmed.StartsWith('['))
+        {
+            return false;
+        }
+
+        var mark = trimmed.IndexOf('%');
+        if (mark < 0)
+        {
+            return false;
+        }
+
+        var start = mark;
+        while (start > 0 && (char.IsDigit(trimmed[start - 1]) || trimmed[start - 1] == '.' || trimmed[start - 1] == ','))
+        {
+            start--;
+        }
+
+        var number = trimmed[start..mark].Replace(',', '.');
+        return double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out percent);
     }
 
     private static readonly string[] BaseWindowsFeatures =

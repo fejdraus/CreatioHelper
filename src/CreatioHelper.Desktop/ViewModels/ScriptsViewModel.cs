@@ -17,6 +17,22 @@ public partial class ScriptsViewModel : ObservableObject
 
     public event EventHandler? NavigateToLog;
 
+    [ObservableProperty]
+    private bool _isEnablingFeatures;
+
+    [ObservableProperty]
+    private double _featuresProgress;
+
+    [ObservableProperty]
+    private bool _canRunSiteTools;
+
+    public string? SiteToolsHint => CanRunSiteTools ? null : "Select a site first";
+
+    partial void OnCanRunSiteToolsChanged(bool value)
+    {
+        OnPropertyChanged(nameof(SiteToolsHint));
+    }
+
     public ScriptsViewModel(
         IOutputWriter output,
         IWindowsFeaturesService windowsFeatures,
@@ -36,8 +52,19 @@ public partial class ScriptsViewModel : ObservableObject
     {
         _output.Clear();
         _output.WriteSeparator("Windows features");
+        FeaturesProgress = 0;
+        IsEnablingFeatures = true;
+        try
+        {
+            var progress = new Progress<double>(percent => FeaturesProgress = percent);
+            await _windowsFeatures.EnableCreatioFeaturesAsync(progress);
+        }
+        finally
+        {
+            IsEnablingFeatures = false;
+        }
+
         NavigateToLog?.Invoke(this, EventArgs.Empty);
-        await _windowsFeatures.EnableCreatioFeaturesAsync();
     }
 
     [RelayCommand]

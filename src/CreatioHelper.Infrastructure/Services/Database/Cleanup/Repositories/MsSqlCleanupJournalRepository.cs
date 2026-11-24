@@ -690,7 +690,8 @@ GROUP BY c.RunId";
 DECLARE @run uniqueidentifier = (SELECT TOP 1 Id FROM _ch_cleanup_run WHERE Status = 'running' ORDER BY StartedOn DESC);
 IF @run IS NULL
     SELECT CONVERT(bit, 0) AS Running, CONVERT(bigint, 0) AS Finished, CONVERT(bigint, 0) AS Total,
-           CONVERT(bigint, 0) AS Touched, CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName,
+           CONVERT(bigint, 0) AS Touched, CONVERT(bigint, 0) AS Deleted,
+           CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName,
            CONVERT(nvarchar(200), '') AS Phase, CONVERT(bit, 0) AS Alive,
            CONVERT(int, 0) AS CurrentStep, CONVERT(float, 0) AS CurrentStepSeconds, CONVERT(bigint, 0) AS Borrowed;
 ELSE
@@ -735,18 +736,18 @@ END;";
                 return empty;
             }
 
-            running = reader.GetBoolean(0);
-            finished = reader.GetInt64(1);
-            total = reader.IsDBNull(2) ? 0 : Convert.ToInt64(reader.GetValue(2));
-            touched = reader.GetInt64(3);
-            deleted = reader.GetInt64(4);
-            table = reader.IsDBNull(5) ? string.Empty : reader.GetString(5);
-            action = reader.IsDBNull(6) ? string.Empty : reader.GetString(6);
-            phase = reader.IsDBNull(7) ? string.Empty : reader.GetString(7);
-            alive = !reader.IsDBNull(8) && reader.GetBoolean(8);
-            currentStep = reader.IsDBNull(9) ? 0 : Convert.ToInt32(reader.GetValue(9));
-            currentStepSeconds = reader.IsDBNull(10) ? 0 : Convert.ToDouble(reader.GetValue(10));
-            borrowed = reader.IsDBNull(11) ? 0 : Convert.ToInt64(reader.GetValue(11));
+            running = ReadBool(reader, "Running");
+            finished = ReadLong(reader, "Finished");
+            total = ReadLong(reader, "Total");
+            touched = ReadLong(reader, "Touched");
+            deleted = ReadLong(reader, "Deleted");
+            table = ReadText(reader, "TableName");
+            action = ReadText(reader, "ActionName");
+            phase = ReadText(reader, "Phase");
+            alive = ReadBool(reader, "Alive");
+            currentStep = (int)ReadLong(reader, "CurrentStep");
+            currentStepSeconds = ReadDouble(reader, "CurrentStepSeconds");
+            borrowed = ReadLong(reader, "Borrowed");
         }
 
         if (!running)
@@ -779,6 +780,30 @@ ORDER BY StepNumber";
         }
 
         return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted);
+    }
+
+    private static long ReadLong(SqlDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? 0 : Convert.ToInt64(reader.GetValue(ordinal));
+    }
+
+    private static double ReadDouble(SqlDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? 0 : Convert.ToDouble(reader.GetValue(ordinal));
+    }
+
+    private static bool ReadBool(SqlDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return !reader.IsDBNull(ordinal) && Convert.ToBoolean(reader.GetValue(ordinal));
+    }
+
+    private static string ReadText(SqlDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? string.Empty : reader.GetValue(ordinal).ToString() ?? string.Empty;
     }
 
     private static async Task<bool> ObjectExistsAsync(SqlConnection connection, string name, CancellationToken cancellationToken)

@@ -819,7 +819,7 @@
                     </Grid>
                 </Grid>
             </TabItem>
-            <TabItem Header="Tools" IsEnabled="{Binding CanUseSiteTabs}">
+            <TabItem Header="Tools">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel Margin="16,12" Spacing="12" DataContext="{Binding ScriptsVm}">
                         <Border IsVisible="{x:Static converters:PlatformInfo.IsWindows}"
@@ -828,7 +828,11 @@
                                 <TextBlock FontWeight="SemiBold" Text="Enable Windows features for Creatio (.NET Framework)"/>
                                 <TextBlock TextWrapping="Wrap" Opacity="0.7" FontSize="12"
                                            Text="Enables IIS, WCF, MSMQ, .NET 3.5 and other Windows components required for Creatio on .NET Framework. Requires administrator rights."/>
-                                <Button Content="Run" Command="{Binding RunWindowsFeaturesCommand}" HorizontalAlignment="Left" Width="80"/>
+                                <Button Content="Run" Command="{Binding RunWindowsFeaturesCommand}" HorizontalAlignment="Left" Width="80"
+                                        IsEnabled="{Binding !IsEnablingFeatures}"/>
+                                <ProgressBar Minimum="0" Maximum="100" Height="16" ShowProgressText="True"
+                                             Value="{Binding FeaturesProgress}"
+                                             IsVisible="{Binding IsEnablingFeatures}"/>
                             </StackPanel>
                         </Border>
                         <Border BorderBrush="{DynamicResource SystemBaseMediumLowColor}" BorderThickness="1" CornerRadius="4" Padding="12">
@@ -836,7 +840,9 @@
                                 <TextBlock FontWeight="SemiBold" Text="Remove redundant module records"/>
                                 <TextBlock TextWrapping="Wrap" Opacity="0.7" FontSize="12"
                                            Text="Deletes orphaned records from SysModuleEdit, SysDetail, SysModuleEntity, SysDetailLcz, SysModuleEditLcz where referenced schemas no longer exist. Supports MSSQL, PostgreSQL and Oracle."/>
-                                <Button Content="Run" Command="{Binding RunModuleCleanupCommand}" HorizontalAlignment="Left" Width="80"/>
+                                <Button Content="Run" Command="{Binding RunModuleCleanupCommand}" HorizontalAlignment="Left" Width="80"
+                                        IsEnabled="{Binding CanRunSiteTools}"
+                                        ToolTip.Tip="{Binding SiteToolsHint}"/>
                             </StackPanel>
                         </Border>
                         <Border BorderBrush="{DynamicResource SystemBaseMediumLowColor}" BorderThickness="1" CornerRadius="4" Padding="12">
@@ -844,7 +850,9 @@
                                 <TextBlock FontWeight="SemiBold" Text="Remove Terrasoft SVN settings"/>
                                 <TextBlock TextWrapping="Wrap" Opacity="0.7" FontSize="12"
                                            Text="Deletes .svn folders inside Crt* packages under the Pkg directory. These SVN settings belong to the Terrasoft vendor and interfere with configuring your own SVN on the Pkg folder."/>
-                                <Button Content="Run" Command="{Binding RunSvnCleanupCommand}" HorizontalAlignment="Left" Width="80"/>
+                                <Button Content="Run" Command="{Binding RunSvnCleanupCommand}" HorizontalAlignment="Left" Width="80"
+                                        IsEnabled="{Binding CanRunSiteTools}"
+                                        ToolTip.Tip="{Binding SiteToolsHint}"/>
                             </StackPanel>
                         </Border>
                     </StackPanel>
