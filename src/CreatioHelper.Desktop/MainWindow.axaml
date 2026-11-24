@@ -453,8 +453,8 @@
                         <Button Content="Run cleanup" Command="{Binding RunCleanupCommand}" IsEnabled="{Binding CanRunCleanup}" IsVisible="{Binding !IsRunning}"/>
                         <Button Content="Stop cleanup" Command="{Binding RunCleanupCancelCommand}" IsVisible="{Binding IsRunning}"
                                 ToolTip.Tip="Stop the run after the step that is executing right now; the rows already deleted stay deleted"/>
-                        <Button Content="Last decisions" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
-                                ToolTip.Tip="Take the decisions the last run was started with, from the journal of this database, and build the plan on them. Use it when this machine has no decision files, or when the decisions were changed after that run began. An unfinished run is continued from where it stopped; a finished one is run again from the beginning"/>
+                        <Button Content="Load plan" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
+                                ToolTip.Tip="Take the plan the last run was executed with from the journal of this database, instead of walking the schema again. An unfinished run carries on from the step it stopped at; a finished one starts over"/>
                         <Button Content="Cancel cleanup" Command="{Binding ResetRunStateCommand}" IsVisible="{Binding CanResetRun}"
                                 ToolTip.Tip="The database still holds a run that no one is executing: mark it as cancelled so a new run can start from the beginning. Use it after the application died mid-run"/>
                         <CheckBox Content="I understand the risk" ToolTip.Tip="The cleanup deletes rows for good: there is no undo, so the database must be a copy or have a backup you can return to." IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>

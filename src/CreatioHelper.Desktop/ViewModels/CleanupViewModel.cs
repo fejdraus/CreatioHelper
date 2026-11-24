@@ -2324,8 +2324,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             Report(stored.StillOpen
-                ? $"the database holds run {stored.RunId} unfinished: {stored.Plan.Steps.Count:N0} step(s), {stored.FinishedSteps:N0} already done. Load stored plan continues it"
-                : $"the database keeps the plan of run {stored.RunId}: {stored.Plan.Steps.Count:N0} step(s). Load it with Load stored plan instead of building a new one");
+                ? $"the database holds run {stored.RunId} unfinished: {stored.Plan.Steps.Count:N0} step(s), {stored.FinishedSteps:N0} already done. Load plan continues it"
+                : $"the database keeps the plan of run {stored.RunId}: {stored.Plan.Steps.Count:N0} step(s). Take it with Load plan instead of building a new one");
         }
         catch (Exception ex)
         {
@@ -2736,6 +2736,9 @@ public sealed partial class CleanupViewModel : ObservableObject
                 IsPreparing = false;
                 ClearRunState();
             }
+
+            HasOpenRun = result.Status is not ("done" or "dry-run" or "failed");
+            ConfirmExecute = false;
 
             long deleted = result.RowsBefore - result.RowsAfter;
             int passed = result.Invariants.Count(invariant => invariant.Passed);
