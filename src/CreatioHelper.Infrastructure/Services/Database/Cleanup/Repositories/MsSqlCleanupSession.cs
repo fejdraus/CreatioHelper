@@ -1,4 +1,5 @@
 using CreatioHelper.Application.Interfaces.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database;
 using Microsoft.Data.SqlClient;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
@@ -29,20 +30,15 @@ public sealed class MsSqlCleanupSession : ICleanupDbSession
 
     public static async Task<MsSqlCleanupSession> OpenAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
-
-        var connection = new SqlConnection(builder.ConnectionString);
+        var normalized = MsSqlConnectionStrings.Normalize(connectionString);
+        var connection = new SqlConnection(normalized);
         await connection.OpenAsync(cancellationToken);
         await using (var command = new SqlCommand(SessionOptions, connection) { CommandTimeout = 0 })
         {
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        return new MsSqlCleanupSession(connection, builder.ConnectionString, ownsConnection: true);
+        return new MsSqlCleanupSession(connection, normalized, ownsConnection: true);
     }
 
     public static SqlConnection ConnectionOf(ICleanupDbSession session)

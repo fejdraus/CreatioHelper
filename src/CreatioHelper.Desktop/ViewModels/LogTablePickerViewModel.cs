@@ -9,6 +9,7 @@ namespace CreatioHelper.ViewModels;
 public sealed partial class LogTablePickerViewModel : ObservableObject
 {
     private readonly List<LogTablePickerRow> _all;
+    private Comparison<LogTablePickerRow>? _order;
 
     [ObservableProperty]
     private string _searchText = string.Empty;
@@ -23,11 +24,27 @@ public sealed partial class LogTablePickerViewModel : ObservableObject
 
     public IReadOnlyList<string> Picked => _all.Where(row => row.Picked).Select(row => row.Table).ToList();
 
+    public void OrderBy(Comparison<LogTablePickerRow>? order)
+    {
+        _order = order;
+        Show();
+    }
+
     partial void OnSearchTextChanged(string value)
     {
-        var wanted = string.IsNullOrWhiteSpace(value)
-            ? _all
-            : _all.Where(row => row.Table.Contains(value, StringComparison.OrdinalIgnoreCase)).ToList();
+        Show();
+    }
+
+    private void Show()
+    {
+        var wanted = string.IsNullOrWhiteSpace(SearchText)
+            ? _all.ToList()
+            : _all.Where(row => row.Table.Contains(SearchText, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (_order is not null)
+        {
+            wanted.Sort(_order);
+        }
+
         Visible.Clear();
         foreach (var row in wanted)
         {

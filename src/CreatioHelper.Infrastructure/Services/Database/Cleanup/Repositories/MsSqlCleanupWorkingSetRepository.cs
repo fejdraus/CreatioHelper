@@ -1,3 +1,4 @@
+using System.Globalization;
 using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
@@ -60,30 +61,92 @@ DELETE FROM {Quote(name)};";
         return Convert.ToInt64(value);
     }
 
-    public async Task<long> SeedAllRowsAsync(ICleanupDbSession session, string table, CleanupKeepScope keep, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default)
+    public async Task<long> SeedAllRowsAsync(ICleanupDbSession session, string table, CleanupKeepScope keep, string? filterColumn, string? filterValue, long? maxRows, string? orderColumn, CancellationToken cancellationToken = default)
     {
         string keepPredicate = BuildKeepPredicate(keep);
         string rootFilter = filterColumn is null || filterValue is null
             ? string.Empty
             : $" AND t.{Quote(filterColumn)} = '{filterValue.Replace("'", "''")}'";
+        string head = maxRows is > 0 ? $"TOP ({maxRows.Value}) t.Id" : "DISTINCT t.Id";
+        string tail = maxRows is > 0
+            ? Environment.NewLine + "GROUP BY t.Id" + Environment.NewLine + "ORDER BY "
+                + (orderColumn is null ? "t.Id" : $"MIN(t.{Quote(orderColumn)}), t.Id")
+            : string.Empty;
         string sql = $@"
 INSERT INTO {Quote(NameOf(CleanupSetKind.Pending, table))} (Id)
-SELECT DISTINCT t.Id
+SELECT {head}
 FROM {Quote(table)} t
 WHERE NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Staging, table))} d WHERE d.Id = t.Id)
   AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Pending, table))} q WHERE q.Id = t.Id)
-  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} h WHERE h.Id = t.Id){keepPredicate}{rootFilter}";
+  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} h WHERE h.Id = t.Id){keepPredicate}{rootFilter}{tail}";
         return await ExecuteAsync(session, sql, cancellationToken);
     }
 
-    public async Task<long> SeedOrphansAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default)
+    public async Task<long> SeedKeptRowsByDateAsync(ICleanupDbSession session, string table, CleanupRowFilter filter, CancellationToken cancellationToken = default)
+    {
+        if (!filter.HasDate)
+        {
+            return 0;
+        }
+
+        string survives = SurvivesTheDate(filter, "t");
+        string sql = $@"
+INSERT INTO {Quote(NameOf(CleanupSetKind.KeepPending, table))} (Id)
+SELECT DISTINCT t.Id
+FROM {Quote(table)} t
+WHERE ({survives})
+  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} d WHERE d.Id = t.Id)
+  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.KeepPending, table))} q WHERE q.Id = t.Id)";
+        return await ExecuteAsync(session, sql, cancellationToken);
+    }
+
+    private static string SurvivesTheDate(CleanupRowFilter filter, string alias)
+    {
+        string day = filter.Date!.Value.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        string nextDay = filter.Date!.Value.Date.AddDays(1).ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        return filter.DateOperator switch
+        {
+            CleanupDateOperator.Before => $"{alias}.CreatedOn IS NULL OR {alias}.CreatedOn >= '{day}'",
+            CleanupDateOperator.After => $"{alias}.CreatedOn IS NULL OR {alias}.CreatedOn < '{nextDay}'",
+            _ => $"{alias}.CreatedOn IS NULL OR {alias}.CreatedOn < '{day}' OR {alias}.CreatedOn >= '{nextDay}'",
+        };
+    }
+
+    public async Task<long> CountDateHeldGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, CleanupRowFilter filter, CancellationToken cancellationToken = default)
+    {
+        if (!filter.HasDate)
+        {
+            return 0;
+        }
+
+        if (!await SetExistsAsync(session, CleanupSetKind.Keep, table, cancellationToken)
+            || !await SetExistsAsync(session, CleanupSetKind.Staging, parentTable, cancellationToken))
+        {
+            return 0;
+        }
+
+        string survives = SurvivesTheDate(filter, "c");
+        string sql = $@"
+SELECT COUNT_BIG(DISTINCT c.Id)
+FROM {Quote(table)} c
+JOIN {Quote(NameOf(CleanupSetKind.Keep, table))} k ON k.Id = c.Id
+JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}
+WHERE ({survives})";
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return Convert.ToInt64(value);
+    }
+
+    public async Task<long> SeedOrphansAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, long? maxRows, CancellationToken cancellationToken = default)
     {
         string filter = filterColumn is null || filterValue is null
             ? string.Empty
             : $" AND c.{Quote(filterColumn)} = '{filterValue.Replace("'", "''")}'";
+        string head = maxRows is > 0 ? $"TOP ({maxRows.Value}) c.Id" : "DISTINCT c.Id";
         string sql = $@"
 INSERT INTO {Quote(NameOf(CleanupSetKind.Pending, table))} (Id)
-SELECT DISTINCT c.Id
+SELECT {head}
 FROM {Quote(table)} c
 LEFT JOIN {Quote(parentTable)} p ON p.Id = c.{Quote(column)}
 WHERE c.{Quote(column)} IS NOT NULL AND p.Id IS NULL{filter}
@@ -157,6 +220,19 @@ JOIN {Quote(NameOf(CleanupSetKind.Keep, table))} k ON k.Id = c.Id
 JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}";
         string value = replacement is not null ? "'" + replacement.Replace("'", "''") + "'" : "NULL";
         return await ExecuteAsync(session, $"UPDATE c SET c.{Quote(column)} = {value}{join}", cancellationToken);
+    }
+
+    public async Task<long> CountKeptLinksToReleaseAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        string sql = $@"
+SELECT COUNT_BIG(*)
+FROM {Quote(table)} c
+JOIN {Quote(NameOf(CleanupSetKind.Keep, table))} k ON k.Id = c.Id
+JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return Convert.ToInt64(value);
     }
 
     public async Task<long> GiveUpKeptRowsAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default)

@@ -2,6 +2,7 @@ using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Infrastructure.Services;
 using CreatioHelper.Infrastructure.Services.Configuration;
 using CreatioHelper.Infrastructure.Services.Database;
+using CreatioHelper.Infrastructure.Services.Iis;
 using CreatioHelper.Infrastructure.Services.Linux;
 using CreatioHelper.Infrastructure.Services.MacOs;
 using CreatioHelper.Infrastructure.Services.MacOS;
@@ -29,6 +30,7 @@ using Microsoft.Extensions.Logging;
 using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
+using CreatioHelper.Infrastructure.Services.Database.Products;
 namespace CreatioHelper.Infrastructure.Extensions;
 
 public static class ServiceCollectionExtensions
@@ -58,10 +60,13 @@ public static class ServiceCollectionExtensions
         services.AddTransient<IDbSchemaIntrospector, MsSqlSchemaIntrospector>();
         services.AddSingleton<ICleanupProfileStore, CleanupProfileStore>();
         services.AddTransient<ICleanupDecisionStore, MsSqlCleanupDecisionStore>();
-        services.AddSingleton<ICleanupSettingsProfileStore, FileCleanupSettingsProfileStore>();
+        services.AddSingleton<ICleanupSettingsProfileStore, MsSqlCleanupSettingsProfileStore>();
         services.AddTransient<ICleanupClassifier, CleanupClassifier>();
         services.AddTransient<ICleanupPlanner, CleanupPlanner>();
         services.AddTransient<ICleanupJournalRepository, MsSqlCleanupJournalRepository>();
+        services.AddTransient<MsSqlCreatioProductRepository>();
+        services.AddTransient<ICreatioProductRepository, MsSqlCreatioProductRepository>();
+        services.AddTransient<ICreatioProductRepository, PostgreSqlCreatioProductRepository>();
         services.AddTransient<ICleanupSchemaRepository, MsSqlCleanupSchemaRepository>();
         services.AddTransient<ICleanupWorkingSetRepository, MsSqlCleanupWorkingSetRepository>();
         services.AddTransient<ICleanupDataRepository, MsSqlCleanupDataRepository>();
@@ -78,6 +83,7 @@ public static class ServiceCollectionExtensions
         services.AddSingleton<ISettingsService, SettingsService>();
         services.AddSingleton<IServerStatusService, ServerStatusService>();
         services.AddSingleton<ISystemServiceManager, SystemServiceManager>();
+        services.AddSingleton<IIisConfigurationReader, AppCmdIisReader>();
         if (OperatingSystem.IsWindows())
         {
             services.AddSingleton<IIisManager, WindowsIisManager>();

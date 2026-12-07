@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Interfaces.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database.Products;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
@@ -17,12 +18,12 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 public sealed class MsSqlSchemaIntrospector : IDbSchemaIntrospector
 {
     private readonly ICleanupProfileStore _profiles;
-    private readonly ICleanupSchemaRepository _schema;
+    private readonly ICreatioProductRepository _products;
 
-    public MsSqlSchemaIntrospector(ICleanupProfileStore profiles, ICleanupSchemaRepository schema)
+    public MsSqlSchemaIntrospector(ICleanupProfileStore profiles, MsSqlCreatioProductRepository products)
     {
         _profiles = profiles;
-        _schema = schema;
+        _products = products;
     }
 
     private const int OrphanProbeLimit = 20;
@@ -35,6 +36,16 @@ JOIN sys.types ty ON ty.user_type_id = c.user_type_id
 WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'
   AND c.name NOT IN ('Id', 'CreatedOn', 'CreatedById', 'ModifiedOn', 'ModifiedById', 'ProcessListeners')
   AND ty.name IN ('nvarchar', 'varchar', 'nchar', 'char', 'text', 'ntext', 'datetime', 'datetime2', 'date', 'varbinary', 'image')
+ORDER BY t.name";
+
+    private const string CreatedOnColumnSql = @"
+SELECT t.name
+FROM sys.tables t
+JOIN sys.columns c ON c.object_id = t.object_id
+JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+WHERE t.is_ms_shipped = 0 AND SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'
+  AND c.name = 'CreatedOn'
+  AND ty.name IN ('datetime', 'datetime2', 'date', 'smalldatetime')
 ORDER BY t.name";
 
     private const string UniqueIdSql = @"
@@ -52,11 +63,7 @@ ORDER BY t.name, i.index_id";
 
     public async Task<SchemaIntrospectionResult> IntrospectAsync(string connectionString, IProgress<double>? progress, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
+        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
         await using var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);
@@ -74,11 +81,12 @@ ORDER BY t.name, i.index_id";
         progress?.Report(15);
         var ownContent = await ReadStringSetAsync(connection, OwnContentSql, cancellationToken);
         progress?.Report(18);
-        var tables = await ReadTablesAsync(connection, schemaTables, lookups, moduleIdentifiers, uniqueId, ownContent, cancellationToken);
+        var createdOn = await ReadStringSetAsync(connection, CreatedOnColumnSql, cancellationToken);
+        var tables = await ReadTablesAsync(connection, schemaTables, lookups, moduleIdentifiers, uniqueId, ownContent, createdOn, cancellationToken);
         progress?.Report(30);
         var sections = await ReadSectionsAsync(connection, cancellationToken);
         progress?.Report(33);
-        var product = await _schema.ReadProductAsync(MsSqlCleanupSession.Wrap(connection, connectionString), cancellationToken);
+        var product = await _products.ReadAsync(connectionString, cancellationToken);
         progress?.Report(35);
         var productProfile = _profiles.Resolve(product);
         var foreignKeys = await ReadForeignKeysAsync(connection, cancellationToken);
@@ -307,6 +315,7 @@ SELECT s.Name FROM SysSchema s JOIN lk ON lk.Id = s.Id ORDER BY s.Name, s.Id";
         HashSet<string> moduleIdentifiers,
         HashSet<string> uniqueId,
         HashSet<string> ownContent,
+        HashSet<string> createdOn,
         CancellationToken cancellationToken)
     {
         const string sql = @"
@@ -338,7 +347,8 @@ ORDER BY t.name";
                 reader.GetInt32(4) == 1,
                 uniqueId.Contains(name),
                 ownContent.Contains(name),
-                reader.GetDateTime(3)));
+                reader.GetDateTime(3),
+                createdOn.Contains(name)));
         }
         return result;
     }

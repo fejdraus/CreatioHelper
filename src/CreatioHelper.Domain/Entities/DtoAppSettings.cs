@@ -78,7 +78,7 @@ public class DtoAppSettings
 
     public bool UpdateCheckEnabled { get; set; } = true;
 
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(JsonStringEnumConverter<UpdateChannel>))]
     public UpdateChannel UpdateChannel { get; set; } = UpdateChannel.Beta;
 
 }

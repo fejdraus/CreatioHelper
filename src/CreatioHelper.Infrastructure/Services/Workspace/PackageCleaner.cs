@@ -126,7 +126,7 @@ public class PackageCleaner : IPackageCleaner
         return result;
     }
 
-    private static readonly string[] SourceContentFolders = { "Schemas", "Data", "SqlScripts", "Resources", "Assemblies" };
+    private static readonly string[] SourceContentFolders = { "Schemas", "Data", "SqlScripts", "Resources" };
 
     private static readonly Dictionary<string, string[]> RequiredItemFiles = new(StringComparer.Ordinal)
     {

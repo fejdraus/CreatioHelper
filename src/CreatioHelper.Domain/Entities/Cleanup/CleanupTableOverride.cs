@@ -5,4 +5,5 @@ namespace CreatioHelper.Domain.Entities.Cleanup;
 public sealed record CleanupTableOverride(
     string Table,
     CleanupTableClass? Class,
-    CleanupOverrideAction Action);
+    CleanupOverrideAction Action,
+    CleanupRowFilter? RowFilter = null);

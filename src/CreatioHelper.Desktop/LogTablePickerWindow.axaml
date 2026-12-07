@@ -10,7 +10,7 @@
         <TextBox Grid.Row="0" Width="280" HorizontalAlignment="Left" Margin="0,0,0,8"
                  PlaceholderText="part of the name" Text="{Binding SearchText, Mode=TwoWay}"/>
         <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
-            <DataGrid ItemsSource="{Binding Visible}" AutoGenerateColumns="False" IsReadOnly="False"
+            <DataGrid x:Name="LogTablesGrid" ItemsSource="{Binding Visible}" AutoGenerateColumns="False" IsReadOnly="False"
                       CanUserSortColumns="True" CanUserResizeColumns="True">
                 <DataGrid.Columns>
                     <DataGridTemplateColumn Header="Add" Width="Auto" MinWidth="60" SortMemberPath="Picked">
@@ -20,11 +20,11 @@
                             </DataTemplate>
                         </DataGridTemplateColumn.CellTemplate>
                     </DataGridTemplateColumn>
-                    <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="280"/>
-                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="110"/>
-                    <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" IsReadOnly="True" Width="90"/>
-                    <DataGridTextColumn Header="Class" Binding="{Binding TableClass}" IsReadOnly="True" Width="110"/>
-                    <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" IsReadOnly="True" Width="*"/>
+                    <DataGridTextColumn Header="Table" Binding="{Binding Table}" SortMemberPath="Table" IsReadOnly="True" Width="280"/>
+                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" SortMemberPath="Rows" IsReadOnly="True" Width="110"/>
+                    <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" SortMemberPath="SizeMb" IsReadOnly="True" Width="90"/>
+                    <DataGridTextColumn Header="Class" Binding="{Binding TableClass}" SortMemberPath="TableClass" IsReadOnly="True" Width="110"/>
+                    <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" SortMemberPath="Rule" IsReadOnly="True" Width="*"/>
                 </DataGrid.Columns>
             </DataGrid>
         </Border>

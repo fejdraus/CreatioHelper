@@ -52,13 +52,8 @@ public static class CleanupIntrospectCommand
 
         if (!string.IsNullOrWhiteSpace(outputPath))
         {
-            var options = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Converters = { new JsonStringEnumConverter() }
-            };
-            var payload = new { Introspection = result, Classes = classes };
-            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(payload, options), cancellationToken);
+            var payload = new CleanupIntrospectionReport(result, classes);
+            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(payload, CleanupReportJson.Default.CleanupIntrospectionReport), cancellationToken);
             output.WriteLine($"Report written to {outputPath}");
         }
 

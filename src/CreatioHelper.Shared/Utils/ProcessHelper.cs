@@ -7,7 +7,7 @@ namespace CreatioHelper.Shared.Utils
     public static class ProcessHelper
     {
         private static readonly Job Job = new();
-        
+
         public static int Run(string exePath, string arguments, IOutputWriter output)
         {
             var workingDirectory = Path.GetDirectoryName(exePath);
@@ -16,8 +16,11 @@ namespace CreatioHelper.Shared.Utils
 
         public static int Run(string exePath, string arguments, IOutputWriter output, string? workingDirectory)
         {
-            if (string.IsNullOrWhiteSpace(exePath)) 
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
                 throw new ArgumentNullException(nameof(exePath));
+            }
+
             ArgumentNullException.ThrowIfNull(arguments);
             ArgumentNullException.ThrowIfNull(output);
             var process = StartAndReturn(exePath, arguments, output, workingDirectory);
@@ -26,13 +29,61 @@ namespace CreatioHelper.Shared.Utils
             return process.ExitCode;
         }
 
-        private static Process StartAndReturn(string exePath, string arguments, IOutputWriter output, string? workingDirectory = null)
+        public static int RunQuiet(string exePath, string arguments, out IReadOnlyList<string> lines)
         {
-            var process = new Process();
-            var encoding = OperatingSystem.IsWindows() 
+            if (string.IsNullOrWhiteSpace(exePath))
+            {
+                throw new ArgumentNullException(nameof(exePath));
+            }
+
+            ArgumentNullException.ThrowIfNull(arguments);
+
+            var captured = new List<string>();
+
+            using var process = new Process();
+            process.StartInfo = BuildStartInfo(exePath, arguments, Path.GetDirectoryName(exePath));
+            process.OutputDataReceived += (sender, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Data))
+                {
+                    lock (captured)
+                    {
+                        captured.Add(e.Data);
+                    }
+                }
+            };
+            process.ErrorDataReceived += (sender, e) =>
+            {
+                if (!string.IsNullOrEmpty(e.Data))
+                {
+                    lock (captured)
+                    {
+                        captured.Add("[ERROR] " + e.Data);
+                    }
+                }
+            };
+
+            process.Start();
+            Job.AddProcess(process.Handle);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            process.WaitForExit();
+
+            lock (captured)
+            {
+                lines = captured.ToList();
+            }
+
+            return process.ExitCode;
+        }
+
+        private static ProcessStartInfo BuildStartInfo(string exePath, string arguments, string? workingDirectory)
+        {
+            var encoding = OperatingSystem.IsWindows()
                 ? Encoding.GetEncoding("cp866")
                 : Encoding.UTF8;
-            process.StartInfo = new ProcessStartInfo
+
+            return new ProcessStartInfo
             {
                 FileName = exePath,
                 Arguments = arguments,
@@ -44,6 +95,12 @@ namespace CreatioHelper.Shared.Utils
                 StandardOutputEncoding = encoding,
                 StandardErrorEncoding  = encoding
             };
+        }
+
+        private static Process StartAndReturn(string exePath, string arguments, IOutputWriter output, string? workingDirectory = null)
+        {
+            var process = new Process();
+            process.StartInfo = BuildStartInfo(exePath, arguments, workingDirectory);
             process.OutputDataReceived += (sender, e) =>
             {
                 if (!string.IsNullOrEmpty(e.Data))
@@ -61,7 +118,7 @@ namespace CreatioHelper.Shared.Utils
             process.Start();
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
-    
+
             return process;
         }
     }

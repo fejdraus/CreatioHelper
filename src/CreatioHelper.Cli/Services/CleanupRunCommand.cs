@@ -155,7 +155,8 @@ public static class CleanupRunCommand
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
-            (stored.LogTables ?? new List<string>()).ToList());
+            (stored.LogTables ?? new List<string>()).ToList(),
+            CleanupRowFilter.FromOptions(stored.Options));
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))
@@ -174,6 +175,11 @@ public static class CleanupRunCommand
             return 1;
         }
 
+        foreach (var warning in plan.Warnings)
+        {
+            output.WriteLine($"  warning: {warning}");
+        }
+
         output.WriteLine(execute
             ? $"Executing the plan on {introspection.Database}: {plan.Steps.Count} steps, roots {string.Join(", ", plan.AcceptedRoots)}"
             : $"Dry run on {introspection.Database}: {plan.Steps.Count} steps, roots {string.Join(", ", plan.AcceptedRoots)}");
@@ -183,8 +189,7 @@ public static class CleanupRunCommand
 
         if (!string.IsNullOrWhiteSpace(outputPath))
         {
-            var options = new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
-            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(result, options), cancellationToken);
+            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(result, CleanupReportJson.Default.CleanupRunResult), cancellationToken);
             output.WriteLine($"Run report written to {outputPath}");
         }
 

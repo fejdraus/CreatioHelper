@@ -1,0 +1,16 @@
+<Project>
+
+  <Target Name="DropPowerShellNativeBuildManifests"
+          AfterTargets="ComputeResolvedFilesToPublishList"
+          BeforeTargets="_ComputeFilesToBundle">
+    <ItemGroup>
+      <ResolvedFileToPublish
+          Remove="@(ResolvedFileToPublish)"
+          Condition="'%(ResolvedFileToPublish.NuGetPackageId)' == 'Microsoft.PowerShell.Native'
+                     And ('%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'build.manifest'
+                          Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'build.manifest.sig'
+                          Or '%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == '_._')" />
+    </ItemGroup>
+  </Target>
+
+</Project>

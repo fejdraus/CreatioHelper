@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using CreatioHelper.Application.Extensions;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Operations;
@@ -13,6 +13,7 @@ using CreatioHelper.Infrastructure.Services;
 using CreatioHelper.Infrastructure.Services.Workspace;
 using CreatioHelper.Shared.Interfaces;
 using CreatioHelper.Shared.Logging;
+using CreatioHelper.Infrastructure.Services.Iis;
 using CreatioHelper.Shared.Utils;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -739,6 +740,14 @@ internal static class CliEntryPoint
         return new IisSiteInfo { Path = s.SitePath ?? string.Empty };
     }
 
+    private static IReadOnlyList<IisSite>? _iisSites;
+
+    private static IReadOnlyList<IisSite> IisSites()
+    {
+        _iisSites ??= new AppCmdIisReader().ReadSitesAsync().GetAwaiter().GetResult();
+        return _iisSites;
+    }
+
     private static IisSiteInfo? FindIisSiteByPath(string sitePath)
     {
         if (!OperatingSystem.IsWindows())
@@ -747,32 +756,31 @@ internal static class CliEntryPoint
         }
 
         var normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(sitePath));
-        using var manager = new Microsoft.Web.Administration.ServerManager();
-        foreach (var site in manager.Sites)
+        foreach (var site in IisSites())
         {
             foreach (var app in site.Applications)
             {
-                foreach (var vdir in app.VirtualDirectories)
+                foreach (var directory in app.VirtualDirectories)
                 {
-                    var phys = vdir.PhysicalPath;
-                    if (string.IsNullOrWhiteSpace(phys))
+                    if (string.IsNullOrWhiteSpace(directory.PhysicalPath))
                     {
                         continue;
                     }
 
-                    var normPhys = Path.TrimEndingDirectorySeparator(Path.GetFullPath(phys));
-                    if (string.Equals(normPhys, normalized, StringComparison.OrdinalIgnoreCase))
+                    var current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory.PhysicalPath));
+                    if (string.Equals(current, normalized, StringComparison.OrdinalIgnoreCase))
                     {
                         return new IisSiteInfo
                         {
                             Name = app.Path != "/" ? $"{site.Name}{app.Path}" : site.Name,
                             Path = sitePath,
-                            PoolName = app.ApplicationPoolName ?? string.Empty
+                            PoolName = app.PoolName
                         };
                     }
                 }
             }
         }
+
         return null;
     }
 
@@ -787,23 +795,23 @@ internal static class CliEntryPoint
         string siteName = slashIdx > 0 ? input[..slashIdx] : input;
         string appPath = slashIdx > 0 ? input[slashIdx..] : "/";
 
-        using var manager = new Microsoft.Web.Administration.ServerManager();
-        var site = manager.Sites[siteName] ?? throw new InvalidOperationException($"IIS site '{siteName}' not found.");
-        var app = site.Applications[appPath] ?? throw new InvalidOperationException($"Application '{appPath}' not found in IIS site '{siteName}'.");
+        var site = IisSites().FirstOrDefault(s => string.Equals(s.Name, siteName, StringComparison.OrdinalIgnoreCase))
+            ?? throw new InvalidOperationException($"IIS site '{siteName}' not found.");
+        var app = site.Find(appPath)
+            ?? throw new InvalidOperationException($"Application '{appPath}' not found in IIS site '{siteName}'.");
 
-        var vdir = app.VirtualDirectories["/"];
-        var physical = vdir?.PhysicalPath ?? string.Empty;
+        var physical = app.PhysicalPath;
         Version version = new();
         if (!string.IsNullOrWhiteSpace(physical) && Directory.Exists(physical))
         {
-            try { version = AppVersionHelper.GetAppVersion(physical); } catch { }
+            try { version = AppVersionHelper.GetAppVersion(physical); } catch (Exception ex) { Console.Error.WriteLine($"Could not read the product version in {physical}: {ex.Message}"); }
         }
 
         return new IisSiteInfo
         {
             Name = input,
             Path = physical,
-            PoolName = app.ApplicationPoolName ?? string.Empty,
+            PoolName = app.PoolName,
             Version = version
         };
     }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Domain.Entities.Statistics;
 using Microsoft.Extensions.Logging;
 
 namespace CreatioHelper.Infrastructure.Services;
@@ -218,15 +219,13 @@ public class MetricsService : IMetricsService
             {
                 if (kv.Value.Count > 0)
                 {
-                    durationStats[kv.Key] = new
-                    {
+                    durationStats[kv.Key] = new OperationDurationStats(
                         kv.Value.Count,
-                        Average = kv.Value.Average(),
-                        Min = kv.Value.Min(),
-                        Max = kv.Value.Max(),
-                        P95 = GetPercentile(kv.Value, 0.95),
-                        P99 = GetPercentile(kv.Value, 0.99)
-                    };
+                        kv.Value.Average(),
+                        kv.Value.Min(),
+                        kv.Value.Max(),
+                        GetPercentile(kv.Value, 0.95),
+                        GetPercentile(kv.Value, 0.99));
                 }
             }
         }

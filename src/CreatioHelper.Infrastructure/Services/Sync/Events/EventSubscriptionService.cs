@@ -204,7 +204,7 @@ public static class EventSubscriptionExtensions
 
         var names = new List<string>();
 
-        foreach (DomainEvents.SyncEventType value in Enum.GetValues(typeof(DomainEvents.SyncEventType)))
+        foreach (var value in Enum.GetValues<DomainEvents.SyncEventType>())
         {
             // Skip composite masks
             if (value == DomainEvents.SyncEventType.None ||
@@ -241,7 +241,7 @@ public static class EventSubscriptionExtensions
     /// </summary>
     public static IEnumerable<DomainEvents.SyncEventType> GetIndividualTypes(this DomainEvents.SyncEventType mask)
     {
-        foreach (DomainEvents.SyncEventType value in Enum.GetValues(typeof(DomainEvents.SyncEventType)))
+        foreach (var value in Enum.GetValues<DomainEvents.SyncEventType>())
         {
             // Skip None and composite masks
             if (value == DomainEvents.SyncEventType.None || !IsSingleFlag(value))

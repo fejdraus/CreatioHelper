@@ -1,44 +1,47 @@
-﻿
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using Avalonia.Threading;
+using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Shared.Utils;
 using CreatioHelper.Domain.Entities;
-using Microsoft.Web.Administration;
 
 namespace CreatioHelper.Services;
 
 public class IisService
 {
-    public static bool IsIisAvailable()
+    private readonly IIisConfigurationReader _reader;
+
+    public IisService(IIisConfigurationReader reader)
     {
-        if (!OperatingSystem.IsWindows()) return false;
-    
+        _reader = reader ?? throw new ArgumentNullException(nameof(reader));
+    }
+
+    public bool IsIisAvailable()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
         try
         {
             using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\InetStp");
-            if (key == null) return false;
+            if (key == null)
+            {
+                return false;
+            }
         }
-        catch
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException)
         {
             return false;
         }
-    
-        try
-        {
-            using var serviceController = new System.ServiceProcess.ServiceController("W3SVC");
-            var _ = serviceController.Status;
-            return true;
-        }
-        catch (InvalidOperationException)
-        {
-            return false;
-        }
+
+        return _reader.IsAvailable();
     }
-    
+
     public (string PoolStatus, string SiteStatus) GetLocalStatus(string siteName, string poolName)
     {
         if (!OperatingSystem.IsWindows() || !IsIisAvailable())
@@ -48,31 +51,18 @@ public class IisService
 
         try
         {
-            using var manager = new ServerManager();
+            var poolStatus = string.IsNullOrWhiteSpace(poolName)
+                ? "Unknown"
+                : _reader.ReadAppPoolStateAsync(poolName).GetAwaiter().GetResult();
+            var siteStatus = string.IsNullOrWhiteSpace(siteName)
+                ? "Unknown"
+                : _reader.ReadSiteStateAsync(siteName).GetAwaiter().GetResult();
 
-            var poolStatus = "Unknown";
-            if (!string.IsNullOrWhiteSpace(poolName))
-            {
-                var pool = manager.ApplicationPools[poolName];
-                if (pool != null)
-                {
-                    poolStatus = pool.State.ToString();
-                }
-            }
-
-            var siteStatus = "Unknown";
-            if (!string.IsNullOrWhiteSpace(siteName))
-            {
-                var site = manager.Sites[siteName];
-                if (site != null)
-                {
-                    siteStatus = site.State.ToString();
-                }
-            }
-
-            return (poolStatus, siteStatus);
+            return (
+                string.IsNullOrWhiteSpace(poolStatus) ? "Unknown" : poolStatus,
+                string.IsNullOrWhiteSpace(siteStatus) ? "Unknown" : siteStatus);
         }
-        catch
+        catch (Exception)
         {
             return ("Unknown", "Unknown");
         }
@@ -86,75 +76,13 @@ public class IisService
             onCompletion(false);
             return;
         }
-        
-        System.Threading.Tasks.Task.Run(() =>
+
+        System.Threading.Tasks.Task.Run(async () =>
         {
             try
             {
-                using var manager = new ServerManager();
-                var sites = manager.Sites.ToList();
-
-                var results = new List<IisSiteInfo>();
-
-                foreach (var site in sites)
-                {
-                    var binding = site.Bindings.FirstOrDefault(b => b.Protocol == "http")
-                        ?? site.Bindings.FirstOrDefault(b => b.Protocol == "https");
-                    var bindingParts = (binding?.BindingInformation ?? "").Split(':');
-                    var bindingIp = bindingParts.Length > 0 ? bindingParts[0] : "";
-                    var bindingPort = bindingParts.Length > 1 ? bindingParts[1] : "";
-                    var bindingHost = bindingParts.Length > 2 ? bindingParts[2] : "";
-                    var bindingProtocol = binding?.Protocol ?? "http";
-
-                    var subApp = site.Applications.FirstOrDefault(a => a.Path == "/0");
-                    var subAppVdir = subApp?.VirtualDirectories["/"];
-                    var rootApp = site.Applications["/"];
-                    var rootVdir = rootApp?.VirtualDirectories["/"];
-                    string sitePath = rootVdir?.PhysicalPath ?? string.Empty;
-                    string subAppPath = subAppVdir?.PhysicalPath ?? string.Empty;
-                    string poolName = rootApp?.ApplicationPoolName ?? string.Empty;
-
-                    if (!string.IsNullOrEmpty(sitePath) && !string.IsNullOrEmpty(subAppPath) && !string.IsNullOrEmpty(poolName)
-                        && File.Exists(Path.Combine(subAppPath, "Web.config"))
-                        && File.Exists(Path.Combine(sitePath, "ConnectionStrings.config"))
-                        && File.Exists(Path.Combine(sitePath, "Web.config")))
-                    {
-                        results.Add(new IisSiteInfo
-                        {
-                            Id = site.Id,
-                            Name = site.Name,
-                            Path = sitePath,
-                            PoolName = poolName,
-                            Version = AppVersionHelper.GetAppVersion(sitePath),
-                            Port = bindingPort,
-                            HostName = bindingHost,
-                            IpAddress = bindingIp,
-                            Protocol = bindingProtocol
-                        });
-                    }
-
-                    foreach (var virtualApp in site.Applications.Where(a => a.Path != "/" && a.Path != "/0"))
-                    {
-                        var vdir = virtualApp.VirtualDirectories["/"];
-                        string virtualPath = vdir?.PhysicalPath ?? string.Empty;
-                        if (string.IsNullOrEmpty(virtualPath)) continue;
-                        if (!File.Exists(Path.Combine(virtualPath, "ConnectionStrings.config"))) continue;
-
-                        results.Add(new IisSiteInfo
-                        {
-                            Id = site.Id,
-                            Name = $"{site.Name}{virtualApp.Path}",
-                            Path = virtualPath,
-                            PoolName = virtualApp.ApplicationPoolName ?? string.Empty,
-                            ParentPoolName = rootApp?.ApplicationPoolName ?? string.Empty,
-                            Version = AppVersionHelper.GetAppVersion(virtualPath),
-                            Port = bindingPort,
-                            HostName = bindingHost,
-                            IpAddress = bindingIp,
-                            Protocol = bindingProtocol
-                        });
-                    }
-                }
+                var sites = await _reader.ReadSitesAsync().ConfigureAwait(false);
+                var results = CollectCreatioSites(sites);
 
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -181,4 +109,66 @@ public class IisService
         });
     }
 
+    public static List<IisSiteInfo> CollectCreatioSites(IReadOnlyList<IisSite> sites)
+    {
+        var results = new List<IisSiteInfo>();
+
+        foreach (var site in sites)
+        {
+            var rootApp = site.Root;
+            var subApp = site.Find("/0");
+            var sitePath = rootApp?.PhysicalPath ?? string.Empty;
+            var subAppPath = subApp?.PhysicalPath ?? string.Empty;
+            var poolName = rootApp?.PoolName ?? string.Empty;
+
+            if (!string.IsNullOrEmpty(sitePath) && !string.IsNullOrEmpty(subAppPath) && !string.IsNullOrEmpty(poolName)
+                && File.Exists(Path.Combine(subAppPath, "Web.config"))
+                && File.Exists(Path.Combine(sitePath, "ConnectionStrings.config"))
+                && File.Exists(Path.Combine(sitePath, "Web.config")))
+            {
+                results.Add(new IisSiteInfo
+                {
+                    Id = site.Id,
+                    Name = site.Name,
+                    Path = sitePath,
+                    PoolName = poolName,
+                    Version = AppVersionHelper.GetAppVersion(sitePath),
+                    Port = site.Port,
+                    HostName = site.HostName,
+                    IpAddress = site.IpAddress,
+                    Protocol = site.Protocol
+                });
+            }
+
+            foreach (var virtualApp in site.Applications.Where(a => a.Path != "/" && a.Path != "/0"))
+            {
+                var virtualPath = virtualApp.PhysicalPath;
+                if (string.IsNullOrEmpty(virtualPath))
+                {
+                    continue;
+                }
+
+                if (!File.Exists(Path.Combine(virtualPath, "ConnectionStrings.config")))
+                {
+                    continue;
+                }
+
+                results.Add(new IisSiteInfo
+                {
+                    Id = site.Id,
+                    Name = $"{site.Name}{virtualApp.Path}",
+                    Path = virtualPath,
+                    PoolName = virtualApp.PoolName,
+                    ParentPoolName = rootApp?.PoolName ?? string.Empty,
+                    Version = AppVersionHelper.GetAppVersion(virtualPath),
+                    Port = site.Port,
+                    HostName = site.HostName,
+                    IpAddress = site.IpAddress,
+                    Protocol = site.Protocol
+                });
+            }
+        }
+
+        return results;
+    }
 }

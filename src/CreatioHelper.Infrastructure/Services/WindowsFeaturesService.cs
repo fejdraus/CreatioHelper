@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
-using System.Management;
 using System.Runtime.Versioning;
 using System.Security.Principal;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Shared.Interfaces;
+
+using CreatioHelper.Shared.Utils;
+using CreatioHelper.Infrastructure.Services.Windows;
 
 namespace CreatioHelper.Infrastructure.Services;
 
@@ -35,19 +37,7 @@ public class WindowsFeaturesService : IWindowsFeaturesService
 
         var featuresToEnable = new List<string>(BaseWindowsFeatures);
 
-        await Task.Run(() =>
-        {
-            try
-            {
-                using var searcher = new ManagementObjectSearcher("SELECT ProductType FROM Win32_OperatingSystem");
-                var productType = (uint)searcher.Get().Cast<ManagementObject>().First()["ProductType"];
-                featuresToEnable.Add(productType is 2 or 3 ? "MSMQ" : "MSMQ-Container");
-            }
-            catch
-            {
-                featuresToEnable.Add("MSMQ-Container");
-            }
-        });
+        featuresToEnable.Add(IsServerInstallation() ? "MSMQ" : "MSMQ-Container");
 
         var toEnable = new List<string>();
         var alreadyEnabled = await ReadEnabledFeaturesAsync() ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -142,30 +132,62 @@ public class WindowsFeaturesService : IWindowsFeaturesService
         }
     }
 
+    private static bool IsServerInstallation()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+            var installation = key?.GetValue("InstallationType") as string;
+            return !string.IsNullOrEmpty(installation)
+                && !string.Equals(installation, "Client", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private async Task<HashSet<string>?> ReadEnabledFeaturesAsync()
     {
-        HashSet<string>? enabled = null;
-        await Task.Run(() =>
+        var startInfo = new ProcessStartInfo
         {
-            var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                using var searcher = new ManagementObjectSearcher(
-                    "SELECT Name FROM Win32_OptionalFeature WHERE InstallState=1");
-                foreach (ManagementObject obj in searcher.Get())
-                {
-                    found.Add((string)obj["Name"]);
-                }
+            FileName = "dism.exe",
+            Arguments = "/English /online /Get-Features /Format:Table",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
 
-                enabled = found;
-            }
-            catch (Exception ex)
+        try
+        {
+            var result = await ShellRunner.RunAsync(startInfo).ConfigureAwait(false);
+            if (result is null || result.ExitCode != 0)
             {
-                _output.WriteLine($"[WARN] Could not read feature states via WMI: {ex.Message}");
+                _output.WriteLine($"[WARN] Could not read feature states: DISM ended with code {result?.ExitCode}.");
+                return null;
             }
-        });
 
-        return enabled;
+            var enabled = DismFeatureTable.ReadEnabled(result.Output);
+            if (enabled.Count == 0)
+            {
+                _output.WriteLine("[WARN] Could not read feature states: DISM listed no enabled feature.");
+                return null;
+            }
+
+            return enabled;
+        }
+        catch (Exception ex)
+        {
+            _output.WriteLine($"[WARN] Could not read feature states: {ex.Message}");
+            return null;
+        }
     }
 
     private static bool TryReadPercent(string line, out double percent)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -272,7 +272,7 @@ public class ConnectionStringsEditor : IConnectionStringsEditor
         };
     }
 
-    private static string DetectDbTypeFromSiteConfig(string sitePath)
+    public static string DetectDbTypeFromSiteConfig(string sitePath)
     {
         var configPath = CreatioSiteLayout.FindExistingRootConfigPath(sitePath);
         if (configPath is null)

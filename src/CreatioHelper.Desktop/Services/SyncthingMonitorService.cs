@@ -283,7 +283,7 @@ public class SyncthingMonitorService : ISyncthingMonitorService
             var response = await _httpClient.SendAsync(request, cancellationToken);
             response.EnsureSuccessStatusCode();
             var json = await response.Content.ReadAsStringAsync(cancellationToken);
-            var connections = JsonSerializer.Deserialize<SyncthingConnectionsDto>(json, JsonDefaults.CaseInsensitive);
+            var connections = JsonSerializer.Deserialize(json, SyncthingJsonContext.Default.SyncthingConnectionsDto);
 
             if (connections?.Connections != null && connections.Connections.TryGetValue(deviceId, out var connection))
             {
@@ -348,7 +348,7 @@ public class SyncthingMonitorService : ISyncthingMonitorService
             response.EnsureSuccessStatusCode();
         }
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
-        var completion = JsonSerializer.Deserialize<SyncthingCompletionDto>(json, JsonDefaults.CaseInsensitive);
+        var completion = JsonSerializer.Deserialize(json, SyncthingJsonContext.Default.SyncthingCompletionDto);
         return completion ?? new SyncthingCompletionDto();
     }
 }

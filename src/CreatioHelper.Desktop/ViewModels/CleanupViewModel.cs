@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -11,6 +12,7 @@ using CommunityToolkit.Mvvm.Input;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup;
 using CreatioHelper.Domain.Enums;
 using CreatioHelper.Services;
 using CreatioHelper.Shared.Interfaces;
@@ -71,6 +73,28 @@ public sealed partial class CleanupViewModel : ObservableObject
     private readonly Dictionary<string, string> _releasedNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CleanupOverrideAction> _savedOverrides = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly Dictionary<string, CleanupRowFilter> _savedFilters = new(StringComparer.OrdinalIgnoreCase);
+
+    private readonly SemaphoreSlim _persistGate = new(1, 1);
+    private Task _persistInFlight = Task.CompletedTask;
+
+    private CleanupDecisions? _persistedDecisions;
+
+    private bool _persistFailureReported;
+
+    private bool _applyingStoredState;
+
+    private int _siteGeneration;
+    private int _runWatchIssued;
+    private int _runWatchApplied;
+    private Comparison<CleanupTableRow>? _tableOrder;
+    private Comparison<CleanupSectionRow>? _sectionOrder;
+    private Comparison<CleanupKeepRow>? _keepOrder;
+    private Comparison<CleanupLogTableRow>? _logTableOrder;
+    private readonly HashSet<string> _touchedOptions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _profilesOfFilesChecked = new(StringComparer.OrdinalIgnoreCase);
+
+
     [ObservableProperty]
     private string _databaseName = string.Empty;
 
@@ -78,12 +102,25 @@ public sealed partial class CleanupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
     [NotifyPropertyChangedFor(nameof(IsIdle))]
+    [NotifyPropertyChangedFor(nameof(CanApplySettingsProfile))]
     [NotifyPropertyChangedFor(nameof(CanResetRun))]
     [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
     private bool _isBusy;
 
     [ObservableProperty]
     private bool _showOnlyUndecided = true;
+
+    [ObservableProperty]
+    private bool _showOnlyKeepAtRisk;
+
+    [ObservableProperty]
+    private string _rowFilterOperator = CleanupRowFilterText.None;
+
+    [ObservableProperty]
+    private DateTimeOffset? _rowFilterDate;
+
+    [ObservableProperty]
+    private string _rowFilterMaxRows = string.Empty;
 
     [ObservableProperty]
     private int _emptiedTables;
@@ -174,9 +211,6 @@ public sealed partial class CleanupViewModel : ObservableObject
     private bool _isBuilding;
 
     [ObservableProperty]
-    private bool _isSaving;
-
-    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     private bool _hasUnsavedDecisions;
 
@@ -233,6 +267,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private bool _planHasSteps;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanApplySettingsProfile))]
     private bool _planWasBuilt;
 
     [ObservableProperty]
@@ -243,6 +278,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     partial void OnEmptyLogTablesChanged(bool value)
     {
+        MarkOptionTouched("EmptyLogTables");
         MarkDecisionsChanged();
         Report(value
             ? "journals are emptied whole by the plan"
@@ -251,6 +287,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     partial void OnEmptyProcessStateChanged(bool value)
     {
+        MarkOptionTouched("EmptyProcessState");
         MarkDecisionsChanged();
         Report(value
             ? "the state of process instances is emptied whole by the plan"
@@ -262,6 +299,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     partial void OnCollectOrphansChanged(bool value)
     {
+        MarkOptionTouched("CollectOrphans");
         MarkDecisionsChanged();
         Report(value
             ? "orphan rows are collected: rows whose parent no longer exists are deleted, their dangling references cleared and their author moved to the chosen target"
@@ -385,6 +423,16 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private void AddExecutionLine(string line)
     {
+        lock (_runLogBuffer)
+        {
+            _runLogBuffer.Add(line);
+        }
+
+        if (_activeRunId != Guid.Empty)
+        {
+            _ = FlushRunLogAsync(false);
+        }
+
         ExecutionLog.Add(line);
         WriteExecutionLogLine(line);
     }
@@ -406,6 +454,11 @@ public sealed partial class CleanupViewModel : ObservableObject
     private void RefreshVisibleLogTables()
     {
         var wanted = LogTableRows.Where(row => Matches(LogTableFilter, row.Table, row.Rule)).ToList();
+        if (_logTableOrder is not null)
+        {
+            wanted.Sort(_logTableOrder);
+        }
+
         _visibleLogTables.Clear();
         foreach (var row in wanted)
         {
@@ -541,13 +594,36 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public bool IsIdle => !IsBusy;
 
-    public bool CanBuildPlan => !IsBusy && !HasLiveRunElsewhere;
+    public bool CanBuildPlan => !IsBusy && !HasLiveRunElsewhere && FilterProblem is null;
+
+    public string? FilterProblem
+    {
+        get
+        {
+            string? global = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+            if (global is not null)
+            {
+                return "the condition set for every table is not finished: " + global;
+            }
+
+            foreach (var row in TableRows)
+            {
+                string? problem = CleanupRowFilterText.DescribeProblem(row.FilterOperator, row.FilterDate, row.FilterMaxRows);
+                if (problem is not null)
+                {
+                    return $"the condition of {row.Table} is not finished: {problem}";
+                }
+            }
+
+            return null;
+        }
+    }
 
     public bool CanResetRun => HasOpenRun && !IsRunning && !IsBusy && !HasLiveRunElsewhere;
 
     public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere;
 
-    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere;
+    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere && FilterProblem is null;
 
     public ObservableCollection<CleanupSectionRow> VisibleSectionRows => _visibleSections;
 
@@ -616,6 +692,30 @@ public sealed partial class CleanupViewModel : ObservableObject
         timer.Start();
     }
 
+    public void OrderTablesBy(Comparison<CleanupTableRow>? order)
+    {
+        _tableOrder = order;
+        RefreshVisibleTables();
+    }
+
+    public void OrderSectionsBy(Comparison<CleanupSectionRow>? order)
+    {
+        _sectionOrder = order;
+        RefreshVisibleSections();
+    }
+
+    public void OrderKeepsBy(Comparison<CleanupKeepRow>? order)
+    {
+        _keepOrder = order;
+        RefreshVisibleKeeps();
+    }
+
+    public void OrderLogTablesBy(Comparison<CleanupLogTableRow>? order)
+    {
+        _logTableOrder = order;
+        RefreshVisibleLogTables();
+    }
+
     private void RefreshVisibleTables()
     {
         if (SelectedTabIndex != TablesTab)
@@ -628,8 +728,14 @@ public sealed partial class CleanupViewModel : ObservableObject
         var wanted = (ShowOnlyUndecided && string.IsNullOrWhiteSpace(TableFilter)
                 ? TableRows.Where(r => r.NeedsDecision || r.Planned || r.Decision != "auto")
                 : TableRows)
+            .Where(r => !ShowOnlyKeepAtRisk || r.KeepAtRisk)
             .Where(r => Matches(TableFilter, r.Table, r.TableClass, r.Rule, r.PlannedAction))
             .ToList();
+        if (_tableOrder is not null)
+        {
+            wanted.Sort(_tableOrder);
+        }
+
         if (_visibleTables.SequenceEqual(wanted))
         {
             return;
@@ -656,15 +762,26 @@ public sealed partial class CleanupViewModel : ObservableObject
                 : SectionRows)
             .Where(r => Matches(SectionFilter, r.Table, r.Captions, r.Marks, r.Reach))
             .ToList();
+        if (_sectionOrder is not null)
+        {
+            wanted.Sort(_sectionOrder);
+        }
+
         if (_visibleSections.SequenceEqual(wanted))
         {
             return;
         }
 
+        var chosenSection = SelectedSection;
         _visibleSections.Clear();
         foreach (var row in wanted)
         {
             _visibleSections.Add(row);
+        }
+
+        if (chosenSection is not null && wanted.Contains(chosenSection))
+        {
+            SelectedSection = chosenSection;
         }
     }
 
@@ -677,21 +794,77 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         _keepsStale = false;
-        var wanted = KeepRows.Where(r => Matches(KeepFilter, r.Table, r.Name, r.Reason)).ToList();
+        var wanted = KeepRows
+            .Where(r => !ShowOnlyKeepAtRisk || r.KeepAtRisk)
+            .Where(r => Matches(KeepFilter, r.Table, r.Name, r.Reason))
+            .ToList();
+        if (_keepOrder is not null)
+        {
+            wanted.Sort(_keepOrder);
+        }
+
         if (_visibleKeeps.SequenceEqual(wanted))
         {
             return;
         }
 
+        var chosenKeep = SelectedKeepRow;
         _visibleKeeps.Clear();
         foreach (var row in wanted)
         {
             _visibleKeeps.Add(row);
         }
+
+        if (chosenKeep is not null && wanted.Contains(chosenKeep))
+        {
+            SelectedKeepRow = chosenKeep;
+        }
     }
 
     private void OnTableRowChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
     {
+        if (args.PropertyName is nameof(CleanupTableRow.FilterOperator)
+            or nameof(CleanupTableRow.FilterDate)
+            or nameof(CleanupTableRow.FilterMaxRows))
+        {
+            if (sender is CleanupTableRow edited)
+            {
+                if (args.PropertyName == nameof(CleanupTableRow.FilterOperator)
+                    && edited.FilterDate is null
+                    && CleanupRowFilterText.Read(edited.FilterOperator) != CleanupDateOperator.None)
+                {
+                    edited.FilterDate = AsDay(DateTime.Today);
+                    return;
+                }
+
+                string? problem = CleanupRowFilterText.DescribeProblem(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows);
+                if (problem is not null)
+                {
+                    Report($"{edited.Table}: {problem}, so the row condition it already has stays as it is");
+                    RefreshFilterProblem();
+                    return;
+                }
+
+                var filter = CleanupRowFilterText.Build(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows);
+                if (filter is null)
+                {
+                    if (_savedFilters.Remove(edited.Table))
+                    {
+                        Report($"{edited.Table}: the row condition is removed");
+                    }
+                }
+                else
+                {
+                    _savedFilters[edited.Table] = filter;
+                    Report($"{edited.Table}: {filter.Describe()}");
+                }
+            }
+
+            RefreshFilterProblem();
+            MarkDecisionsChanged();
+            return;
+        }
+
         if (args.PropertyName != nameof(CleanupTableRow.Decision))
         {
             return;
@@ -785,8 +958,19 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private static bool HeldByConfiguration(CleanupKeepRow row)
     {
-        return row.Reason.Contains("system setting", StringComparison.OrdinalIgnoreCase)
-            || row.Reason.Contains("configuration table", StringComparison.OrdinalIgnoreCase);
+        return HeldByConfiguration(row.Reason);
+    }
+
+    private static bool HeldByConfiguration(string? reason)
+    {
+        return reason is not null
+            && (reason.Contains("system setting", StringComparison.OrdinalIgnoreCase)
+                || reason.Contains("configuration table", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool StaysWhateverTheJournalSays(CleanupKeepEntry entry)
+    {
+        return entry.Mandatory || entry.RepointTarget || HeldByConfiguration(entry.Reason);
     }
 
     private bool Removable(CleanupKeepRow row)
@@ -956,39 +1140,128 @@ public sealed partial class CleanupViewModel : ObservableObject
     public ObservableCollection<string> SettingsProfiles { get; } = new();
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanApplySettingsProfile))]
     private string? _selectedSettingsProfile;
+
+    private const string RowFilterOption = "RowFilter";
+    private const string ChosenProfileOption = "ChosenProfile";
+
+    private Guid _appliedProfileId;
+    private string? _appliedProfileBody;
+    private bool _leavingNothingBehind;
+
+    private IReadOnlyDictionary<string, string>? _rememberedOptions;
+
+    private readonly List<string> _runLogBuffer = new();
+
+    private Guid _activeRunId;
+
+    private string? _activeRunConnection;
+
+    private readonly SemaphoreSlim _runLogGate = new(1, 1);
+
+    partial void OnSelectedSettingsProfileChanged(string? value)
+    {
+        OnPropertyChanged(nameof(CanApplySettingsProfile));
+    }
+
+    private async Task MoveProfilesOfFilesIntoDatabaseAsync()
+    {
+        string scope = ProfileScope();
+        string? sitePath = _resolveSitePath();
+        if (scope.Length == 0 || string.IsNullOrWhiteSpace(sitePath) || !_profilesOfFilesChecked.Add(sitePath))
+        {
+            return;
+        }
+
+        try
+        {
+            int moved = await _settingsProfiles.ImportFolderAsync(
+                scope,
+                FileCleanupSettingsProfileStore.LegacyFolderFor(sitePath),
+                CancellationToken.None);
+            if (moved > 0)
+            {
+                Report($"{moved} profile(s) kept in files on this computer are now kept in the database of this site. A build older than this one reads profiles from files only, so it will not list them: their files are still there with a .moved name next to them, and renaming one back makes that build see it again");
+            }
+        }
+        catch (Exception ex)
+        {
+            Report("the profiles kept in files could not be moved into the database: " + ex.Message);
+        }
+    }
 
     private string ProfileScope()
     {
-        return _resolveSitePath() ?? string.Empty;
+        return TryGetConnectionString(quiet: true) ?? string.Empty;
     }
 
     public async Task RefreshSettingsProfilesAsync()
     {
+        int generation = _siteGeneration;
         IReadOnlyList<string> names;
         try
         {
-            names = await _settingsProfiles.ListAsync(ProfileScope(), CancellationToken.None);
+            await MoveProfilesOfFilesIntoDatabaseAsync();
+            names = await _settingsProfiles.ListAsync(ProfileScope(), CancellationToken.None)
+                ?? Array.Empty<string>();
         }
         catch (Exception ex)
         {
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
             Report("the saved profiles could not be listed: " + ex.Message);
             return;
         }
 
-        string? chosen = SelectedSettingsProfile;
+        if (generation != _siteGeneration)
+        {
+            return;
+        }
+
+        var active = await ReadChosenProfileAsync();
+        if (generation != _siteGeneration)
+        {
+            return;
+        }
+
+        string? chosen = SelectedSettingsProfile ?? active?.Name;
         SettingsProfiles.Clear();
         foreach (var name in names)
         {
             SettingsProfiles.Add(name);
         }
 
-        SelectedSettingsProfile = chosen is not null && SettingsProfiles.Contains(chosen) ? chosen : null;
+        _applyingStoredState = true;
+        try
+        {
+            SelectedSettingsProfile = chosen is not null && SettingsProfiles.Contains(chosen) ? chosen : null;
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+
+        if (active is not null && _appliedProfileId == Guid.Empty)
+        {
+            _appliedProfileId = active.Id;
+            _appliedProfileBody = BodyOf(active);
+        }
     }
 
     [RelayCommand]
     private async Task SaveSettingsProfileAsync()
     {
+        if (FilterProblem is { } unreadable)
+        {
+            Report("the settings are not saved as a profile: " + unreadable);
+            await _dialogs.ErrorAsync("The settings are not saved", unreadable);
+            return;
+        }
+
         string? name = await _dialogs.PromptAsync(
             "Save these settings as a profile",
             "Name of the profile",
@@ -1058,6 +1331,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        int generation = _siteGeneration;
         CleanupSettingsProfile? profile;
         try
         {
@@ -1070,6 +1344,11 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        if (generation != _siteGeneration)
+        {
+            return;
+        }
+
         if (profile is null)
         {
             await _dialogs.ErrorAsync("The profile could not be read", $"{name} no longer exists on this computer.");
@@ -1077,7 +1356,22 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        ApplySettingsProfile(profile);
+        _applyingStoredState = true;
+        try
+        {
+            ApplySettingsProfile(profile);
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+
+        _appliedProfileId = profile.Id;
+        _appliedProfileBody = BodyOf(profile);
+        await WriteChosenProfileAsync(profile.Id);
+
+        MarkDecisionsChanged();
+        Report($"the settings of {profile.Name} are on screen and the next plan records that it was built from this profile");
     }
 
     [RelayCommand]
@@ -1174,7 +1468,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         try
         {
-            await _settingsProfiles.SaveAsync(ProfileScope(), profile with { Name = name }, CancellationToken.None);
+            await _settingsProfiles.SaveAsync(ProfileScope(), profile with { Name = name, Id = Guid.NewGuid() }, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -1206,8 +1500,15 @@ public sealed partial class CleanupViewModel : ObservableObject
             LogTableRows.Where(row => row.Keep).Select(row => row.Table).ToList(),
             _declaredLogs.OrderBy(table => table, StringComparer.OrdinalIgnoreCase).ToList(),
             TableRows
-                .Where(row => !string.Equals(row.Decision, "auto", StringComparison.OrdinalIgnoreCase))
-                .Select(row => new CleanupSettingsTableDecision(row.Table, row.Decision))
+                .Where(row => !string.Equals(row.Decision, "auto", StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(row.FilterOperator, CleanupRowFilterText.None, StringComparison.Ordinal)
+                    || !string.IsNullOrWhiteSpace(row.FilterMaxRows))
+                .Select(row => new CleanupSettingsTableDecision(
+                    row.Table,
+                    row.Decision,
+                    row.FilterOperator,
+                    row.FilterDate is null ? string.Empty : row.FilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    long.TryParse(row.FilterMaxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit > 0 ? limit : 0))
                 .ToList(),
             KeepRows.Select(row => new CleanupSettingsKeepRecord(row.Table, row.Name, row.Decision, row.IsRepointTarget)).ToList(),
             released);
@@ -1259,11 +1560,31 @@ public sealed partial class CleanupViewModel : ObservableObject
             row.Keep = keptLogs.Contains(row.Table);
         }
 
-        var decisions = profile.TableDecisions.ToDictionary(entry => entry.Table, entry => entry.Decision, StringComparer.OrdinalIgnoreCase);
+        var decisions = profile.TableDecisions.ToDictionary(entry => entry.Table, entry => entry, StringComparer.OrdinalIgnoreCase);
         _savedOverrides.Clear();
+        _savedFilters.Clear();
         foreach (var row in TableRows)
         {
-            row.Decision = decisions.TryGetValue(row.Table, out var decided) ? decided : "auto";
+            if (!decisions.TryGetValue(row.Table, out var saved))
+            {
+                row.Decision = "auto";
+                row.FilterOperator = CleanupRowFilterText.None;
+                row.FilterDate = null;
+                row.FilterMaxRows = string.Empty;
+                continue;
+            }
+
+            row.Decision = saved.Decision;
+            row.FilterOperator = string.IsNullOrWhiteSpace(saved.DateCondition) ? CleanupRowFilterText.None : saved.DateCondition;
+            row.FilterDate = DateTime.TryParse(saved.Date, CultureInfo.InvariantCulture, DateTimeStyles.None, out var savedDate)
+                ? AsDay(savedDate)
+                : null;
+            row.FilterMaxRows = saved.MaxRows > 0 ? saved.MaxRows.ToString(CultureInfo.InvariantCulture) : string.Empty;
+            var rebuilt = CleanupRowFilterText.Build(row.FilterOperator, row.FilterDate, row.FilterMaxRows);
+            if (rebuilt is not null)
+            {
+                _savedFilters[row.Table] = rebuilt;
+            }
         }
 
         var keptRecords = profile.KeptRecords.ToDictionary(
@@ -1312,8 +1633,476 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private void MarkDecisionsChanged()
     {
+        if (_applyingStoredState)
+        {
+            return;
+        }
+
         PlanMatchesDecisions = false;
         RefreshDecisionState();
+        _persistInFlight = PersistDecisionsAsync();
+    }
+
+    private async Task WaitForPendingWritesAsync()
+    {
+        var running = _persistInFlight;
+        try
+        {
+            await running;
+        }
+        catch (Exception ex)
+        {
+            Report("the decisions written in the background ended with an error: " + ex.Message);
+        }
+
+        await _persistGate.WaitAsync();
+        _persistGate.Release();
+    }
+
+    private static string BodyOf(CleanupSettingsProfile profile)
+    {
+        var parts = new List<string>
+        {
+            "roots:" + string.Join(",", profile.Roots.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
+            "keptSections:" + string.Join(",", profile.KeptSections.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
+            "keptLogs:" + string.Join(",", profile.KeptLogTables.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
+            "declaredLogs:" + string.Join(",", profile.DeclaredLogTables.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
+            "options:" + string.Join(",", profile.Options
+                .Where(pair => !string.Equals(pair.Key, ChosenProfileOption, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(pair => pair.Key + "=" + pair.Value)),
+            "tables:" + string.Join(",", profile.TableDecisions
+                .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => entry.Table + "=" + entry.Decision + "|" + entry.DateCondition + "|" + entry.Date + "|" + entry.MaxRows)),
+            "kept:" + string.Join(",", profile.KeptRecords
+                .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.Record, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => entry.Table + "/" + entry.Record + "=" + entry.Decision + "|" + entry.IsRepointTarget)),
+            "released:" + string.Join(",", profile.ReleasedRecords
+                .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.Record, StringComparer.OrdinalIgnoreCase)
+                .Select(entry => entry.Table + "/" + entry.Record))
+        };
+        return string.Join("\n", parts);
+    }
+
+    private async Task DropProfileWhenSettingsDifferAsync()
+    {
+        if (_appliedProfileId == Guid.Empty || _appliedProfileBody is null)
+        {
+            return;
+        }
+
+        if (string.Equals(BodyOf(BuildSettingsProfile(string.Empty)), _appliedProfileBody, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _appliedProfileId = Guid.Empty;
+        _appliedProfileBody = null;
+        _applyingStoredState = true;
+        try
+        {
+            SelectedSettingsProfile = null;
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+
+        await WriteChosenProfileAsync(Guid.Empty);
+        Report("the settings no longer match the profile that was applied, so this database works with no profile until one is applied again");
+    }
+
+    private async Task WriteChosenProfileAsync(Guid id)
+    {
+        string? connectionString = TryGetConnectionString(quiet: true);
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _decisions.WriteOptionAsync(
+                connectionString,
+                ChosenProfileOption,
+                id == Guid.Empty ? string.Empty : id.ToString(),
+                CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the database could not be told which profile is applied now: " + ex.Message);
+        }
+    }
+
+    private async Task<CleanupSettingsProfile?> ReadChosenProfileAsync()
+    {
+        string? connectionString = TryGetConnectionString(quiet: true);
+        if (connectionString is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            var stored = await _decisions.LoadAsync(connectionString, CancellationToken.None);
+            if (stored.Options is null
+                || !stored.Options.TryGetValue(ChosenProfileOption, out var value)
+                || !Guid.TryParse(value, out var id))
+            {
+                return null;
+            }
+
+            return await _settingsProfiles.LoadByIdAsync(ProfileScope(), id, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            Report("the profile this database works with could not be read: " + ex.Message);
+            return null;
+        }
+    }
+
+    private async Task PersistDecisionsAsync()
+    {
+        int generation = _siteGeneration;
+        await _persistGate.WaitAsync();
+        try
+        {
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
+            bool hadPlan = _plan is not null;
+            var wanted = CurrentDecisions();
+
+            if (!hadPlan)
+            {
+                await PersistOptionsOnlyAsync(wanted, generation);
+                return;
+            }
+
+            if (_persistedDecisions is null && IsEmptyDecisionSet(wanted))
+            {
+                return;
+            }
+
+            string? connectionString = TryGetConnectionString(quiet: true);
+            if (connectionString is null)
+            {
+                if (!_persistFailureReported)
+                {
+                    _persistFailureReported = true;
+                    Report("the decisions stay on screen only: there is no reachable MS SQL database to write them to. Pick a site that runs on MS SQL and they are written again");
+                }
+
+                return;
+            }
+
+            var known = _persistedDecisions ?? await _decisions.LoadAsync(connectionString, CancellationToken.None);
+            int written = await WriteDecisionDeltaAsync(connectionString, known, wanted);
+            if (written > 0)
+            {
+                int conditions = wanted.Tables.Count(table => table.RowFilter is not null && table.RowFilter.IsSet);
+                Report($"decisions written to the database: {written} change(s), the database now holds {wanted.Tables.Count} table decision(s), {conditions} of them with a row condition");
+            }
+
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
+            _persistedDecisions = wanted;
+            _rememberedOptions = wanted.Options is null
+                ? _rememberedOptions
+                : new Dictionary<string, string>(wanted.Options, StringComparer.OrdinalIgnoreCase);
+            _savedSignature = Signature(wanted);
+            _persistFailureReported = false;
+            RefreshDecisionState();
+            await DropProfileWhenSettingsDifferAsync();
+        }
+        catch (Exception ex)
+        {
+            _persistedDecisions = null;
+            if (!_persistFailureReported)
+            {
+                _persistFailureReported = true;
+                Report("the decisions could not be written to the database and stay on screen only: " + ex.Message);
+            }
+        }
+        finally
+        {
+            _persistGate.Release();
+        }
+    }
+
+    private static bool IsEmptyDecisionSet(CleanupDecisions decisions)
+    {
+        return decisions.Tables.Count == 0
+            && decisions.KeptRecords.Count == 0
+            && decisions.ReleasedRecords.Count == 0
+            && decisions.Roots.Count == 0
+            && (decisions.LogTables is null || decisions.LogTables.Count == 0);
+    }
+
+    private async Task StoreBuiltPlanAsync()
+    {
+        if (_plan is not { } plan || _profile is not { } profile || _storedRun is not null)
+        {
+            return;
+        }
+
+        int generation = _siteGeneration;
+        string? connectionString = TryGetConnectionString(quiet: true);
+        if (connectionString is null)
+        {
+            Report("the plan stays on screen only: this site has no connection string the cleanup can read, so Load plan will not bring it back");
+            return;
+        }
+
+        try
+        {
+            int stored = await _executor.StorePlanAsync(connectionString, plan, profile, CancellationToken.None);
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
+            if (stored == plan.Steps.Count)
+            {
+                Report($"the plan is kept in the database: {stored:N0} step(s) read back. Load plan brings it back after a restart");
+            }
+            else
+            {
+                Report($"the plan was written but the database reads back {stored:N0} of {plan.Steps.Count:N0} step(s): Load plan would bring back an incomplete plan, so build it again");
+            }
+        }
+        catch (Exception ex)
+        {
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
+            Report("the plan could not be kept in the database: " + ex.Message);
+        }
+    }
+
+    private void ApplyRememberedOptionsIfUntouched()
+    {
+        if (_rememberedOptions is null)
+        {
+            return;
+        }
+
+        var options = _rememberedOptions;
+        _applyingStoredState = true;
+        try
+        {
+            if (!_touchedOptions.Contains("EmptyLogTables") && options.TryGetValue("EmptyLogTables", out var logs))
+            {
+                EmptyLogTables = logs == "1";
+            }
+
+            if (!_touchedOptions.Contains("EmptyProcessState") && options.TryGetValue("EmptyProcessState", out var state))
+            {
+                EmptyProcessState = state == "1";
+            }
+
+            if (!_touchedOptions.Contains("CollectOrphans") && options.TryGetValue("CollectOrphans", out var orphans))
+            {
+                CollectOrphans = orphans == "1";
+            }
+
+            var stored = CleanupRowFilter.FromOptions(options);
+            if (stored is not null && !_touchedOptions.Contains(RowFilterOption))
+            {
+                RowFilterOperator = CleanupRowFilterText.WriteFilter(stored);
+                RowFilterDate = stored.Date is null ? null : AsDay(stored.Date.Value);
+                RowFilterMaxRows = stored.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
+                Report($"the condition this database was last worked with is used for the plan: {stored.Describe()}");
+            }
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+    }
+
+    private async Task PersistOptionsOnlyAsync(CleanupDecisions wanted, int generation)
+    {
+        if (wanted.Options is null || wanted.Options.Count == 0)
+        {
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString(quiet: true);
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        var known = _persistedDecisions?.Options;
+        var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var option in wanted.Options)
+        {
+            if (!_touchedOptions.Contains(option.Key) && !_touchedOptions.Contains(NameOfTouch(option.Key)))
+            {
+                continue;
+            }
+
+            if (known is not null && known.TryGetValue(option.Key, out var before) && string.Equals(before, option.Value, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            await _decisions.WriteOptionAsync(connectionString, option.Key, option.Value, CancellationToken.None);
+            written.Add(option.Key);
+        }
+
+        if (written.Count == 0 || generation != _siteGeneration)
+        {
+            return;
+        }
+
+        _rememberedOptions = MergedOptions(_rememberedOptions, wanted.Options, written);
+        if (_persistedDecisions is not null)
+        {
+            _persistedDecisions = _persistedDecisions with { Options = MergedOptions(_persistedDecisions.Options, wanted.Options, written) };
+        }
+    }
+
+    private static Dictionary<string, string> MergedOptions(
+        IReadOnlyDictionary<string, string>? known,
+        IReadOnlyDictionary<string, string> wanted,
+        HashSet<string> written)
+    {
+        var merged = known is null
+            ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(known, StringComparer.OrdinalIgnoreCase);
+        foreach (string name in written)
+        {
+            if (wanted.TryGetValue(name, out var value))
+            {
+                merged[name] = value;
+            }
+        }
+
+        return merged;
+    }
+
+    private async Task<int> WriteDecisionDeltaAsync(string connectionString, CleanupDecisions known, CleanupDecisions wanted)
+    {
+        int written = 0;
+        var knownTables = known.Tables.ToDictionary(t => t.Table, t => t, StringComparer.OrdinalIgnoreCase);
+        var wantedTables = wanted.Tables.ToDictionary(t => t.Table, t => t, StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in wantedTables)
+        {
+            if (!knownTables.TryGetValue(pair.Key, out var before) || !SameDecision(before, pair.Value))
+            {
+                await _decisions.WriteTableDecisionAsync(connectionString, pair.Value, CancellationToken.None);
+                written++;
+            }
+        }
+
+        foreach (var table in knownTables.Keys.Where(name => !wantedTables.ContainsKey(name)))
+        {
+            await _decisions.DropTableDecisionAsync(connectionString, table, CancellationToken.None);
+            written++;
+        }
+
+        var knownKept = known.KeptRecords.ToDictionary(r => KeepKey(r.Table, r.Id), r => r, StringComparer.OrdinalIgnoreCase);
+        var wantedKept = wanted.KeptRecords.ToDictionary(r => KeepKey(r.Table, r.Id), r => r, StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in wantedKept)
+        {
+            if (!knownKept.TryGetValue(pair.Key, out var before) || !SameKeep(before, pair.Value))
+            {
+                await _decisions.WriteKeptRecordAsync(connectionString, pair.Value, CancellationToken.None);
+                written++;
+            }
+        }
+
+        foreach (var gone in knownKept.Where(pair => !wantedKept.ContainsKey(pair.Key)).Select(pair => pair.Value))
+        {
+            await _decisions.ReleaseKeptRecordAsync(connectionString, gone.Table, gone.Id, CancellationToken.None);
+            written++;
+        }
+
+        var knownReleased = new HashSet<string>(known.ReleasedRecords, StringComparer.OrdinalIgnoreCase);
+        foreach (var released in wanted.ReleasedRecords.Where(entry => !knownReleased.Contains(entry)))
+        {
+            var parts = released.Split('|');
+            if (parts.Length != 2 || !Guid.TryParse(parts[1], out var releasedId))
+            {
+                continue;
+            }
+
+            await _decisions.ReleaseKeptRecordAsync(connectionString, parts[0], releasedId, CancellationToken.None);
+            written++;
+        }
+
+        written += await WriteNameDeltaAsync(known.Roots, wanted.Roots,
+            name => _decisions.WriteRootAsync(connectionString, name, CancellationToken.None),
+            name => _decisions.DropRootAsync(connectionString, name, CancellationToken.None));
+
+        written += await WriteNameDeltaAsync(known.LogTables ?? new List<string>(), wanted.LogTables ?? new List<string>(),
+            name => _decisions.WriteLogTableAsync(connectionString, name, CancellationToken.None),
+            name => _decisions.DropLogTableAsync(connectionString, name, CancellationToken.None));
+
+        foreach (var option in wanted.Options ?? new Dictionary<string, string>())
+        {
+            string? knownValue = known.Options is not null && known.Options.TryGetValue(option.Key, out var found) ? found : null;
+            if (string.Equals(knownValue, option.Value, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            await _decisions.WriteOptionAsync(connectionString, option.Key, option.Value, CancellationToken.None);
+            written++;
+        }
+
+        return written;
+    }
+
+    private static async Task<int> WriteNameDeltaAsync(
+        IReadOnlyCollection<string> known,
+        IReadOnlyCollection<string> wanted,
+        Func<string, Task> write,
+        Func<string, Task> drop)
+    {
+        int written = 0;
+        var before = new HashSet<string>(known, StringComparer.OrdinalIgnoreCase);
+        var after = new HashSet<string>(wanted, StringComparer.OrdinalIgnoreCase);
+        foreach (var name in after.Where(name => !before.Contains(name)))
+        {
+            await write(name);
+            written++;
+        }
+
+        foreach (var name in before.Where(name => !after.Contains(name)))
+        {
+            await drop(name);
+            written++;
+        }
+
+        return written;
+    }
+
+    private static bool SameDecision(CleanupTableOverride left, CleanupTableOverride right)
+    {
+        return left.Action == right.Action
+            && string.Equals(DescribeFilter(left.RowFilter), DescribeFilter(right.RowFilter), StringComparison.Ordinal);
+    }
+
+    private static string DescribeFilter(CleanupRowFilter? filter)
+    {
+        return filter is null ? string.Empty : filter.Describe();
+    }
+
+    private static bool SameKeep(CleanupKeepEntry left, CleanupKeepEntry right)
+    {
+        return left.KeepLinkedData == right.KeepLinkedData && left.RepointTarget == right.RepointTarget;
     }
 
     private void RefreshDecisionState()
@@ -1371,14 +2160,44 @@ public sealed partial class CleanupViewModel : ObservableObject
         return "rows nothing points at";
     }
 
+    private static string NameOfTouch(string option)
+    {
+        return option == CleanupRowFilter.OperatorOption
+            || option == CleanupRowFilter.DateOption
+            || option == CleanupRowFilter.MaxRowsOption
+                ? RowFilterOption
+                : option;
+    }
+
     private Dictionary<string, string> CurrentOptions()
     {
-        return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["EmptyLogTables"] = EmptyLogTables ? "1" : "0",
             ["EmptyProcessState"] = EmptyProcessState ? "1" : "0",
-            ["CollectOrphans"] = CollectOrphans ? "1" : "0"
+            ["CollectOrphans"] = CollectOrphans ? "1" : "0",
+            [ChosenProfileOption] = _appliedProfileId == Guid.Empty ? string.Empty : _appliedProfileId.ToString()
         };
+        WriteRowFilterOptions(options);
+        return options;
+    }
+
+    private void WriteRowFilterOptions(Dictionary<string, string> options)
+    {
+        if (CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows) is null)
+        {
+            options[CleanupRowFilter.OperatorOption] = CleanupRowFilterText.Read(RowFilterOperator).ToString();
+            options[CleanupRowFilter.DateOption] = RowFilterDate is null ? string.Empty : RowFilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            options[CleanupRowFilter.MaxRowsOption] = RowFilterMaxRows ?? string.Empty;
+            return;
+        }
+
+        foreach (string key in new[] { CleanupRowFilter.OperatorOption, CleanupRowFilter.DateOption, CleanupRowFilter.MaxRowsOption })
+        {
+            options[key] = _rememberedOptions is not null && _rememberedOptions.TryGetValue(key, out var kept)
+                ? kept
+                : string.Empty;
+        }
     }
 
     private void ApplyStoredOptions(IReadOnlyDictionary<string, string>? options)
@@ -1402,6 +2221,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         {
             CollectOrphans = orphans == "1";
         }
+
+        var stored = CleanupRowFilter.FromOptions(options);
+        RowFilterOperator = CleanupRowFilterText.Write(stored?.DateOperator ?? CleanupDateOperator.None);
+        RowFilterDate = stored?.Date is null ? null : AsDay(stored.Date.Value);
+        RowFilterMaxRows = stored?.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
     }
 
     private static string Signature(CleanupDecisions decisions)
@@ -1409,7 +2233,8 @@ public sealed partial class CleanupViewModel : ObservableObject
         var parts = new List<string>();
         foreach (var table in decisions.Tables)
         {
-            parts.Add("t:" + table.Table.ToLowerInvariant() + "=" + table.Action);
+            parts.Add("t:" + table.Table.ToLowerInvariant() + "=" + table.Action
+                + (table.RowFilter is null ? string.Empty : "|" + table.RowFilter.Describe()));
         }
 
         foreach (var kept in decisions.KeptRecords)
@@ -1467,6 +2292,76 @@ public sealed partial class CleanupViewModel : ObservableObject
         RefreshVisibleTables();
     }
 
+    partial void OnShowOnlyKeepAtRiskChanged(bool value)
+    {
+        RefreshVisibleTables();
+        RefreshVisibleKeeps();
+    }
+
+    partial void OnRowFilterOperatorChanged(string value)
+    {
+        if (!_applyingStoredState
+            && RowFilterDate is null
+            && CleanupRowFilterText.Read(value) != CleanupDateOperator.None)
+        {
+            RowFilterDate = AsDay(DateTime.Today);
+            return;
+        }
+
+        SaveGlobalRowFilter();
+    }
+
+    partial void OnRowFilterDateChanged(DateTimeOffset? value)
+    {
+        SaveGlobalRowFilter();
+    }
+
+    partial void OnRowFilterMaxRowsChanged(string value)
+    {
+        SaveGlobalRowFilter();
+    }
+
+    private void SaveGlobalRowFilter()
+    {
+        MarkOptionTouched(RowFilterOption);
+        RefreshFilterProblem();
+
+        string? problem = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+        if (problem is not null)
+        {
+            Report($"the condition of the run: {problem}, so the one it already has stays as it is");
+            return;
+        }
+
+        MarkDecisionsChanged();
+    }
+
+    private void MarkOptionTouched(string option)
+    {
+        if (_applyingStoredState)
+        {
+            return;
+        }
+
+        _touchedOptions.Add(option);
+    }
+
+    private void RefreshFilterProblem()
+    {
+        OnPropertyChanged(nameof(FilterProblem));
+        OnPropertyChanged(nameof(CanBuildPlan));
+        OnPropertyChanged(nameof(CanRunCleanup));
+    }
+
+    public bool CanApplySettingsProfile => IsIdle && PlanWasBuilt && SelectedSettingsProfile is not null;
+
+    public IReadOnlyList<string> DateConditions => CleanupRowFilterText.Operators;
+
+    public IReadOnlyList<string> TableDateConditions => CleanupRowFilterText.TableOperators;
+
+    public CleanupRowFilter? GlobalRowFilter =>
+        CleanupRowFilterText.Build(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+
     partial void OnShowOnlySectionsWithRowsChanged(bool value)
     {
         RefreshVisibleSections();
@@ -1496,6 +2391,13 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         bool showingStoredPlan = _storedRun is not null;
+        string? filterProblem = FilterProblem;
+        if (!showingStoredPlan && filterProblem is not null)
+        {
+            Report("the plan cannot be built: " + filterProblem);
+            await _dialogs.ErrorAsync("The condition is not finished", filterProblem);
+            return;
+        }
 
         string? sitePath = _resolveSitePath();
         if (string.IsNullOrWhiteSpace(sitePath))
@@ -1519,26 +2421,6 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         IsBusy = true;
-        if (HasUnsavedDecisions)
-        {
-            string? pending = TryGetConnectionString();
-            if (pending is not null)
-            {
-                IsSaving = true;
-                try
-                {
-                    await StoreDecisionsAsync(pending, cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    Report("the decisions could not be stored before the build: " + ex.Message);
-                }
-                finally
-                {
-                    IsSaving = false;
-                }
-            }
-        }
 
         bool ownerHasChosen = _rootsChosenByOwner && SectionRows.Count > 0;
         if (ownerHasChosen)
@@ -1580,6 +2462,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         CollectOverrides();
+        await WaitForPendingWritesAsync();
         ClearKeepRows();
         foreach (var row in TableRows)
         {
@@ -1627,7 +2510,9 @@ public sealed partial class CleanupViewModel : ObservableObject
                 string targets = string.Join(", ", pair.Targets.OrderByDescending(t => t.Rows).Take(5).Select(t => t.SchemaName + " " + t.Rows.ToString("N0")));
                 Report($"  {pair.Table}.{pair.IdColumn} by {pair.SchemaColumn}: {targets}");
             }
+            await WaitForPendingWritesAsync();
             await LoadSavedDecisionsAsync(connectionString, cancellationToken);
+            ApplyRememberedOptionsIfUntouched();
             if (!ownerHasChosen && _storedRoots.Count > 0)
             {
                 chosenRoots = _storedRoots.ToList();
@@ -1648,7 +2533,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                     : known)
                 .Concat(_manualKeeps.Where(manual => !resolved.Any(known =>
                     known.Id == manual.Id && string.Equals(known.Table, manual.Table, StringComparison.OrdinalIgnoreCase))))
-                .Where(entry => !_droppedKeeps.Contains(entry.Table + "|" + entry.Id))
+                .Where(entry => StaysWhateverTheJournalSays(entry) || !_droppedKeeps.Contains(entry.Table + "|" + entry.Id))
                 .Select(entry => _keepDataChoice.TryGetValue(KeepKey(entry.Table, entry.Id), out bool keepsData)
                     ? entry with { KeepLinkedData = keepsData }
                     : entry)
@@ -1663,6 +2548,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 _plan = _storedRun.Plan;
                 _profile = _storedRun.Profile;
+                ApplyStoredProfile(_profile);
                 Report(_storedRun.StillOpen
                     ? $"the plan of the unfinished run {_storedRun.RunId} is shown: {_plan.Steps.Count:N0} step(s), {_storedRun.FinishedSteps:N0} already done"
                     : $"the plan of run {_storedRun.RunId} is shown as the database kept it: {_plan.Steps.Count:N0} step(s)");
@@ -1737,10 +2623,19 @@ public sealed partial class CleanupViewModel : ObservableObject
             RefreshVisibleLogTables();
 
             var classByTable = _classes.ToDictionary(c => c.Table, c => c, StringComparer.OrdinalIgnoreCase);
+            var emptiedWholesale = new HashSet<string>(
+                _plan.Steps.Where(step => step.Action == CleanupAction.DeleteAllRows && step.UsesStaging).Select(step => step.Table),
+                StringComparer.OrdinalIgnoreCase);
+            var rowsSelected = new HashSet<string>(
+                _plan.Steps.Where(step => step.UsesStaging
+                    && step.Action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows or CleanupAction.DeleteOrphans)
+                    .Select(step => step.Table),
+                StringComparer.OrdinalIgnoreCase);
             foreach (var table in _introspection.Tables.Where(t => t.Rows > 0).OrderByDescending(t => t.Rows))
             {
                 var cls = classByTable.TryGetValue(table.Name, out var found) ? found : null;
                 string plannedAction = planned.TryGetValue(table.Name, out var what) ? what : CleanupTableRow.NotTouched;
+                var savedFilter = FilterOf(table.Name);
                 var tableRow = new CleanupTableRow(
                     table.Name,
                     table.Rows,
@@ -1749,11 +2644,19 @@ public sealed partial class CleanupViewModel : ObservableObject
                     cls?.Rule ?? string.Empty,
                     plannedAction)
                 {
-                    Decision = _savedOverrides.TryGetValue(table.Name, out var saved) ? WriteDecision(saved) : "auto"
+                    Decision = _savedOverrides.TryGetValue(table.Name, out var saved) ? WriteDecision(saved) : "auto",
+                    HasCreatedOnColumn = table.HasCreatedOnColumn,
+                    EmptiedWhole = emptiedWholesale.Contains(table.Name),
+                    RowsDeleted = rowsSelected.Contains(table.Name),
+                    FilterOperator = CleanupRowFilterText.WriteFilter(savedFilter),
+                    FilterDate = savedFilter?.Date is null ? null : AsDay(savedFilter.Date.Value),
+                    FilterMaxRows = savedFilter?.MaxRows is null ? string.Empty : savedFilter.MaxRows.Value.ToString(CultureInfo.InvariantCulture)
                 };
                 tableRow.PropertyChanged += OnTableRowChanged;
                 TableRows.Add(tableRow);
             }
+
+            ApplyKeepRisks();
 
             var emptiedBySection = _plan.Steps
                 .Where(s => s.Action == CleanupAction.DeleteAllRows)
@@ -1812,24 +2715,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             RefreshVisibleSections();
             RefreshVisibleKeeps();
             _rootsChosenByOwner = SectionRows.Count > 0;
-            PlanMatchesDecisions = true;
+            PlanMatchesDecisions = _storedRun is null || PlanAgreesWithDecisions(_profile);
             RefreshDecisionState();
-            if (HasUnsavedDecisions && !showingStoredPlan)
-            {
-                IsSaving = true;
-                try
-                {
-                    await StoreDecisionsAsync(connectionString, cancellationToken);
-                }
-                catch (Exception ex)
-                {
-                    Report("the plan was built but its decisions could not be stored: " + ex.Message);
-                }
-                finally
-                {
-                    IsSaving = false;
-                }
-            }
 
             BuildProgress = 100;
 
@@ -1848,6 +2735,19 @@ public sealed partial class CleanupViewModel : ObservableObject
         {
             IsBuilding = false;
             IsBusy = false;
+        }
+
+        if (planBuilt)
+        {
+            if (!string.Equals(_resolveSitePath(), sitePath, StringComparison.OrdinalIgnoreCase))
+            {
+                Report("the plan stays on screen only: the site changed while it was being built, and these decisions and this plan belong to the database they were built from, not to the one picked now. Build the plan again for this site");
+                return;
+            }
+
+            await PersistDecisionsAsync();
+            await StoreBuiltPlanAsync();
+            await ShowStoredPlanAsync();
         }
     }
 
@@ -1975,7 +2875,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
             RunStateText = Describe(progress, IsRunning ? "running" : "stopped");
             ApplyRunState(progress, IsRunning ? "running" : "stopped", string.Empty);
-            AppendExecutionLog(progress);
+            AppendExecutionLog(progress, connectionString);
         }
         catch (Exception ex)
         {
@@ -2069,8 +2969,114 @@ public sealed partial class CleanupViewModel : ObservableObject
         return $"; {progress.BorrowedIndexes:N0} index(es) are still borrowed from the schema, so the site must stay stopped until this run finishes or is closed";
     }
 
-    private void AppendExecutionLog(CleanupRunProgress progress)
+    private async Task FlushRunLogAsync(bool force)
     {
+        if (!force && !await _runLogGate.WaitAsync(0))
+        {
+            return;
+        }
+
+        if (force)
+        {
+            await _runLogGate.WaitAsync();
+        }
+
+        try
+        {
+            while (true)
+            {
+                var runId = _activeRunId;
+                if (runId == Guid.Empty)
+                {
+                    return;
+                }
+
+                string? connectionString = _activeRunConnection;
+                if (string.IsNullOrWhiteSpace(connectionString))
+                {
+                    return;
+                }
+
+                List<string> pending;
+                lock (_runLogBuffer)
+                {
+                    if (_runLogBuffer.Count == 0 || (!force && _runLogBuffer.Count < 25))
+                    {
+                        return;
+                    }
+
+                    pending = new List<string>(_runLogBuffer);
+                    _runLogBuffer.Clear();
+                }
+
+                try
+                {
+                    await _executor.AppendRunLogAsync(connectionString, runId, pending, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    lock (_runLogBuffer)
+                    {
+                        _runLogBuffer.InsertRange(0, pending);
+                    }
+
+                    _output.WriteLine("[cleanup] the run log could not be written to the database and stays in memory: " + ex.Message);
+                    return;
+                }
+
+                if (!force)
+                {
+                    return;
+                }
+            }
+        }
+        finally
+        {
+            _runLogGate.Release();
+        }
+    }
+
+    private async Task RestoreRunLogAsync(Guid runId)
+    {
+        string? connectionString = TryGetConnectionString(quiet: true);
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var lines = await _executor.ReadRunLogAsync(connectionString, runId, 3000, CancellationToken.None);
+            if (lines.Count == 0)
+            {
+                return;
+            }
+
+            await Avalonia.Threading.Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                ExecutionLog.Clear();
+                foreach (var line in lines)
+                {
+                    ExecutionLog.Add(line);
+                }
+            });
+
+            Report($"the log of run {runId} is restored from the database: {lines.Count:N0} line(s)");
+        }
+        catch (Exception ex)
+        {
+            Report("the log of the stored run could not be read: " + ex.Message);
+        }
+    }
+
+    private void AppendExecutionLog(CleanupRunProgress progress, string connectionString)
+    {
+        if (progress.RunId != Guid.Empty)
+        {
+            _activeRunId = progress.RunId;
+            _activeRunConnection = connectionString;
+        }
+
         foreach (var step in progress.RecentSteps)
         {
             if (step.StepNumber <= _lastTracedStep)
@@ -2183,7 +3189,10 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             _storedRun = carried;
             IsContinuation = carried.StillOpen;
+            _activeRunId = carried.RunId;
+            _activeRunConnection = connectionString;
             ShowStoredOutcome(carried);
+            await RestoreRunLogAsync(carried.RunId);
         }
         catch (OperationCanceledException)
         {
@@ -2201,14 +3210,122 @@ public sealed partial class CleanupViewModel : ObservableObject
             IsBusy = false;
         }
 
-        await BuildPlanAsync(cancellationToken);
-        _storedRun = null;
+        try
+        {
+            await BuildPlanAsync(cancellationToken);
+        }
+        finally
+        {
+            _storedRun = null;
+        }
+
         if (_plan is not null)
         {
             _savedSignature = Signature(CurrentDecisions());
             RefreshDecisionState();
         }
         Report("tick the confirmation and press Run cleanup to use this plan");
+    }
+
+    private void ApplyStoredProfile(CleanupProfile profile)
+    {
+        _applyingStoredState = true;
+        try
+        {
+
+            var options = _rememberedOptions;
+            if (options is not null && options.ContainsKey("EmptyLogTables"))
+            {
+                EmptyLogTables = options.TryGetValue("EmptyLogTables", out var logs) && logs == "1";
+                EmptyProcessState = options.TryGetValue("EmptyProcessState", out var state) && state == "1";
+                CollectOrphans = options.TryGetValue("CollectOrphans", out var orphans) && orphans == "1";
+            }
+            else
+            {
+                EmptyLogTables = profile.EmptyLogTables;
+                EmptyProcessState = profile.EmptyStateTables;
+                CollectOrphans = profile.CollectOrphans;
+            }
+
+            var global = HoldsRowFilter(options) ? CleanupRowFilter.FromOptions(options) : profile.RowFilter;
+            RowFilterOperator = CleanupRowFilterText.WriteFilter(global);
+            RowFilterDate = global?.Date is null ? null : AsDay(global.Date.Value);
+            RowFilterMaxRows = global?.MaxRows is null ? string.Empty : global.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
+            _declaredLogs.Clear();
+            foreach (var table in profile.DeclaredLogTables ?? new List<string>())
+            {
+                _declaredLogs.Add(table);
+            }
+
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+
+        _ = RestoreProfileOfPlanAsync(profile.SettingsProfileId);
+    }
+
+    private async Task RestoreProfileOfPlanAsync(Guid? profileId)
+    {
+        int generation = _siteGeneration;
+        if (profileId is null || profileId.Value == Guid.Empty)
+        {
+            _applyingStoredState = true;
+            try
+            {
+                SelectedSettingsProfile = null;
+            }
+            finally
+            {
+                _applyingStoredState = false;
+            }
+
+            _appliedProfileId = Guid.Empty;
+            return;
+        }
+
+        CleanupSettingsProfile? found;
+        try
+        {
+            found = await _settingsProfiles.LoadByIdAsync(ProfileScope(), profileId.Value, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
+            Report("the profile this plan was built from could not be read: " + ex.Message);
+            return;
+        }
+
+        if (generation != _siteGeneration)
+        {
+            return;
+        }
+
+        await RefreshSettingsProfilesAsync();
+        if (generation != _siteGeneration)
+        {
+            return;
+        }
+
+        _applyingStoredState = true;
+        try
+        {
+            SelectedSettingsProfile = found is null ? null : found.Name;
+        }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+
+        _appliedProfileId = found?.Id ?? Guid.Empty;
+        Report(found is null
+            ? $"the profile this plan was built from is gone from this computer: its identifier is {profileId.Value}"
+            : $"this plan was built from the profile {found.Name}");
     }
 
     private void ShowStoredOutcome(CleanupOpenRun stored)
@@ -2300,13 +3417,14 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
     }
 
-    public async Task ShowStoredPlanAsync()
+    public async Task ShowStoredPlanAsync(bool quiet = false)
     {
         if (IsBusy || IsRunning || IsPreparing)
         {
             return;
         }
 
+        int generation = _siteGeneration;
         string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
@@ -2316,7 +3434,17 @@ public sealed partial class CleanupViewModel : ObservableObject
         try
         {
             var stored = await _executor.ReadLastPlanAsync(connectionString, CancellationToken.None);
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
             HasStoredPlan = stored is not null;
+            if (quiet)
+            {
+                return;
+            }
+
             if (stored is null)
             {
                 Report("no run of this database carries a plan with its decisions, so there is nothing to load: build a plan");
@@ -2329,6 +3457,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (quiet || generation != _siteGeneration)
+            {
+                return;
+            }
+
             Report("the stored plan could not be read: " + ex.Message);
         }
     }
@@ -2340,19 +3473,23 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
+        int generation = _siteGeneration;
         string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
             return;
         }
 
+        int ticket = ++_runWatchIssued;
         try
         {
             var progress = await _executor.ReadProgressAsync(connectionString, _lastTracedStep, CancellationToken.None);
-            if (IsBusy || IsRunning || IsPreparing)
+            if (IsBusy || IsRunning || IsPreparing || generation != _siteGeneration || ticket <= _runWatchApplied)
             {
                 return;
             }
+
+            _runWatchApplied = ticket;
 
             if (!progress.RunInProgress || progress.StepsTotal == 0)
             {
@@ -2390,6 +3527,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (generation != _siteGeneration || ticket <= _runWatchApplied)
+            {
+                return;
+            }
+
             Report("the open run could not be read: " + ex.Message);
         }
     }
@@ -2419,8 +3561,9 @@ public sealed partial class CleanupViewModel : ObservableObject
         _liveRunWatch = null;
     }
 
-    public async Task ShowStoredDecisionsAsync()
+    public async Task ShowStoredDecisionsAsync(bool quiet = false)
     {
+        int generation = _siteGeneration;
         string? connectionString = TryGetConnectionString(quiet: true);
         if (connectionString is null)
         {
@@ -2430,21 +3573,33 @@ public sealed partial class CleanupViewModel : ObservableObject
         try
         {
             var stored = await _decisions.LoadAsync(connectionString, CancellationToken.None);
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
             if (stored.Tables.Count + stored.KeptRecords.Count + stored.ReleasedRecords.Count + stored.Roots.Count == 0)
             {
                 return;
             }
 
+            _applyingStoredState = true;
+
             _savedOverrides.Clear();
+            _savedFilters.Clear();
             foreach (var table in stored.Tables)
             {
                 _savedOverrides[table.Table] = table.Action;
+                if (table.RowFilter is not null && table.RowFilter.IsSet)
+                {
+                    _savedFilters[table.Table] = table.RowFilter;
+                }
             }
 
             _manualKeeps.Clear();
             _manualKeeps.AddRange(stored.KeptRecords);
             LoadRepointTargets(stored.KeptRecords);
-            ApplyStoredOptions(stored.Options);
+            _rememberedOptions = stored.Options;
             _declaredLogs.Clear();
             foreach (var table in stored.LogTables ?? new List<string>())
             {
@@ -2464,47 +3619,29 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             _storedRoots = stored.Roots.ToList();
             _savedSignature = Signature(stored);
-
-            ClearKeepRows();
-            foreach (var entry in stored.KeptRecords)
-            {
-                AddKeepRow(new CleanupKeepRow(entry.Table, entry.Id, entry.Name, entry.Reason, entry.Mandatory)
-                {
-                    Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data"
-                });
-            }
-
-            TableRows.Clear();
-            foreach (var table in stored.Tables.OrderBy(t => t.Table, StringComparer.OrdinalIgnoreCase))
-            {
-                var row = new CleanupTableRow(table.Table, 0, 0, "stored decision", string.Empty, "build the plan to see what it does")
-                {
-                    Decision = WriteDecision(table.Action)
-                };
-                row.PropertyChanged += OnTableRowChanged;
-                TableRows.Add(row);
-            }
-
-            ClearSectionRows();
-            foreach (var root in stored.Roots.OrderBy(r => r, StringComparer.OrdinalIgnoreCase))
-            {
-                AddSectionRow(new CleanupSectionRow(root, 0, string.Empty, string.Empty, "chosen as a root earlier", true)
-                {
-                    DeleteData = true,
-                    Planned = true
-                });
-            }
+            _persistedDecisions = stored;
+            _persistFailureReported = false;
 
             _rootsChosenByOwner = stored.Roots.Count > 0;
             RefreshDecisionState();
-            RefreshVisibleTables();
-            RefreshVisibleSections();
-            RefreshVisibleKeeps();
-            Report($"decisions read from the database: {stored.Tables.Count} table(s), {stored.KeptRecords.Count} record(s) kept, {stored.ReleasedRecords.Count} released, {stored.Roots.Count} root(s)");
+            if (!quiet)
+            {
+                int conditions = stored.Tables.Count(table => table.RowFilter is not null && table.RowFilter.IsSet);
+                Report($"decisions read from the database: {stored.Tables.Count} table(s), {conditions} of them with a row condition, {stored.KeptRecords.Count} record(s) kept, {stored.ReleasedRecords.Count} released, {stored.Roots.Count} root(s). The lists stay empty until a plan is there: press Load plan to take the one this database keeps, or Build plan to walk the schema again");
+            }
         }
         catch (Exception ex)
         {
+            if (generation != _siteGeneration)
+            {
+                return;
+            }
+
             Report("the stored decisions could not be read: " + ex.Message);
+        }
+        finally
+        {
+            _applyingStoredState = false;
         }
     }
 
@@ -2545,7 +3682,165 @@ public sealed partial class CleanupViewModel : ObservableObject
             return null;
         }
 
+        string? unsupported = DescribeUnsupportedDatabase(connection.DbType, connectionString);
+        if (unsupported is not null)
+        {
+            if (!quiet)
+            {
+                Report(unsupported);
+            }
+            return null;
+        }
+
         return connectionString;
+    }
+
+    [RelayCommand]
+    private async Task RemoveCleanupTablesAsync()
+    {
+        if (IsBusy || IsRunning)
+        {
+            Report("the cleanup tables cannot be removed while an operation is running");
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        bool confirmed = await _dialogs.ConfirmAsync(
+            "Remove the cleanup tables",
+            "Every table this tool keeps in the database goes: the journal of the runs with their plans and logs, the decisions, the records to keep, the chosen roots and the working sets. The data of Creatio is not touched. The plans kept in the database are lost and cannot be loaded again. Remove them?");
+        if (!confirmed)
+        {
+            return;
+        }
+
+        IsBusy = true;
+        await WaitForPendingWritesAsync();
+        await _persistGate.WaitAsync();
+        try
+        {
+            var removal = await _executor.RemoveOwnTablesAsync(connectionString, CancellationToken.None);
+            Report(removal.Note);
+            if (!removal.Removed)
+            {
+                await _dialogs.ErrorAsync("The cleanup tables stay", removal.Note);
+                return;
+            }
+
+            ForgetSite(true);
+            Report("the cleanup starts from nothing on this database: build a plan when you need one");
+        }
+        catch (Exception ex)
+        {
+            Report("the cleanup tables could not be removed: " + ex.Message);
+            await _dialogs.ErrorAsync("The cleanup tables could not be removed", ex.Message);
+        }
+        finally
+        {
+            _persistGate.Release();
+            IsBusy = false;
+        }
+    }
+
+    public void ForgetSite()
+    {
+        if (IsBusy)
+        {
+            Report("the site stays as it is while the cleanup works on this database: what is on screen belongs to the run in progress");
+            return;
+        }
+
+        ForgetSite(false);
+    }
+
+    private void ForgetSite(bool leavingNothingBehind)
+    {
+        _applyingStoredState = true;
+        _leavingNothingBehind = leavingNothingBehind;
+        try
+        {
+            ResetSiteState();
+        }
+        finally
+        {
+            _leavingNothingBehind = false;
+            _applyingStoredState = false;
+        }
+    }
+
+    private void ResetSiteState()
+    {
+        _siteGeneration++;
+        _touchedOptions.Clear();
+        _appliedProfileId = Guid.Empty;
+        _appliedProfileBody = null;
+        _introspection = null;
+        _classes = Array.Empty<CleanupTableClassification>();
+        _plan = null;
+        _profile = null;
+        _storedRun = null;
+        _savedSignature = string.Empty;
+        _rootsChosenByOwner = false;
+        _storedRoots = new List<string>();
+        _lastTracedStep = 0;
+        _keptBySection.Clear();
+        _manualKeeps.Clear();
+        _repointTargets.Clear();
+        _declaredLogs.Clear();
+        _keepDataChoice.Clear();
+        _droppedKeeps.Clear();
+        _releasedNames.Clear();
+        _savedOverrides.Clear();
+        _savedFilters.Clear();
+        _activeRunId = Guid.Empty;
+        _activeRunConnection = null;
+        lock (_runLogBuffer)
+        {
+            _runLogBuffer.Clear();
+        }
+
+        _persistedDecisions = null;
+        _persistFailureReported = false;
+        ClearKeepRows();
+        ClearSectionRows();
+        TableRows.Clear();
+        LogTableRows.Clear();
+        RefreshVisibleTables();
+        RefreshVisibleLogTables();
+        RefreshVisibleSections();
+        RefreshVisibleKeeps();
+        Warnings.Clear();
+        RunReport.Clear();
+        ExecutionLog.Clear();
+        HasStoredPlan = false;
+        HasOpenRun = false;
+        HasLiveRunElsewhere = false;
+        StopLiveRunWatch();
+        ClearRunState();
+        ConfirmExecute = false;
+        PlanHasSteps = false;
+        PlanWasBuilt = false;
+        IsContinuation = false;
+        HasUnsavedDecisions = false;
+        PlanMatchesDecisions = true;
+        DatabaseName = string.Empty;
+        _rememberedOptions = null;
+        EmptyLogTables = false;
+        EmptyProcessState = false;
+        CollectOrphans = false;
+        RowFilterOperator = CleanupRowFilterText.None;
+        RowFilterDate = null;
+        RowFilterMaxRows = string.Empty;
+        SelectedSettingsProfile = null;
+        SettingsProfiles.Clear();
+        if (!_leavingNothingBehind)
+        {
+            _ = RefreshSettingsProfilesAsync();
+        }
     }
 
     public void AddPickedRecords(IReadOnlyList<CleanupKeepEntry> picked)
@@ -2697,6 +3992,13 @@ public sealed partial class CleanupViewModel : ObservableObject
             _lastTracedStep = resume ? _lastTracedStep : 0;
             if (!resume)
             {
+                _activeRunId = Guid.Empty;
+                _activeRunConnection = null;
+                lock (_runLogBuffer)
+                {
+                    _runLogBuffer.Clear();
+                }
+
                 ExecutionLog.Clear();
                 if (SaveExecutionLogToFile)
                 {
@@ -2737,6 +4039,13 @@ public sealed partial class CleanupViewModel : ObservableObject
                 ClearRunState();
             }
 
+            if (result.RunId != Guid.Empty)
+            {
+                _activeRunId = result.RunId;
+                _activeRunConnection = connectionString;
+            }
+
+            await FlushRunLogAsync(true);
             HasOpenRun = result.Status is not ("done" or "dry-run" or "failed");
             ConfirmExecute = false;
 
@@ -2778,6 +4087,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
         finally
         {
+            await FlushRunLogAsync(true);
             IsBusy = false;
         }
     }
@@ -2786,6 +4096,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         var decisions = CurrentDecisions();
         await _decisions.SaveAsync(connectionString, decisions, cancellationToken);
+        _persistedDecisions = decisions;
+        _persistFailureReported = false;
         _savedSignature = Signature(decisions);
         RefreshDecisionState();
         string summary = $"{decisions.Tables.Count} table decision(s), {decisions.KeptRecords.Count} record(s) kept, {decisions.ReleasedRecords.Count} released, {decisions.Roots.Count} section(s) chosen as roots";
@@ -2801,40 +4113,75 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         var stored = await _decisions.LoadAsync(connectionString, cancellationToken);
-        foreach (var table in stored.Tables)
+        _applyingStoredState = true;
+        try
         {
-            _savedOverrides[table.Table] = table.Action;
-        }
+            foreach (var table in stored.Tables)
+            {
+                _savedOverrides[table.Table] = table.Action;
+                if (table.RowFilter is not null && table.RowFilter.IsSet)
+                {
+                    _savedFilters[table.Table] = table.RowFilter;
+                }
+            }
 
-        _manualKeeps.AddRange(stored.KeptRecords);
-        LoadRepointTargets(stored.KeptRecords);
-        ApplyStoredOptions(stored.Options);
-        foreach (var kept in stored.KeptRecords)
-        {
-            _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
-        }
+            _manualKeeps.AddRange(stored.KeptRecords);
+            LoadRepointTargets(stored.KeptRecords);
+            _rememberedOptions = stored.Options;
+            foreach (var kept in stored.KeptRecords)
+            {
+                _keepDataChoice[KeepKey(kept.Table, kept.Id)] = kept.KeepLinkedData;
+            }
 
-        foreach (var released in stored.ReleasedRecords)
-        {
-            _droppedKeeps.Add(released);
-        }
+            foreach (var released in stored.ReleasedRecords)
+            {
+                _droppedKeeps.Add(released);
+            }
 
-        foreach (var root in stored.Roots)
-        {
-            _keptBySection.Remove(root);
-        }
+            foreach (var root in stored.Roots)
+            {
+                _keptBySection.Remove(root);
+            }
 
-        _storedRoots = stored.Roots.ToList();
-        _savedSignature = Signature(stored);
-        if (stored.Tables.Count + stored.KeptRecords.Count + stored.ReleasedRecords.Count + stored.Roots.Count > 0)
-        {
-            Report($"decisions read from the database: {stored.Tables.Count} table(s), {stored.KeptRecords.Count} record(s) kept, {stored.ReleasedRecords.Count} released, {stored.Roots.Count} root(s)");
+            _storedRoots = stored.Roots.ToList();
+            _savedSignature = Signature(stored);
+            _persistedDecisions = stored;
+            if (stored.Tables.Count + stored.KeptRecords.Count + stored.ReleasedRecords.Count + stored.Roots.Count > 0)
+            {
+                int conditions = stored.Tables.Count(table => table.RowFilter is not null && table.RowFilter.IsSet);
+                Report($"decisions read from the database: {stored.Tables.Count} table(s), {conditions} of them with a row condition, {stored.KeptRecords.Count} record(s) kept, {stored.ReleasedRecords.Count} released, {stored.Roots.Count} root(s)");
+            }
         }
+        finally
+        {
+            _applyingStoredState = false;
+        }
+    }
+
+    private static DateTimeOffset AsDay(DateTime value)
+    {
+        return new DateTimeOffset(DateTime.SpecifyKind(value.Date, DateTimeKind.Unspecified), TimeSpan.Zero);
     }
 
     private static string? DescribeUnsupportedDatabase(string dbType, string connectionString)
     {
-        return CleanupDatabaseSupport.Describe(dbType, connectionString);
+        string? known = CleanupDatabaseSupport.Describe(dbType, connectionString);
+        if (known is not null)
+        {
+            return known;
+        }
+
+        try
+        {
+            _ = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(
+                CreatioHelper.Infrastructure.Services.Database.MsSqlConnectionStrings.Normalize(connectionString));
+        }
+        catch (Exception ex)
+        {
+            return "the db connection string of this site is not one MS SQL accepts, so the cleanup leaves it alone: " + ex.Message;
+        }
+
+        return null;
     }
 
     private static bool TryReadDecision(string? decision, out CleanupOverrideAction action)
@@ -2876,7 +4223,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         var overrides = new Dictionary<string, CleanupTableOverride>(StringComparer.OrdinalIgnoreCase);
         foreach (var pair in _savedOverrides)
         {
-            overrides[pair.Key] = new CleanupTableOverride(pair.Key, null, pair.Value);
+            overrides[pair.Key] = new CleanupTableOverride(pair.Key, null, pair.Value, FilterOf(pair.Key));
         }
 
         foreach (var row in TableRows)
@@ -2889,7 +4236,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             _savedOverrides[row.Table] = action;
-            overrides[row.Table] = new CleanupTableOverride(row.Table, null, action);
+            overrides[row.Table] = new CleanupTableOverride(row.Table, null, action, FilterOf(row.Table));
         }
 
         foreach (var row in SectionRows.Where(entry => entry.Keep))
@@ -2899,10 +4246,225 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         foreach (var table in _keptBySection)
         {
-            overrides[table] = new CleanupTableOverride(table, null, CleanupOverrideAction.Keep);
+            overrides[table] = new CleanupTableOverride(table, null, CleanupOverrideAction.Keep, FilterOf(table));
+        }
+
+        foreach (var pair in _savedFilters)
+        {
+            if (!overrides.ContainsKey(pair.Key))
+            {
+                overrides[pair.Key] = new CleanupTableOverride(pair.Key, null, CleanupOverrideAction.Auto, pair.Value);
+            }
         }
 
         return overrides;
+    }
+
+    private bool PlanAgreesWithDecisions(CleanupProfile profile)
+    {
+        var differing = new List<string>();
+        var tables = new HashSet<string>(_savedFilters.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in profile.Overrides)
+        {
+            if (pair.Value.RowFilter is not null && pair.Value.RowFilter.IsSet)
+            {
+                tables.Add(pair.Key);
+            }
+        }
+
+        foreach (var table in tables)
+        {
+            profile.Overrides.TryGetValue(table, out var planned);
+            if (!SameFilter(FilterOf(table), planned?.RowFilter))
+            {
+                differing.Add(table);
+            }
+        }
+
+        bool globalDiffers = !SameFilter(CleanupRowFilter.FromOptions(_rememberedOptions), profile.RowFilter);
+        string? elsewhere = WhatElseDiffers(profile);
+        if (differing.Count == 0 && !globalDiffers && elsewhere is null)
+        {
+            return true;
+        }
+
+        if (differing.Count == 0 && !globalDiffers)
+        {
+            Report("the plan kept in the database was built with other decisions: " + elsewhere + ". Build the plan again before running the cleanup");
+            return false;
+        }
+
+        string what = globalDiffers
+            ? "the condition set for every table"
+            : "the condition of " + string.Join(", ", differing.Take(5));
+        if (!globalDiffers && differing.Count > 5)
+        {
+            what += " and " + (differing.Count - 5).ToString(CultureInfo.InvariantCulture) + " more";
+        }
+
+        Report("the plan kept in the database was built without " + what + ": build the plan again before running the cleanup");
+        return false;
+    }
+
+    private string? WhatElseDiffers(CleanupProfile profile)
+    {
+        var wanted = CurrentDecisions();
+        var plannedActions = profile.Overrides.ToDictionary(
+            pair => pair.Key,
+            pair => pair.Value.Action,
+            StringComparer.OrdinalIgnoreCase);
+        var wantedActions = wanted.Tables.ToDictionary(
+            table => table.Table,
+            table => table.Action,
+            StringComparer.OrdinalIgnoreCase);
+        var tables = new SortedSet<string>(plannedActions.Keys, StringComparer.OrdinalIgnoreCase);
+        tables.UnionWith(wantedActions.Keys);
+        var differing = tables
+            .Where(table => ActionOf(plannedActions, table) != ActionOf(wantedActions, table))
+            .ToList();
+        if (differing.Count > 0)
+        {
+            return "the decision of " + string.Join(", ", differing.Take(5))
+                + (differing.Count > 5 ? $" and {differing.Count - 5:N0} more" : string.Empty);
+        }
+
+        if (!SameNames(profile.Roots, wanted.Roots))
+        {
+            return "the sections whose data goes";
+        }
+
+        if (!SameNames(profile.DeclaredLogTables ?? new List<string>(), wanted.LogTables ?? new List<string>()))
+        {
+            return "the journals declared by hand";
+        }
+
+        var plannedKeeps = new SortedSet<string>(
+            profile.KeepIds.SelectMany(pair => pair.Value.Select(id => pair.Key + "|" + id)),
+            StringComparer.OrdinalIgnoreCase);
+        var wantedKeeps = new SortedSet<string>(
+            wanted.KeptRecords.Select(entry => entry.Table + "|" + entry.Id),
+            StringComparer.OrdinalIgnoreCase);
+        if (!plannedKeeps.SetEquals(wantedKeeps))
+        {
+            return "the records kept";
+        }
+
+        var plannedWithoutData = new SortedSet<string>(
+            profile.KeepRecordDropDataIds.SelectMany(pair => pair.Value.Select(id => pair.Key + "|" + id)),
+            StringComparer.OrdinalIgnoreCase);
+        var wantedWithoutData = new SortedSet<string>(
+            wanted.KeptRecords.Where(entry => !entry.KeepLinkedData).Select(entry => entry.Table + "|" + entry.Id),
+            StringComparer.OrdinalIgnoreCase);
+        if (!plannedWithoutData.SetEquals(wantedWithoutData))
+        {
+            return "what happens to the data of the records kept";
+        }
+
+        var plannedTargets = new SortedSet<string>(
+            (profile.RepointTargets ?? new Dictionary<string, string>()).Select(pair => pair.Key + "|" + pair.Value),
+            StringComparer.OrdinalIgnoreCase);
+        var wantedTargets = new SortedSet<string>(
+            wanted.KeptRecords.Where(entry => entry.RepointTarget).Select(entry => entry.Table + "|" + entry.Id),
+            StringComparer.OrdinalIgnoreCase);
+        if (!plannedTargets.SetEquals(wantedTargets))
+        {
+            return "the records the references are moved to";
+        }
+
+        if (profile.EmptyLogTables != EmptyLogTables
+            || profile.EmptyStateTables != EmptyProcessState
+            || profile.CollectOrphans != CollectOrphans)
+        {
+            return "the switches of what the plan empties";
+        }
+
+        return null;
+    }
+
+    private static CleanupOverrideAction ActionOf(Dictionary<string, CleanupOverrideAction> actions, string table)
+    {
+        return actions.TryGetValue(table, out var action) ? action : CleanupOverrideAction.Auto;
+    }
+
+    private static bool SameNames(IReadOnlyList<string> left, IReadOnlyList<string> right)
+    {
+        var first = new SortedSet<string>(left, StringComparer.OrdinalIgnoreCase);
+        var second = new SortedSet<string>(right, StringComparer.OrdinalIgnoreCase);
+        return first.SetEquals(second);
+    }
+
+    private static bool HoldsRowFilter(IReadOnlyDictionary<string, string>? options)
+    {
+        return options is not null
+            && (options.ContainsKey(CleanupRowFilter.OperatorOption)
+                || options.ContainsKey(CleanupRowFilter.DateOption)
+                || options.ContainsKey(CleanupRowFilter.MaxRowsOption));
+    }
+
+    private static bool SameFilter(CleanupRowFilter? left, CleanupRowFilter? right)
+    {
+        var first = left is null || !left.IsSet ? null : left;
+        var second = right is null || !right.IsSet ? null : right;
+        if (first is null || second is null)
+        {
+            return first is null && second is null;
+        }
+
+        return first.DateOperator == second.DateOperator
+            && first.Date == second.Date
+            && first.MaxRows == second.MaxRows
+            && first.Unrestricted == second.Unrestricted;
+    }
+
+    private CleanupRowFilter? FilterOf(string table)
+    {
+        return _savedFilters.TryGetValue(table, out var found) ? found : null;
+    }
+
+    private void ApplyKeepRisks()
+    {
+        var risks = _plan?.KeepRisks;
+        if (risks is null || risks.Count == 0)
+        {
+            foreach (var row in TableRows)
+            {
+                row.KeepAtRisk = false;
+                row.KeepRiskNote = string.Empty;
+            }
+
+            foreach (var keep in KeepRows)
+            {
+                keep.KeepAtRisk = false;
+                keep.KeepRiskNote = string.Empty;
+            }
+
+            return;
+        }
+
+        var byTable = risks
+            .GroupBy(risk => risk.Table, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                group => group.Key,
+                group => string.Join("; ", group.Take(3).Select(risk => $"{risk.Column} -> {risk.ParentTable}")),
+                StringComparer.OrdinalIgnoreCase);
+
+        foreach (var row in TableRows)
+        {
+            bool risky = byTable.TryGetValue(row.Table, out var note);
+            row.KeepAtRisk = risky;
+            row.KeepRiskNote = risky
+                ? "a kept row of this table is deleted anyway when the record it must point at goes: " + note
+                : string.Empty;
+        }
+
+        foreach (var keep in KeepRows)
+        {
+            bool risky = byTable.TryGetValue(keep.Table, out var note);
+            keep.KeepAtRisk = risky;
+            keep.KeepRiskNote = risky
+                ? "this record is deleted anyway if the record it must point at goes: " + note
+                : string.Empty;
+        }
     }
 
     private CleanupProfile BuildProfile(IReadOnlyList<CleanupKeepEntry> keepEntries, IReadOnlyList<string> roots, Dictionary<string, CleanupTableOverride> overrides)
@@ -2935,7 +4497,9 @@ public sealed partial class CleanupViewModel : ObservableObject
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
-            _declaredLogs.ToList());
+            _declaredLogs.ToList(),
+            GlobalRowFilter,
+            _appliedProfileId == Guid.Empty ? null : _appliedProfileId);
     }
 }
 
@@ -2943,6 +4507,12 @@ public sealed partial class CleanupKeepRow : ObservableObject
 {
     [ObservableProperty]
     private bool _canRemove;
+
+    [ObservableProperty]
+    private bool _keepAtRisk;
+
+    [ObservableProperty]
+    private string _keepRiskNote = string.Empty;
 
     [ObservableProperty]
     private bool _isRepointTarget;
@@ -3014,6 +4584,86 @@ public sealed partial class CleanupTableRow : ObservableObject
     [ObservableProperty]
     private string _decision = "auto";
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSetDateCondition))]
+    private string _filterOperator = CleanupRowFilterText.None;
+
+    private string _lastFilterOperator = CleanupRowFilterText.None;
+
+    partial void OnFilterOperatorChanged(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            FilterOperator = _lastFilterOperator;
+            return;
+        }
+
+        _lastFilterOperator = value;
+    }
+
+    [ObservableProperty]
+    private DateTimeOffset? _filterDate;
+
+    [ObservableProperty]
+    private string _filterDateText = string.Empty;
+
+    private bool _syncingDate;
+
+    public string FilterDateCaption => FilterDate is null
+        ? "pick a date"
+        : FilterDate.Value.ToString("d", CultureInfo.CurrentCulture);
+
+    public DateTime? FilterDateValue
+    {
+        get => FilterDate?.DateTime;
+        set => FilterDate = value is null
+            ? null
+            : new DateTimeOffset(DateTime.SpecifyKind(value.Value.Date, DateTimeKind.Unspecified), TimeSpan.Zero);
+    }
+
+    partial void OnFilterDateChanged(DateTimeOffset? value)
+    {
+        OnPropertyChanged(nameof(FilterDateCaption));
+        OnPropertyChanged(nameof(FilterDateValue));
+        if (_syncingDate)
+        {
+            return;
+        }
+
+        _syncingDate = true;
+        FilterDateText = value is null ? string.Empty : value.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        _syncingDate = false;
+    }
+
+    partial void OnFilterDateTextChanged(string value)
+    {
+        if (_syncingDate)
+        {
+            return;
+        }
+
+        _syncingDate = true;
+        if (DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+        {
+            FilterDate = new DateTimeOffset(DateTime.SpecifyKind(parsed.Date, DateTimeKind.Unspecified), TimeSpan.Zero);
+        }
+        else if (string.IsNullOrWhiteSpace(value))
+        {
+            FilterDate = null;
+        }
+
+        _syncingDate = false;
+    }
+
+    [ObservableProperty]
+    private string _filterMaxRows = string.Empty;
+
+    [ObservableProperty]
+    private bool _keepAtRisk;
+
+    [ObservableProperty]
+    private string _keepRiskNote = string.Empty;
+
     private string _lastDecision = "auto";
 
     partial void OnDecisionChanged(string value)
@@ -3058,6 +4708,29 @@ public sealed partial class CleanupTableRow : ObservableObject
 
     public bool NeedsDecision => !Planned
         && (TableClass == "Unknown" || (IsSystemTable && Rows > 0 && TableClass is not ("Config" or "Platform")));
+
+    public bool HasCreatedOnColumn { get; init; }
+
+    public bool EmptiedWhole { get; init; }
+
+    public bool RowsDeleted { get; init; }
+
+    public bool CanSetDateCondition => HasCreatedOnColumn && RowsDeleted
+        && !string.Equals(FilterOperator, CleanupRowFilterText.None, StringComparison.Ordinal);
+
+    public bool CanSetRowLimit => EmptiedWhole;
+
+    public string DateConditionHint => !RowsDeleted
+        ? "The plan deletes no row of this table, so a condition has nothing to act on"
+        : HasCreatedOnColumn
+            ? "Rows the condition selects are deleted; the rest are held back and keep their place even when the record they belong to goes, as do rows with no CreatedOn value"
+            : "This table has no CreatedOn column, so a date condition cannot reach it";
+
+    public string RowLimitHint => !EmptiedWhole
+        ? "A limit only applies where the plan empties the table whole. Rows of this table go because the record they belong to goes, so there is no selection to limit"
+        : HasCreatedOnColumn
+            ? "Delete at most this many rows of this table, oldest first"
+            : "Delete at most this many rows of this table. This table has no CreatedOn column, so which rows go is decided by Id, not by age";
 }
 
 public sealed partial class CleanupSectionRow : ObservableObject

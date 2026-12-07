@@ -93,7 +93,7 @@ public class SyncthingEventsListener : IDisposable
                 }
                 var json = await response.Content.ReadAsStringAsync(cancellationToken);
 
-                var events = JsonSerializer.Deserialize<List<SyncthingEvent>>(json, JsonDefaults.CaseInsensitive);
+                var events = JsonSerializer.Deserialize(json, SyncthingJsonContext.Default.ListSyncthingEvent);
 
                 if (events is not { Count: > 0 }) continue;
                 foreach (var evt in events)
@@ -128,9 +128,9 @@ public class SyncthingEventsListener : IDisposable
             switch (evt.Type)
             {
                 case "StateChanged":
-                    var stateData = JsonSerializer.Deserialize<StateChangedEventData>(
+                    var stateData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.StateChangedEventData
                     );
                     if (stateData != null)
                     {
@@ -138,9 +138,9 @@ public class SyncthingEventsListener : IDisposable
                     }
                     break;
                 case "FolderCompletion":
-                    var completionData = JsonSerializer.Deserialize<FolderCompletionEventData>(
+                    var completionData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.FolderCompletionEventData
                     );
                     if (completionData != null)
                     {
@@ -148,9 +148,9 @@ public class SyncthingEventsListener : IDisposable
                     }
                     break;
                 case "ItemStarted":
-                    var itemStartedData = JsonSerializer.Deserialize<ItemStartedEventData>(
+                    var itemStartedData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.ItemStartedEventData
                     );
                     if (itemStartedData != null)
                     {
@@ -158,9 +158,9 @@ public class SyncthingEventsListener : IDisposable
                     }
                     break;
                 case "ItemFinished":
-                    var itemFinishedData = JsonSerializer.Deserialize<ItemFinishedEventData>(
+                    var itemFinishedData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.ItemFinishedEventData
                     );
                     if (itemFinishedData != null)
                     {
@@ -168,9 +168,9 @@ public class SyncthingEventsListener : IDisposable
                     }
                     break;
                 case "DeviceConnected":
-                    var deviceConnectedData = JsonSerializer.Deserialize<DeviceConnectedEventData>(
+                    var deviceConnectedData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.DeviceConnectedEventData
                     );
                     if (deviceConnectedData != null)
                     {
@@ -178,9 +178,9 @@ public class SyncthingEventsListener : IDisposable
                     }
                     break;
                 case "DeviceDisconnected":
-                    var deviceDisconnectedData = JsonSerializer.Deserialize<DeviceDisconnectedEventData>(
+                    var deviceDisconnectedData = JsonSerializer.Deserialize(
                         evt.Data.GetRawText(),
-                        JsonDefaults.CaseInsensitive
+                        SyncthingJsonContext.Default.DeviceDisconnectedEventData
                     );
                     if (deviceDisconnectedData != null)
                     {

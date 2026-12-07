@@ -290,63 +290,6 @@ public class SqliteSyncDatabase : ISyncDatabase
         return connection;
     }
 
-    private async Task ExecuteSchemaFileAsync(SqliteConnection connection, string fileName)
-    {
-        try
-        {
-            var assembly = Assembly.GetExecutingAssembly();
-            var resourceName = $"CreatioHelper.Infrastructure.Services.Sync.Database.Sql.{fileName}";
-
-            await using var stream = assembly.GetManifestResourceStream(resourceName);
-            if (stream == null)
-            {
-                // Try reading from file system
-                var filePath = Path.Combine(
-                    Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) ?? "",
-                    "Services", "Sync", "Database", "Sql", fileName);
-
-                if (File.Exists(filePath))
-                {
-                    var sql = await File.ReadAllTextAsync(filePath);
-                    await ExecuteSqlAsync(connection, sql);
-                    _logger.LogDebug("Applied schema file: {FileName}", fileName);
-                    return;
-                }
-
-                _logger.LogWarning("Schema file not found: {FileName}", fileName);
-                return;
-            }
-
-            using var reader = new StreamReader(stream);
-            var sqlContent = await reader.ReadToEndAsync();
-            await ExecuteSqlAsync(connection, sqlContent);
-            
-            _logger.LogDebug("Applied schema file: {FileName}", fileName);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Failed to execute schema file: {FileName}", fileName);
-            throw;
-        }
-    }
-
-    private async Task ExecuteSqlAsync(SqliteConnection connection, string sql)
-    {
-        // Split SQL into individual statements (simple implementation)
-        var statements = sql.Split(new[] { ";\r\n", ";\n" }, StringSplitOptions.RemoveEmptyEntries)
-            .Select(s => s.Trim())
-            .Where(s => !string.IsNullOrEmpty(s) && !s.StartsWith("--"));
-
-        foreach (var statement in statements)
-        {
-            if (string.IsNullOrWhiteSpace(statement)) continue;
-
-            using var command = connection.CreateCommand();
-            command.CommandText = statement + ";";
-            await command.ExecuteNonQueryAsync();
-        }
-    }
-
     private async Task RunMigrationsAsync()
     {
         _logger.LogDebug("Checking for pending migrations...");

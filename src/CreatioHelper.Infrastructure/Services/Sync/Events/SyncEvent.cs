@@ -1,7 +1,5 @@
 using System.Collections.Concurrent;
-using System.Text.Json;
 using System.Text.Json.Serialization;
-using CreatioHelper.Domain.Serialization;
 
 namespace CreatioHelper.Infrastructure.Services.Sync.Events;
 
@@ -119,13 +117,6 @@ public class SyncEvent
     /// </summary>
     public ConcurrentDictionary<string, object?> Data { get; set; } = new();
 
-    /// <summary>
-    /// Serializes the event to JSON.
-    /// </summary>
-    public string ToJson()
-    {
-        return JsonSerializer.Serialize(this, JsonDefaults.CamelCaseIgnoreNull);
-    }
 }
 
 /// <summary>

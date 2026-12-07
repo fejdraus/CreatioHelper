@@ -1,9 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Management;
 using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -12,6 +11,8 @@ using CreatioHelper.Application.Operations;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Shared.Interfaces;
 using CreatioHelper.ViewModels;
+
+using CreatioHelper.Infrastructure.Services.Windows;
 
 namespace CreatioHelper.Services;
 
@@ -182,11 +183,21 @@ public partial class OperationsService : ObservableObject, IOperationsService
                 }
             }
 
+            var commandLines = ProcessCommandLines.ReadFor("dotnet", out var unreadable);
+            if (unreadable.Count > 0)
+            {
+                _output.WriteLine($"[WARN] The command line of {unreadable.Count} dotnet process(es) could not be read, so they are left running.");
+            }
+
             foreach (var process in Process.GetProcessesByName("dotnet"))
             {
                 try
                 {
-                    string cmd = GetCommandLine(process);
+                    if (!commandLines.TryGetValue(process.Id, out var cmd))
+                    {
+                        continue;
+                    }
+
                     if (cmd.Contains("Terrasoft.Tools.WorkspaceConsole.dll", StringComparison.OrdinalIgnoreCase))
                     {
                         process.Kill();
@@ -234,35 +245,6 @@ public partial class OperationsService : ObservableObject, IOperationsService
         return _orchestrator.RestartAllIisAsync(servers, callbacks);
     }
 
-    private static string GetCommandLine(Process process)
-    {
-        try
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                using var searcher = new ManagementObjectSearcher($"SELECT CommandLine FROM Win32_Process WHERE ProcessId = {process.Id}");
-                using var results = searcher.Get();
-                foreach (var o in results)
-                {
-                    var obj = (ManagementObject)o;
-                    return obj["CommandLine"]?.ToString() ?? string.Empty;
-                }
-            }
-            else
-            {
-                string path = $"/proc/{process.Id}/cmdline";
-                if (File.Exists(path))
-                {
-                    return File.ReadAllText(path).Replace('\0', ' ');
-                }
-            }
-        }
-        catch
-        {
-        }
-
-        return string.Empty;
-    }
 
     private sealed class DesktopUiCallbacks : IDeploymentUiCallbacks
     {

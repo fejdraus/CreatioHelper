@@ -447,7 +447,7 @@ public static class SyncServiceExtensions
         {
             var logger = provider.GetRequiredService<ILogger<FsyncController>>();
             var config = provider.GetService<IConfiguration>();
-            var fsyncEnabled = config?.GetValue<bool>("Sync:FsyncEnabled") ?? true;
+            var fsyncEnabled = !bool.TryParse(config?["Sync:FsyncEnabled"], out var fsyncSetting) || fsyncSetting;
             return new FsyncController(logger, fsyncEnabled);
         });
 
@@ -455,7 +455,7 @@ public static class SyncServiceExtensions
         {
             var logger = provider.GetRequiredService<ILogger<CopyRangeOptimizer>>();
             var config = provider.GetService<IConfiguration>();
-            var methodStr = config?.GetValue<string>("Sync:CopyRangeMethod") ?? "Auto";
+            var methodStr = config?["Sync:CopyRangeMethod"] ?? "Auto";
             var method = Enum.TryParse<CopyRangeMethod>(methodStr, true, out var m) ? m : CopyRangeMethod.Auto;
             return new CopyRangeOptimizer(logger, method);
         });
@@ -465,7 +465,7 @@ public static class SyncServiceExtensions
         {
             var logger = provider.GetRequiredService<ILogger<ApiTokenAuthService>>();
             var config = provider.GetService<IConfiguration>();
-            var storagePath = config?.GetValue<string>("Security:TokenStoragePath");
+            var storagePath = config?["Security:TokenStoragePath"];
             return new ApiTokenAuthService(logger, storagePath);
         });
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
@@ -10,9 +11,8 @@ using CreatioHelper.Domain.Entities.Cleanup;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
-public sealed class CleanupKeepStore : ICleanupKeepStore
+public sealed partial class CleanupKeepStore : ICleanupKeepStore
 {
-    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true };
 
     public async Task SaveAsync(string path, IReadOnlyList<CleanupKeepEntry> entries, CancellationToken cancellationToken)
     {
@@ -28,13 +28,13 @@ public sealed class CleanupKeepStore : ICleanupKeepStore
                     x.All(e => e.KeepLinkedData),
                     x.Any(e => e.RepointTarget))).ToList(),
                 StringComparer.OrdinalIgnoreCase);
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(payload, Options), cancellationToken);
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(payload, KeepJson.Default.DictionaryStringListKeepRecord), cancellationToken);
     }
 
     public async Task<IReadOnlyList<CleanupKeepEntry>> LoadAsync(string path, CancellationToken cancellationToken)
     {
         var text = await File.ReadAllTextAsync(path, cancellationToken);
-        var payload = JsonSerializer.Deserialize<Dictionary<string, List<KeepRecord>>>(text, Options);
+        var payload = JsonSerializer.Deserialize(text, KeepJson.Default.DictionaryStringListKeepRecord);
         var result = new List<CleanupKeepEntry>();
         if (payload is null)
         {
@@ -49,6 +49,12 @@ public sealed class CleanupKeepStore : ICleanupKeepStore
             }
         }
         return result;
+    }
+
+    [JsonSourceGenerationOptions(WriteIndented = true)]
+    [JsonSerializable(typeof(Dictionary<string, List<KeepRecord>>))]
+    private sealed partial class KeepJson : JsonSerializerContext
+    {
     }
 
     private sealed record KeepRecord(Guid Id, string? Name, string? Reason, bool Keep, bool KeepLinkedData = true, bool RepointTarget = false);

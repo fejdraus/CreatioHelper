@@ -39,11 +39,11 @@
                                     Command="{Binding $parent[Window].((vm:KeepPickerViewModel)DataContext).SearchCommand}"
                                     IsEnabled="{Binding !IsLoading}"/>
                         </StackPanel>
-                        <DataGrid Grid.Row="2" ItemsSource="{Binding Records}" AutoGenerateColumns="False"
+                        <DataGrid Grid.Row="2" Loaded="Records_Loaded" ItemsSource="{Binding Records}" AutoGenerateColumns="False"
                                   IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True"
                                   LoadingRow="Records_LoadingRow">
                             <DataGrid.Columns>
-                                <DataGridTemplateColumn Header="Keep" Width="80" SortMemberPath="Keep">
+                                <DataGridTemplateColumn Header="Keep" Width="80" SortMemberPath="IsPicked">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate x:DataType="vm:KeepPickerRow">
                                             <CheckBox IsChecked="{Binding IsPicked, Mode=TwoWay}"
@@ -60,7 +60,7 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Record" Binding="{Binding Name}" IsReadOnly="True" Width="*"/>
+                                <DataGridTextColumn Header="Record" Binding="{Binding Name}" SortMemberPath="Name" IsReadOnly="True" Width="*"/>
                             </DataGrid.Columns>
                         </DataGrid>
                         <TextBlock Grid.Row="3" Margin="0,6,0,0" Opacity="0.7" FontSize="12"

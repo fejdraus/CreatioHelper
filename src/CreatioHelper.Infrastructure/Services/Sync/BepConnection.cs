@@ -449,7 +449,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
         }
 
         // Serialize message
-        var json = JsonSerializer.Serialize(message);
+        var json = JsonSerializer.Serialize(message, BepJsonContext.Default.GetTypeInfo(typeof(T))!);
         var messageData = Encoding.UTF8.GetBytes(json);
 
         // Check if compression should be used
@@ -480,7 +480,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
             Compression = compression
         };
 
-        var headerJson = JsonSerializer.Serialize(header);
+        var headerJson = JsonSerializer.Serialize(header, BepJsonContext.Default.BepHeader);
         var headerData = Encoding.UTF8.GetBytes(headerJson);
 
         // Write header length (2 bytes, big endian)
@@ -788,7 +788,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                 bytesReceivedThisMessage += headerLength;
 
                 var headerJson = Encoding.UTF8.GetString(headerData);
-                var header = JsonSerializer.Deserialize<BepHeader>(headerJson);
+                var header = JsonSerializer.Deserialize(headerJson, BepJsonContext.Default.BepHeader);
                 if (header == null)
                 {
                     _logger.LogError("Failed to deserialize header from device {DeviceId}", _deviceId);
@@ -880,7 +880,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
             switch (messageType)
             {
                 case BepMessageType.Hello:
-                    var hello = JsonSerializer.Deserialize<BepHello>(json);
+                    var hello = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepHello);
 
                     // Update device ID from Hello message (when TLS is disabled for testing)
                     if (!string.IsNullOrEmpty(hello?.DeviceId) && _deviceId == "unknown-device")
@@ -898,13 +898,13 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.ClusterConfig:
-                    var config = JsonSerializer.Deserialize<BepClusterConfig>(json);
+                    var config = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepClusterConfig);
                     _logger.LogDebug("Received BEP ClusterConfig (JSON) from device {DeviceId} with {FolderCount} folders",
                         _deviceId, config?.Folders.Count ?? 0);
                     break;
 
                 case BepMessageType.Index:
-                    var index = JsonSerializer.Deserialize<BepIndex>(json);
+                    var index = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepIndex);
                     _logger.LogDebug("Received BEP Index (JSON) from device {DeviceId} for folder {FolderId} with {FileCount} files",
                         _deviceId, index?.Folder, index?.Files.Count ?? 0);
                     if (index != null)
@@ -912,7 +912,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.IndexUpdate:
-                    var indexUpdate = JsonSerializer.Deserialize<BepIndexUpdate>(json);
+                    var indexUpdate = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepIndexUpdate);
                     _logger.LogDebug("Received BEP IndexUpdate (JSON) from device {DeviceId} for folder {FolderId} with {FileCount} files",
                         _deviceId, indexUpdate?.Folder, indexUpdate?.Files.Count ?? 0);
                     if (indexUpdate != null)
@@ -920,7 +920,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.Request:
-                    var request = JsonSerializer.Deserialize<BepRequest>(json);
+                    var request = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepRequest);
                     _logger.LogDebug("Received block request (JSON) {RequestId} from device {DeviceId} for {FileName}",
                         request?.Id, _deviceId, request?.Name);
                     if (request != null)
@@ -934,7 +934,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.Response:
-                    var response = JsonSerializer.Deserialize<BepResponse>(json);
+                    var response = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepResponse);
                     _logger.LogDebug("Received block response (JSON) {ResponseId} from device {DeviceId} - data size: {DataSize}",
                         response?.Id, _deviceId, response?.Data?.Length ?? 0);
 
@@ -954,7 +954,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.DownloadProgress:
-                    var progress = JsonSerializer.Deserialize<BepDownloadProgress>(json);
+                    var progress = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepDownloadProgress);
                     _logger.LogDebug("Received BEP download progress (JSON) from device {DeviceId} for folder {FolderId}",
                         _deviceId, progress?.Folder);
                     if (progress != null)
@@ -967,7 +967,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.Close:
-                    var close = JsonSerializer.Deserialize<BepClose>(json);
+                    var close = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepClose);
                     _logger.LogInformation("Received BEP close (JSON) from device {DeviceId}: {Reason}",
                         _deviceId, close?.Reason);
                     await DisconnectAsync();
@@ -975,7 +975,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
 
                 // CreatioHelper P2P Upgrade Extensions
                 case BepMessageType.AgentUpdateRequest:
-                    var updateRequest = JsonSerializer.Deserialize<BepAgentUpdateRequest>(json);
+                    var updateRequest = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepAgentUpdateRequest);
                     if (updateRequest != null)
                     {
                         _logger.LogInformation("Received agent update request (JSON) from device {DeviceId}: v{FromVersion} -> v{ToVersion}",
@@ -989,7 +989,7 @@ public class BepConnection : IDisposable, IConnectionLifecycle
                     break;
 
                 case BepMessageType.AgentUpdateResponse:
-                    var updateResponse = JsonSerializer.Deserialize<BepAgentUpdateResponse>(json);
+                    var updateResponse = JsonSerializer.Deserialize(json, BepJsonContext.Default.BepAgentUpdateResponse);
                     if (updateResponse != null)
                     {
                         _logger.LogDebug("Received agent update response (JSON) from device {DeviceId}: chunk {Chunk}/{Total}",

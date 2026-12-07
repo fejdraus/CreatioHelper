@@ -13,9 +13,15 @@ public sealed record CleanupSettingsProfile(
     IReadOnlyList<string> DeclaredLogTables,
     IReadOnlyList<CleanupSettingsTableDecision> TableDecisions,
     IReadOnlyList<CleanupSettingsKeepRecord> KeptRecords,
-    IReadOnlyList<CleanupSettingsRecordRef> ReleasedRecords);
+    IReadOnlyList<CleanupSettingsRecordRef> ReleasedRecords,
+    Guid Id = default);
 
-public sealed record CleanupSettingsTableDecision(string Table, string Decision);
+public sealed record CleanupSettingsTableDecision(
+    string Table,
+    string Decision,
+    string DateCondition = "",
+    string Date = "",
+    long MaxRows = 0);
 
 public sealed record CleanupSettingsKeepRecord(string Table, string Record, string Decision, bool IsRepointTarget);
 

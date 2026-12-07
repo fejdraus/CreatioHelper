@@ -1,12 +1,15 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using CreatioHelper.Application.Interfaces;
+using CreatioHelper.Infrastructure.Services.Sync;
 using CreatioHelper.Domain.Entities.Events;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 
 namespace CreatioHelper.Infrastructure.Services.Sync.Database;
 
-public class SqliteSyncEventStore : ISyncEventStore
+public partial class SqliteSyncEventStore : ISyncEventStore
 {
     private readonly ILogger<SqliteSyncEventStore> _logger;
     private readonly string _connectionString;
@@ -102,22 +105,40 @@ public class SqliteSyncEventStore : ISyncEventStore
     {
         try
         {
-            return JsonSerializer.Serialize(new PersistedEvent
-            {
-                Message = syncEvent.Message,
-                Priority = syncEvent.Priority.ToString(),
-                Data = syncEvent.Data
-            });
+            return Write(syncEvent, syncEvent.Data);
         }
         catch (Exception ex) when (ex is NotSupportedException or JsonException)
         {
-            // An unserializable payload must not cost us the event itself
             _logger.LogDebug(ex, "Event payload of type {Type} could not be serialized", syncEvent.Type);
-            return JsonSerializer.Serialize(new PersistedEvent
-            {
-                Message = syncEvent.Message,
-                Priority = syncEvent.Priority.ToString()
-            });
+            return Write(syncEvent, null);
+        }
+    }
+
+    private static string Write(SyncEvent syncEvent, object? data)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            WriteNullableString(writer, "Message", syncEvent.Message);
+            WriteNullableString(writer, "Priority", syncEvent.Priority.ToString());
+            writer.WritePropertyName("Data");
+            JsonValueWriter.Write(writer, data);
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteNullableString(Utf8JsonWriter writer, string name, string? value)
+    {
+        if (value == null)
+        {
+            writer.WriteNull(name);
+        }
+        else
+        {
+            writer.WriteString(name, value);
         }
     }
 
@@ -132,16 +153,23 @@ public class SqliteSyncEventStore : ISyncEventStore
 
         try
         {
-            var persisted = JsonSerializer.Deserialize<PersistedEvent>(json);
-            if (persisted != null)
-            {
-                syncEvent.Message = persisted.Message;
-                syncEvent.Data = persisted.Data;
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
 
-                if (Enum.TryParse<EventPriority>(persisted.Priority, out var priority))
-                {
-                    syncEvent.Priority = priority;
-                }
+            if (root.TryGetProperty("Message", out var message) && message.ValueKind == JsonValueKind.String)
+            {
+                syncEvent.Message = message.GetString() ?? string.Empty;
+            }
+
+            if (root.TryGetProperty("Data", out var data) && data.ValueKind != JsonValueKind.Null)
+            {
+                syncEvent.Data = data.Clone();
+            }
+
+            if (root.TryGetProperty("Priority", out var priorityText)
+                && Enum.TryParse<EventPriority>(priorityText.GetString(), out var priority))
+            {
+                syncEvent.Priority = priority;
             }
         }
         catch (JsonException)
@@ -149,12 +177,5 @@ public class SqliteSyncEventStore : ISyncEventStore
         }
 
         return syncEvent;
-    }
-
-    private class PersistedEvent
-    {
-        public string? Message { get; set; }
-        public string? Priority { get; set; }
-        public object? Data { get; set; }
     }
 }

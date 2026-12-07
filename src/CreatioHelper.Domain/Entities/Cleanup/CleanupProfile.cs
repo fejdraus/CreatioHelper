@@ -15,4 +15,6 @@ public sealed record CleanupProfile(
     double ReloadMaxSurvivorShare,
     long UnusedBlobMinBytes,
     IReadOnlyDictionary<string, string>? RepointTargets = null,
-    IReadOnlyList<string>? DeclaredLogTables = null);
+    IReadOnlyList<string>? DeclaredLogTables = null,
+    CleanupRowFilter? RowFilter = null,
+    Guid? SettingsProfileId = null);

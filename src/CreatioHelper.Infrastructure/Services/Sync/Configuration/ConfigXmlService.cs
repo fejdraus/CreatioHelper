@@ -1,8 +1,9 @@
 using System.Text;
 using System.Xml;
-using System.Xml.Serialization;
+using System.Xml.Linq;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities;
+using CreatioHelper.Domain.Serialization;
 using Microsoft.Extensions.Logging;
 
 namespace CreatioHelper.Infrastructure.Services.Sync.Configuration;
@@ -15,7 +16,6 @@ public class ConfigXmlService : IConfigXmlService
     private readonly ILogger<ConfigXmlService> _logger;
     private readonly string _configDirectory;
     private readonly string _configPath;
-    private readonly XmlSerializer _serializer;
     private readonly object _lock = new();
 
     public string ConfigPath => _configPath;
@@ -25,7 +25,6 @@ public class ConfigXmlService : IConfigXmlService
         _logger = logger;
         _configDirectory = configDirectory ?? GetDefaultConfigDirectory();
         _configPath = Path.Combine(_configDirectory, "config.xml");
-        _serializer = new XmlSerializer(typeof(ConfigXml));
 
         // Ensure config directory exists
         Directory.CreateDirectory(_configDirectory);
@@ -53,13 +52,13 @@ public class ConfigXmlService : IConfigXmlService
                 xml = File.ReadAllText(_configPath, Encoding.UTF8);
             }
 
-            using var reader = new StringReader(xml);
-            var config = (ConfigXml?)_serializer.Deserialize(reader);
-
-            if (config == null)
+            var document = XDocument.Parse(xml);
+            if (document.Root == null)
             {
                 throw new InvalidOperationException("Failed to deserialize configuration");
             }
+
+            var config = ConfigXmlMapper.Read(document.Root);
 
             var removedDuplicates = RemoveDuplicateEntries(config);
 
@@ -155,9 +154,8 @@ public class ConfigXmlService : IConfigXmlService
             using var stringWriter = new StringWriter();
             using (var xmlWriter = XmlWriter.Create(stringWriter, settings))
             {
-                var namespaces = new XmlSerializerNamespaces();
-                namespaces.Add("", ""); // Remove default namespaces
-                _serializer.Serialize(xmlWriter, config, namespaces);
+                var document = new XDocument(ConfigXmlMapper.Write(config));
+                document.Save(xmlWriter);
             }
 
             var xml = stringWriter.ToString();

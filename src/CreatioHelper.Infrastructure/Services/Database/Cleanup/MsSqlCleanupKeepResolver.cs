@@ -50,11 +50,7 @@ public sealed class MsSqlCleanupKeepResolver : ICleanupKeepResolver
             return Array.Empty<CleanupKeepEntry>();
         }
 
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
+        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
         await using var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);
@@ -131,11 +127,7 @@ ORDER BY CASE
         IReadOnlyList<CleanupTableClassification> classes,
         CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
+        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
         var result = new List<CleanupKeepEntry>();
         await using var connection = new SqlConnection(builder.ConnectionString);

@@ -361,18 +361,16 @@ public class StatisticsCollector : BackgroundService, IStatisticsCollector
     
     public async Task<string> ExportStatisticsAsync(DateTime? since = null, CancellationToken cancellationToken = default)
     {
-        var export = new
-        {
-            ExportedAt = DateTime.UtcNow,
-            Since = since,
-            SystemStatistics = await GetSystemStatisticsAsync(cancellationToken),
-            PerformanceStatistics = await GetPerformanceStatisticsAsync(cancellationToken),
-            DeviceStatistics = await GetAllDeviceStatisticsAsync(cancellationToken),
-            FolderStatistics = await GetAllFolderStatisticsAsync(cancellationToken),
-            UploadStatistics = await GetUploadStatisticsAsync(cancellationToken)
-        };
+        var export = new StatisticsExport(
+            DateTime.UtcNow,
+            since,
+            await GetSystemStatisticsAsync(cancellationToken),
+            await GetPerformanceStatisticsAsync(cancellationToken),
+            await GetAllDeviceStatisticsAsync(cancellationToken),
+            await GetAllFolderStatisticsAsync(cancellationToken),
+            await GetUploadStatisticsAsync(cancellationToken));
 
-        return JsonSerializer.Serialize(export, JsonDefaults.CamelCaseIndented);
+        return JsonSerializer.Serialize(export, StatisticsJson.Default.StatisticsExport);
     }
 
     public Task RecordUploadAsync(UploadRecordInfo uploadInfo, CancellationToken cancellationToken = default)

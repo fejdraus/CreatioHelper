@@ -5,7 +5,7 @@ namespace CreatioHelper.Contracts.Requests;
 public class RegisterSiteRequest
 {
     [Required]
-    [MaxLength(100)]
+    [StringLength(100)]
     public string DisplayName { get; set; } = "";
 
     [Required]
@@ -13,10 +13,10 @@ public class RegisterSiteRequest
     public string Type { get; set; } = "";
 
     [Required]
-    [MaxLength(100)]
+    [StringLength(100)]
     public string ServiceName { get; set; } = "";
 
-    [MaxLength(100)]
+    [StringLength(100)]
     public string? AppPool { get; set; }
 
     public List<string>? FolderIds { get; set; }

@@ -226,7 +226,7 @@ public class UpgradeService : IUpgradeService, IDisposable
             var currentVersion = GetCurrentVersion();
 
             _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("CreatioHelper");
-            var releases = await _httpClient.GetFromJsonAsync<List<ReleaseInfo>>(_options.ReleaseUrl, ct);
+            var releases = await _httpClient.GetFromJsonAsync(_options.ReleaseUrl, ReleaseJson.Default.ListReleaseInfo, ct);
 
             if (releases == null || releases.Count == 0)
             {

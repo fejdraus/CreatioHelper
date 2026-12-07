@@ -23,7 +23,7 @@ public class FileMetadata
     public int? BlockSize { get; set; }
     public byte[]? BlocklistHash { get; set; }
     public string? SymlinkTarget { get; set; }
-    public Dictionary<string, object> PlatformData { get; set; } = new();
+    public Dictionary<string, string> PlatformData { get; set; } = new();
     public byte[]? Hash { get; set; }
     public List<string> BlockHashes { get; set; } = new();
     public string ModifiedBy { get; set; } = string.Empty;

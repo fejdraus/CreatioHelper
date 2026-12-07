@@ -36,7 +36,6 @@ public sealed class CleanupClassifier : ICleanupClassifier
     private static readonly Regex DateSuffixPattern = new("_[0-9]{6,8}$|_[0-9]{4}_[0-9]{2}_[0-9]{2}$", RegexOptions.Compiled);
     private static readonly Regex RightsPattern = new("^Sys.*Right$", RegexOptions.Compiled);
     private static readonly Regex ChangeLogPattern = new("^Sys(?<entity>.+)Log$", RegexOptions.Compiled);
-    private const string ProcessLogTable = "SysProcessLog";
     private static readonly string[] ProcessStateTables = { "SysProcessLog", "SysProcessData" };
     private static readonly string[] ProcessStateColumns = { "SysProcessId", "SysProcessDataId" };
     private const string ImageTable = "SysImage";

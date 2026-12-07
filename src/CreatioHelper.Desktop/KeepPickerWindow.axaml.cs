@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
+using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using CreatioHelper.Domain.Entities.Cleanup;
@@ -17,6 +18,17 @@ public partial class KeepPickerWindow : Window
     {
         InitializeComponent();
         DataContext = viewModel;
+    }
+
+    private void Records_Loaded(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not DataGrid grid)
+        {
+            return;
+        }
+
+        GridSorting.Use<KeepPickerRow>(grid, KeepPickerRow.Order,
+            order => (DataContext as KeepPickerViewModel)?.OrderBy(order));
     }
 
     private void Records_LoadingRow(object? sender, DataGridRowEventArgs e)

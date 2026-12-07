@@ -205,7 +205,7 @@ public class SyncthingGlobalDiscovery : IDisposable
             Addresses = SanitizeRelayAddresses(addresses)
         };
 
-        var json = JsonSerializer.Serialize(announcement);
+        var json = JsonSerializer.Serialize(announcement, GlobalAnnouncementJson.Default.SyncthingGlobalAnnouncement);
         _logger.LogDebug("Global Discovery announcement: {Json}", json);
 
         foreach (var server in _servers.Where(s => !s.Options.NoAnnounce))
@@ -390,7 +390,7 @@ public class SyncthingGlobalDiscovery : IDisposable
         }
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken);
-        var announcement = JsonSerializer.Deserialize<SyncthingGlobalAnnouncement>(json);
+        var announcement = JsonSerializer.Deserialize(json, GlobalAnnouncementJson.Default.SyncthingGlobalAnnouncement);
 
         return new GlobalDiscoveryLookupResult(
             announcement?.Addresses ?? new List<string>(),

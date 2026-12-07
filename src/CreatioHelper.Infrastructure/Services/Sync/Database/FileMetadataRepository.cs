@@ -4,13 +4,14 @@ using CreatioHelper.Domain.Enums;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace CreatioHelper.Infrastructure.Services.Sync.Database;
 
 /// <summary>
 /// SQLite implementation of file metadata repository - similar to Syncthing's FileInfoTruncated storage
 /// </summary>
-public class FileMetadataRepository : IFileMetadataRepository
+public partial class FileMetadataRepository : IFileMetadataRepository
 {
     private readonly Func<SqliteConnection> _getConnection;
     private readonly ILogger _logger;
@@ -277,7 +278,7 @@ public class FileMetadataRepository : IFileMetadataRepository
         var blockHashesJson = reader.IsDBNull(blockHashesOrdinal) ? null : reader.GetString(blockHashesOrdinal);
         if (!string.IsNullOrEmpty(blockHashesJson))
         {
-            metadata.BlockHashes = JsonSerializer.Deserialize<List<string>>(blockHashesJson) ?? new List<string>();
+            metadata.BlockHashes = JsonSerializer.Deserialize(blockHashesJson, MetadataJson.Default.ListString) ?? new List<string>();
         }
 
         // Deserialize platform data
@@ -285,7 +286,7 @@ public class FileMetadataRepository : IFileMetadataRepository
         var platformDataJson = reader.IsDBNull(platformDataOrdinal) ? null : reader.GetString(platformDataOrdinal);
         if (!string.IsNullOrEmpty(platformDataJson))
         {
-            metadata.PlatformData = JsonSerializer.Deserialize<Dictionary<string, object>>(platformDataJson) ?? new Dictionary<string, object>();
+            metadata.PlatformData = JsonSerializer.Deserialize(platformDataJson, MetadataJson.Default.DictionaryStringString) ?? new Dictionary<string, string>();
         }
 
         return metadata;
@@ -316,7 +317,7 @@ public class FileMetadataRepository : IFileMetadataRepository
 
         command.Parameters.Add(new SqliteParameter("@sequence", metadata.Sequence));
         command.Parameters.Add(new SqliteParameter("@versionVector", metadata.VersionVector.ToString()));
-        command.Parameters.Add(new SqliteParameter("@blockHashes", JsonSerializer.Serialize(metadata.BlockHashes ?? new List<string>())));
+        command.Parameters.Add(new SqliteParameter("@blockHashes", JsonSerializer.Serialize(metadata.BlockHashes ?? new List<string>(), MetadataJson.Default.ListString)));
         command.Parameters.Add(new SqliteParameter("@blockSize", metadata.BlockSize ?? 0));
 
         var hashParam = new SqliteParameter("@hash", SqliteType.Text);
@@ -328,7 +329,7 @@ public class FileMetadataRepository : IFileMetadataRepository
         command.Parameters.Add(new SqliteParameter("@localFlags", (int)metadata.LocalFlags));
 
         var platformParam = new SqliteParameter("@platformData", SqliteType.Text);
-        platformParam.Value = (object?)JsonSerializer.Serialize(metadata.PlatformData ?? new Dictionary<string, object>()) ?? DBNull.Value;
+        platformParam.Value = (object?)JsonSerializer.Serialize(metadata.PlatformData ?? new Dictionary<string, string>(), MetadataJson.Default.DictionaryStringString) ?? DBNull.Value;
         command.Parameters.Add(platformParam);
 
         command.Parameters.Add(new SqliteParameter("@updatedAt", metadata.UpdatedAt == default ? DateTime.UtcNow.ToString("O") : metadata.UpdatedAt.ToString("O")));

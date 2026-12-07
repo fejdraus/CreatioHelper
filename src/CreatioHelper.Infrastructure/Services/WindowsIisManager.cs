@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text.Json;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Common;
@@ -13,7 +14,7 @@ public class WindowsIisManager : IIisManager
 {
     private readonly ILogger<WindowsIisManager> _logger;
     private readonly IMetricsService _metrics;
-    private static readonly JsonSerializerOptions JsonOptions = JsonDefaults.CaseInsensitive;
+    private readonly ConcurrentDictionary<string, string?> _managementFailure = new(StringComparer.OrdinalIgnoreCase);
     public WindowsIisManager(ILogger<WindowsIisManager> logger, IMetricsService metrics)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -33,7 +34,13 @@ public class WindowsIisManager : IIisManager
         {
             try
             {
-                if (!await AppPoolExistsAsync(serverName, poolName, cancellationToken))
+                var poolExists = await AppPoolExistsAsync(serverName, poolName, cancellationToken);
+                if (poolExists is null)
+                {
+                    return Result.Failure(await DescribeQueryFailureAsync(serverName, cancellationToken));
+                }
+
+                if (poolExists == false)
                 {
                     return Result.Failure($"Application pool '{poolName}' does not exist on server {serverName}.");
                 }
@@ -76,7 +83,13 @@ public class WindowsIisManager : IIisManager
         {
             try
             {
-                if (!await AppPoolExistsAsync(serverName, poolName, cancellationToken))
+                var poolExists = await AppPoolExistsAsync(serverName, poolName, cancellationToken);
+                if (poolExists is null)
+                {
+                    return Result.Failure(await DescribeQueryFailureAsync(serverName, cancellationToken));
+                }
+
+                if (poolExists == false)
                 {
                     return Result.Failure($"Application pool '{poolName}' does not exist on server {serverName}.");
                 }
@@ -134,7 +147,13 @@ public class WindowsIisManager : IIisManager
         {
             try
             {
-                if (!await WebsiteExistsAsync(serverName, siteName, cancellationToken))
+                var siteExists = await WebsiteExistsAsync(serverName, siteName, cancellationToken);
+                if (siteExists is null)
+                {
+                    return Result.Failure(await DescribeQueryFailureAsync(serverName, cancellationToken));
+                }
+
+                if (siteExists == false)
                 {
                     return Result.Failure($"Website '{siteName}' does not exist on server {serverName}.");
                 }
@@ -177,7 +196,13 @@ public class WindowsIisManager : IIisManager
         {
             try
             {
-                if (!await WebsiteExistsAsync(serverName, siteName, cancellationToken))
+                var siteExists = await WebsiteExistsAsync(serverName, siteName, cancellationToken);
+                if (siteExists is null)
+                {
+                    return Result.Failure(await DescribeQueryFailureAsync(serverName, cancellationToken));
+                }
+
+                if (siteExists == false)
                 {
                     return Result.Failure($"Website '{siteName}' does not exist on server {serverName}.");
                 }
@@ -292,7 +317,7 @@ public class WindowsIisManager : IIisManager
             if (!string.IsNullOrWhiteSpace(result))
             {
                 _logger.LogDebug("Sites JSON data: {Result}", result);
-                var sitesData = JsonSerializer.Deserialize<IisSiteInfo[]>(result, JsonOptions);
+                var sitesData = JsonSerializer.Deserialize(result, IisQueryJsonContext.Default.IisSiteInfoArray);
                 if (sitesData != null)
                 {
                     foreach (var siteInfo in sitesData)
@@ -332,7 +357,7 @@ public class WindowsIisManager : IIisManager
             if (!string.IsNullOrWhiteSpace(result))
             {
                 _logger.LogDebug("App pools JSON data: {Result}", result);
-                var appPoolsData = JsonSerializer.Deserialize<IisAppPoolInfo[]>(result, JsonOptions);
+                var appPoolsData = JsonSerializer.Deserialize(result, IisQueryJsonContext.Default.IisAppPoolInfoArray);
                 if (appPoolsData != null)
                 {
                     foreach (var poolInfo in appPoolsData)
@@ -433,17 +458,56 @@ public class WindowsIisManager : IIisManager
         var result = await ExecuteScriptWithOutputAsync(serverName, script, cancellationToken);
         return ShellResult.LastLineOf(result);
     }
-    private async Task<bool> AppPoolExistsAsync(string serverName, string poolName, CancellationToken cancellationToken = default)
+    private async Task<bool?> AppPoolExistsAsync(string serverName, string poolName, CancellationToken cancellationToken = default)
     {
         var script = $"Test-Path 'IIS:\\AppPools\\{poolName}'";
         var result = await ExecuteScriptWithOutputAsync(serverName, script, cancellationToken);
-        return result?.Trim().Equals("True", StringComparison.OrdinalIgnoreCase) == true;
+        if (result is null)
+        {
+            return null;
+        }
+
+        return result.Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
     }
-    private async Task<bool> WebsiteExistsAsync(string serverName, string siteName, CancellationToken cancellationToken = default)
+    private async Task<bool?> WebsiteExistsAsync(string serverName, string siteName, CancellationToken cancellationToken = default)
     {
         var script = $"Test-Path 'IIS:\\Sites\\{siteName}'";
         var result = await ExecuteScriptWithOutputAsync(serverName, script, cancellationToken);
-        return result?.Trim().Equals("True", StringComparison.OrdinalIgnoreCase) == true;
+        if (result is null)
+        {
+            return null;
+        }
+
+        return result.Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+    }
+    private async Task<string> DescribeQueryFailureAsync(string serverName, CancellationToken cancellationToken)
+    {
+        var where = IsLocal(serverName ?? string.Empty) ? "this computer" : $"server {serverName}";
+        var reason = await ReadManagementFailureAsync(serverName, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return $"Could not query IIS on {where}. The PowerShell error is in the application log.";
+        }
+
+        return $"Could not query IIS on {where}: {reason}";
+    }
+    private async Task<string?> ReadManagementFailureAsync(string? serverName, CancellationToken cancellationToken)
+    {
+        var key = serverName ?? string.Empty;
+        if (_managementFailure.TryGetValue(key, out var known))
+        {
+            return known;
+        }
+
+        const string probe = "try { Import-Module WebAdministration -ErrorAction Stop; '' } catch { $_.Exception.Message }";
+        var command = PowerShellRunner.Utf8OutputPrologue + (IsLocal(key)
+            ? probe
+            : $"Invoke-Command -ComputerName '{PowerShellRunner.EscapeSingleQuoted(key)}' -ScriptBlock {{ {probe} }}");
+
+        var result = await PowerShellRunner.RunAsync(command, useUtf8: true, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var reason = result?.Output.Trim();
+        _managementFailure[key] = reason;
+        return reason;
     }
     private Task<bool> WaitForStateAsync(string serverName, bool isPool, string objectName, string desiredState, string displayName, CancellationToken cancellationToken = default)
         => StatePolling.WaitForStateAsync(

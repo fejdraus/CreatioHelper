@@ -16,7 +16,6 @@ using CreatioHelper.Shared.Utils;
 using CreatioHelper.Converters;
 using CreatioHelper.Services;
 using CreatioHelper.Application.Interfaces;
-using CreatioHelper.Application.Mediator;
 using CreatioHelper.Application.Operations;
 using CreatioHelper.Application.Services.Updates;
 using CreatioHelper.ViewModels;
@@ -42,6 +41,15 @@ namespace CreatioHelper
 
             if (Design.IsDesignMode)
                 return;
+
+            GridSorting.Use<CleanupSectionRow>(SectionsGrid, CleanupSectionRow.Order,
+                order => _viewModel?.CleanupVm.OrderSectionsBy(order));
+            GridSorting.Use<CleanupKeepRow>(KeepsGrid, CleanupKeepRow.Order,
+                order => _viewModel?.CleanupVm.OrderKeepsBy(order));
+            GridSorting.Use<CleanupLogTableRow>(LogTablesGrid, CleanupLogTableRow.Order,
+                order => _viewModel?.CleanupVm.OrderLogTablesBy(order));
+            GridSorting.Use<CleanupTableRow>(AdvancedTablesGrid, CleanupTableRow.Order,
+                order => _viewModel?.CleanupVm.OrderTablesBy(order));
 
             LogTextEditor.TextArea.TextView.LineTransformers.Add(
                 new LogLineColorizer()
@@ -89,7 +97,7 @@ namespace CreatioHelper
             };
 
             
-            var mediator = provider.GetRequiredService<IMediator>();
+            var settingsService = provider.GetRequiredService<ISettingsService>();
             var systemServiceManager = provider.GetRequiredService<ISystemServiceManager>();
             var iisManager = provider.GetRequiredService<IIisManager>();
             // remoteManager no longer needed - using iisManager directly
@@ -112,8 +120,8 @@ namespace CreatioHelper
             // SyncthingMonitorService will be created dynamically when needed
             var operationsService = new OperationsService(writer, orchestrator, workspacePreparer);
             _operationsService = operationsService;
-            var iisService = new IisService();
-            _viewModel = new MainWindowViewModel(writer, mediator, operationsService, dialogService, configurationBackupService, statusService, iisManager, iisService, systemServiceManager, redisFactory, workspacePreparer, packageCleaner, metricsService, webConfigEditor, connStringsEditor, moduleCleanup, windowsFeatures, svnCleanup, uiDispatcher, provider.GetRequiredService<IAppSettingsManager>(),
+            var iisService = new IisService(provider.GetRequiredService<IIisConfigurationReader>());
+            _viewModel = new MainWindowViewModel(writer, settingsService, operationsService, dialogService, configurationBackupService, statusService, iisManager, iisService, systemServiceManager, redisFactory, workspacePreparer, packageCleaner, metricsService, webConfigEditor, connStringsEditor, moduleCleanup, windowsFeatures, svnCleanup, uiDispatcher, provider.GetRequiredService<IAppSettingsManager>(),
                 provider.GetRequiredService<IDbSchemaIntrospector>(),
                 provider.GetRequiredService<ICleanupClassifier>(),
                 provider.GetRequiredService<ICleanupPlanner>(),
@@ -724,7 +732,7 @@ namespace CreatioHelper
 
         private bool _browsingAllIisSites;
 
-        private async void SiteUrlBadge_PointerPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
+        private void SiteUrlBadge_PointerPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
         {
             if (sender is not Visual visual || !e.GetCurrentPoint(visual).Properties.IsRightButtonPressed)
             {
@@ -733,27 +741,20 @@ namespace CreatioHelper
 
             e.Handled = true;
 
-            if (DataContext is not MainWindowViewModel vm || string.IsNullOrWhiteSpace(vm.SiteUrl))
+            if (DataContext is MainWindowViewModel vm)
+            {
+                vm.OpenSiteUrlCommand.Execute(null);
+            }
+        }
+
+        private async void SiteVersionBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
+        {
+            if (DataContext is not MainWindowViewModel vm || string.IsNullOrWhiteSpace(vm.LocalVersionText))
             {
                 return;
             }
 
-            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-            if (clipboard is null)
-            {
-                return;
-            }
-
-            var writer = App.Services?.GetService<IOutputWriter>();
-            try
-            {
-                await clipboard.SetTextAsync(vm.SiteUrl);
-                writer?.WriteLine($"[INFO] Copied to clipboard: {vm.SiteUrl}");
-            }
-            catch (Exception ex)
-            {
-                writer?.WriteLine($"[ERROR] Could not copy the address: {ex.Message}");
-            }
+            await CopyBadgeTextAsync(vm.LocalVersionText);
         }
 
         private async void SiteProductBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
@@ -769,10 +770,10 @@ namespace CreatioHelper
                 plain = plain.Replace("  ", " ");
             }
 
-            await CopyProductAsync(plain.Trim());
+            await CopyBadgeTextAsync(plain.Trim());
         }
 
-        private async Task CopyProductAsync(string text)
+        private async Task CopyBadgeTextAsync(string text)
         {
             var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
             if (clipboard is null)
@@ -806,15 +807,17 @@ namespace CreatioHelper
                 return;
             }
 
-            await CopyProductAsync(vm.SiteProduct);
+            await CopyBadgeTextAsync(vm.SiteProduct);
         }
 
-        private void SiteUrlBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
+        private async void SiteUrlBadge_Tapped(object? sender, Avalonia.Input.TappedEventArgs e)
         {
-            if (DataContext is MainWindowViewModel vm)
+            if (DataContext is not MainWindowViewModel vm || string.IsNullOrWhiteSpace(vm.SiteUrl))
             {
-                vm.OpenSiteUrlCommand.Execute(null);
+                return;
             }
+
+            await CopyBadgeTextAsync(vm.SiteUrl);
         }
 
         private void IisSitesDropDown_Click(object? sender, RoutedEventArgs e)

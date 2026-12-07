@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -9,14 +9,13 @@ using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using CreatioHelper.Domain.Entities;
+using CreatioHelper.Domain.Entities.Statistics;
 using CreatioHelper.Models;
 using CreatioHelper.Services;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Shared.Interfaces;
 using CreatioHelper.Infrastructure.Services;
-using CreatioHelper.Application.Mediator;
 using CreatioHelper.Application.Operations;
-using CreatioHelper.Application.Settings;
 using System.Threading;
 using CreatioHelper.Domain.ValueObjects;
 using CreatioHelper.Shared.Utils;
@@ -39,7 +38,7 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly IServerStatusService _statusService;
     private readonly IIisManager _iisManager;
     private readonly IisService _iisService;
-    private readonly IMediator _mediator;
+    private readonly ISettingsService _settingsService;
     private readonly IAppSettingsManager _appSettingsManager;
     private readonly IOperationsService _operationsService;
     private readonly IDialogService _dialogService;
@@ -74,6 +73,7 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty] private string _localAppHealth = "";
     [ObservableProperty] private string _localDbName = "";
     [ObservableProperty] private string _localRedisDb = "";
+    [ObservableProperty] private bool _isMsSqlSite;
 
     public ToolsViewModel ToolsVm { get; }
     public ScriptsViewModel ScriptsVm { get; }
@@ -82,7 +82,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     public MainWindowViewModel(
         IOutputWriter output,
-        IMediator mediator,
+        ISettingsService settingsService,
         IOperationsService operationsService,
         IDialogService dialogService,
         IConfigurationBackupService configurationBackupService,
@@ -130,7 +130,7 @@ public partial class MainWindowViewModel : ObservableObject
             }
         };
         _metricsService = metricsService;
-        _mediator = mediator;
+        _settingsService = settingsService;
         _appSettingsManager = appSettingsManager;
         _operationsService = operationsService;
         _operationsService.PropertyChanged += (_, args) =>
@@ -275,7 +275,7 @@ public partial class MainWindowViewModel : ObservableObject
     {
         try
         {
-            var settings = await _mediator.Send(new LoadSettingsQuery()).ConfigureAwait(false);
+            var settings = _settingsService.Load();
             
             if (OperatingSystem.IsWindows())
             {
@@ -1172,11 +1172,6 @@ public partial class MainWindowViewModel : ObservableObject
         return resolved is { Version.Major: > 0 } ? resolved.Version : null;
     }
 
-    private void SetControlsEnabled(bool isEnabled)
-    {
-        IsServerControlsEnabled = isEnabled;
-    }
-
     partial void OnIsFolderModeChanged(bool value)
     {
         OnPropertyChanged(nameof(IsIisMode));
@@ -1206,9 +1201,10 @@ public partial class MainWindowViewModel : ObservableObject
     partial void OnPackagesToDeleteAfterChanged(string? value) => SaveServerSettings();
     partial void OnSitePathChanged(string? value)
     {
+        CleanupVm.ForgetSite();
         _ = CleanupVm.ShowOpenRunAsync();
-        _ = CleanupVm.ShowStoredPlanAsync();
-        _ = CleanupVm.ShowStoredDecisionsAsync();
+        _ = CleanupVm.ShowStoredPlanAsync(quiet: true);
+        _ = CleanupVm.ShowStoredDecisionsAsync(quiet: true);
         RefreshSiteOperationsAvailability();
         SaveServerSettings();
         RefreshFileDesignMode();
@@ -1244,9 +1240,10 @@ public partial class MainWindowViewModel : ObservableObject
 
     partial void OnSelectedIisSiteChanged(IisSiteInfo? value)
     {
-        _ = CleanupVm.ShowStoredDecisionsAsync();
+        CleanupVm.ForgetSite();
+        _ = CleanupVm.ShowStoredDecisionsAsync(quiet: true);
         _ = CleanupVm.ShowOpenRunAsync();
-        _ = CleanupVm.ShowStoredPlanAsync();
+        _ = CleanupVm.ShowStoredPlanAsync(quiet: true);
         OnPropertyChanged(nameof(SelectedIisSiteVersion));
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanRestartLocalIis));
@@ -1271,6 +1268,7 @@ public partial class MainWindowViewModel : ObservableObject
         LocalAppHealth = "";
         LocalDbName = "";
         LocalRedisDb = "";
+        IsMsSqlSite = false;
         SiteUrl = null;
         SiteProduct = null;
         _ = RefreshLocalStatusAsync();
@@ -1325,14 +1323,20 @@ public partial class MainWindowViewModel : ObservableObject
                     }, cancellationToken),
                 };
 
+                iisPending.Add(ApplyWhenReady(Task.Run(() => ReadDataStores(site.Path)), StillCurrent, stores =>
+                {
+                    IsMsSqlSite = IsMsSql(stores.DbType);
+                    if (!probeApp)
+                    {
+                        return;
+                    }
+
+                    LocalDbName = stores.DbName;
+                    LocalRedisDb = stores.RedisDb;
+                }, cancellationToken));
+
                 if (probeApp)
                 {
-                    iisPending.Add(ApplyWhenReady(Task.Run(() => ReadDataStores(site.Path)), StillCurrent, stores =>
-                    {
-                        LocalDbName = stores.DbName;
-                        LocalRedisDb = stores.RedisDb;
-                    }, cancellationToken));
-
                     iisPending.Add(ApplyWhenReady(ReadSiteProductAsync(site.Path, cancellationToken), StillCurrent,
                         product => SiteProduct = product, cancellationToken));
 
@@ -1365,6 +1369,7 @@ public partial class MainWindowViewModel : ObservableObject
                     LocalVersionText = FormatVersion(folder.Version);
                     LocalDbName = folder.Stores.DbName;
                     LocalRedisDb = folder.Stores.RedisDb;
+                    IsMsSqlSite = IsMsSql(folder.Stores.DbType);
                     LocalServiceStatus = string.IsNullOrWhiteSpace(serviceName) ? "" : KeepOrChecking(LocalServiceStatus);
                     LocalAppHealth = folder.AppUrl is null ? "" : probeApp ? KeepOrChecking(LocalAppHealth) : AppHealthDuringOperation;
                     SiteUrl = folder.AppUrl;
@@ -1446,13 +1451,21 @@ public partial class MainWindowViewModel : ObservableObject
         LocalAppHealth = "";
         LocalDbName = "";
         LocalRedisDb = "";
+        IsMsSqlSite = false;
     }
 
     private static string KeepOrChecking(string current) => current.Length == 0 ? "Checking..." : current;
 
-    private static string FormatVersion(Version? version) => version is { Major: > 0 } ? $"v{version}" : "";
+    private static bool IsMsSql(string? dbType)
+    {
+        return string.Equals(dbType, MsSqlServerDbType, StringComparison.OrdinalIgnoreCase);
+    }
 
-    private sealed record DataStoreInfo(string DbName, string RedisDb);
+    private static string FormatVersion(Version? version) => version is { Major: > 0 } ? version.ToString() : "";
+
+    private const string MsSqlServerDbType = "MS SQL Server";
+
+    private sealed record DataStoreInfo(string DbName, string RedisDb, string DbType);
 
     private sealed record FolderSiteInfo(Version Version, string? AppUrl, DataStoreInfo Stores);
 
@@ -1485,6 +1498,7 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 LocalDbName = t.Result.DbName;
                 LocalRedisDb = t.Result.RedisDb;
+                IsMsSqlSite = IsMsSql(t.Result.DbType);
             }), TaskContinuationOptions.OnlyOnRanToCompletion);
     }
 
@@ -1525,7 +1539,7 @@ public partial class MainWindowViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(sitePath) || !File.Exists(Path.Combine(sitePath, "ConnectionStrings.config")))
         {
-            return new DataStoreInfo("", "");
+            return new DataStoreInfo("", "", "");
         }
 
         try
@@ -1537,11 +1551,12 @@ public partial class MainWindowViewModel : ObservableObject
                 RedisConnectionMode.Sentinel => $"Sentinel ({data.SentinelDb})",
                 _ => data.RedisDb.ToString(),
             };
-            return new DataStoreInfo(data.DbCatalog, redisDb);
+            return new DataStoreInfo(data.DbCatalog, redisDb, data.DbType);
         }
-        catch
+        catch (Exception ex)
         {
-            return new DataStoreInfo("", "");
+            _output.WriteLine($"[WARN] Could not read the connection settings of {sitePath}: {ex.Message}");
+            return new DataStoreInfo("", "", "");
         }
     }
 
@@ -1854,7 +1869,7 @@ public partial class MainWindowViewModel : ObservableObject
         settings.SyncthingApiUrl = SyncthingApiUrl;
         settings.SyncthingApiKey = SyncthingApiKey;
 
-        _mediator.Send(new SaveSettingsCommand(settings));
+        _settingsService.Save(settings);
     }
 
     [RelayCommand]
@@ -2636,14 +2651,17 @@ public partial class MainWindowViewModel : ObservableObject
                 foreach (var kvp in durations.Where(kvp => !IsExcludedOperation(kvp.Key)))
                 {
                     double avg = 0;
-                    if (kvp.Value is JsonElement je && je.TryGetProperty("Average", out var avgProp))
-                        avg = avgProp.GetDouble();
-                    else if (kvp.Value is Dictionary<string, object> dict && dict.TryGetValue("Average", out var avgObj))
-                        avg = Convert.ToDouble(avgObj);
-                    else
+                    if (kvp.Value is OperationDurationStats stats)
                     {
-                        var pi = kvp.Value.GetType().GetProperty("Average");
-                        if (pi != null) { avg = Convert.ToDouble(pi.GetValue(kvp.Value)); }
+                        avg = stats.Average;
+                    }
+                    else if (kvp.Value is JsonElement je && je.TryGetProperty("Average", out var avgProp))
+                    {
+                        avg = avgProp.GetDouble();
+                    }
+                    else if (kvp.Value is Dictionary<string, object> dict && dict.TryGetValue("Average", out var avgObj))
+                    {
+                        avg = Convert.ToDouble(avgObj);
                     }
 
                     if (avg <= 0) { continue; }

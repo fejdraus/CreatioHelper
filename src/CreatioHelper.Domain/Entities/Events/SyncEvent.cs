@@ -1,6 +1,3 @@
-using System.Text.Json;
-using CreatioHelper.Domain.Serialization;
-
 namespace CreatioHelper.Domain.Entities.Events;
 
 /// <summary>
@@ -166,29 +163,6 @@ public class SyncEvent
             SyncEventType.RemoteChangeDetected => EventPriority.Normal,
             _ => EventPriority.Normal
         };
-    }
-
-    /// <summary>
-    /// Serialize event data to JSON
-    /// </summary>
-    public string ToJson()
-    {
-        return JsonSerializer.Serialize(this, JsonDefaults.CamelCase);
-    }
-
-    /// <summary>
-    /// Create event from JSON
-    /// </summary>
-    public static SyncEvent? FromJson(string json)
-    {
-        try
-        {
-            return JsonSerializer.Deserialize<SyncEvent>(json, JsonDefaults.CamelCase);
-        }
-        catch
-        {
-            return null;
-        }
     }
 
     /// <summary>

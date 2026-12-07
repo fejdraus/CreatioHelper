@@ -9,16 +9,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities.Cleanup;
+using CreatioHelper.Domain.Serialization;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
 public sealed class FileCleanupSettingsProfileStore : ICleanupSettingsProfileStore
 {
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        WriteIndented = true
-    };
-
     private readonly string _root;
 
     public FileCleanupSettingsProfileStore()
@@ -62,15 +58,54 @@ public sealed class FileCleanupSettingsProfileStore : ICleanupSettingsProfileSto
             return null;
         }
 
+        var profile = await ReadAsync(path, cancellationToken);
+        if (profile is null || profile.Id != Guid.Empty)
+        {
+            return profile;
+        }
+
+        var stamped = profile with { Id = Guid.NewGuid() };
+        await SaveAsync(scope, stamped, cancellationToken);
+        return stamped;
+    }
+
+    public async Task<CleanupSettingsProfile?> LoadByIdAsync(string scope, Guid id, CancellationToken cancellationToken)
+    {
+        if (id == Guid.Empty)
+        {
+            return null;
+        }
+
+        string folder = FolderFor(scope);
+        if (!Directory.Exists(folder))
+        {
+            return null;
+        }
+
+        foreach (string path in Directory.EnumerateFiles(folder, "*.json"))
+        {
+            var profile = await ReadAsync(path, cancellationToken);
+            if (profile is not null && profile.Id == id)
+            {
+                return profile;
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<CleanupSettingsProfile?> ReadAsync(string path, CancellationToken cancellationToken)
+    {
         await using var stream = File.OpenRead(path);
-        return await JsonSerializer.DeserializeAsync<CleanupSettingsProfile>(stream, SerializerOptions, cancellationToken);
+        return await JsonSerializer.DeserializeAsync(stream, CleanupJsonContext.Default.CleanupSettingsProfile, cancellationToken);
     }
 
     public async Task SaveAsync(string scope, CleanupSettingsProfile profile, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(FolderFor(scope));
-        string json = JsonSerializer.Serialize(profile, SerializerOptions);
-        await File.WriteAllTextAsync(PathFor(scope, profile.Name), json, new UTF8Encoding(false), cancellationToken);
+        var stored = profile.Id == Guid.Empty ? profile with { Id = Guid.NewGuid() } : profile;
+        string json = JsonSerializer.Serialize(stored, CleanupJsonContext.Default.CleanupSettingsProfile);
+        await File.WriteAllTextAsync(PathFor(scope, stored.Name), json, new UTF8Encoding(false), cancellationToken);
     }
 
     public Task DeleteAsync(string scope, string name, CancellationToken cancellationToken)
@@ -87,7 +122,7 @@ public sealed class FileCleanupSettingsProfileStore : ICleanupSettingsProfileSto
     public async Task<CleanupSettingsProfile?> ReadFileAsync(string path, CancellationToken cancellationToken)
     {
         await using var stream = File.OpenRead(path);
-        return await JsonSerializer.DeserializeAsync<CleanupSettingsProfile>(stream, SerializerOptions, cancellationToken);
+        return await JsonSerializer.DeserializeAsync(stream, CleanupJsonContext.Default.CleanupSettingsProfile, cancellationToken);
     }
 
     public async Task WriteFileAsync(string path, CleanupSettingsProfile profile, CancellationToken cancellationToken)
@@ -98,8 +133,19 @@ public sealed class FileCleanupSettingsProfileStore : ICleanupSettingsProfileSto
             Directory.CreateDirectory(folder);
         }
 
-        string json = JsonSerializer.Serialize(profile, SerializerOptions);
+        string json = JsonSerializer.Serialize(profile, CleanupJsonContext.Default.CleanupSettingsProfile);
         await File.WriteAllTextAsync(path, json, new UTF8Encoding(false), cancellationToken);
+    }
+
+    public Task<int> ImportFolderAsync(string scope, string folder, CancellationToken cancellationToken)
+    {
+        return Task.FromResult(0);
+    }
+
+
+    public static string LegacyFolderFor(string sitePath)
+    {
+        return Path.Combine(DefaultFolder(), ScopeFolderName(sitePath));
     }
 
     private string FolderFor(string scope)

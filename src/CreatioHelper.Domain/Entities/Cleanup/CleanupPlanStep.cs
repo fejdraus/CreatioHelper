@@ -18,4 +18,6 @@ public sealed record CleanupPlanStep(
     string? FilterValue,
     string? SelfReferenceColumn,
     string Reason,
-    string? Trigger = null);
+    string? Trigger = null,
+    CleanupRowFilter? RowFilter = null,
+    bool HasCreatedOnColumn = false);

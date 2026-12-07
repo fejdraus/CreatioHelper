@@ -1,4 +1,5 @@
-﻿using System.Collections.Generic;
+using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Domain.Entities.Cleanup;
@@ -11,6 +12,8 @@ public interface ICleanupSettingsProfileStore
 
     Task<CleanupSettingsProfile?> LoadAsync(string scope, string name, CancellationToken cancellationToken);
 
+    Task<CleanupSettingsProfile?> LoadByIdAsync(string scope, Guid id, CancellationToken cancellationToken);
+
     Task SaveAsync(string scope, CleanupSettingsProfile profile, CancellationToken cancellationToken);
 
     Task DeleteAsync(string scope, string name, CancellationToken cancellationToken);
@@ -18,4 +21,7 @@ public interface ICleanupSettingsProfileStore
     Task<CleanupSettingsProfile?> ReadFileAsync(string path, CancellationToken cancellationToken);
 
     Task WriteFileAsync(string path, CleanupSettingsProfile profile, CancellationToken cancellationToken);
+
+    Task<int> ImportFolderAsync(string scope, string folder, CancellationToken cancellationToken);
+
 }

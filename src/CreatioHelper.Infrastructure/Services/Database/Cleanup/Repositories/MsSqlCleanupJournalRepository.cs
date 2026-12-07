@@ -1,7 +1,9 @@
 using System.Data;
+using System.Globalization;
 using System.Text.Json;
 using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Domain.Entities.Cleanup;
+using CreatioHelper.Domain.Serialization;
 using CreatioHelper.Domain.Enums;
 using Microsoft.Data.SqlClient;
 
@@ -9,7 +11,6 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 
 public sealed class MsSqlCleanupJournalRepository : ICleanupJournalRepository
 {
-    private static readonly JsonSerializerOptions ResumeJson = new() { WriteIndented = false };
 
     private static string Quote(string identifier)
     {
@@ -64,6 +65,7 @@ CREATE TABLE _ch_cleanup_step (
     FilterValue nvarchar(200) NULL,
     SelfReferenceColumn sysname NULL,
     TableClass nvarchar(40) NULL,
+    TriggerName sysname NULL,
     CONSTRAINT PK_ch_cleanup_step PRIMARY KEY (RunId, StepNumber)
 );
 IF OBJECT_ID('_ch_cleanup_schema_change') IS NULL
@@ -91,6 +93,22 @@ IF COL_LENGTH('_ch_cleanup_run', 'Phase') IS NULL ALTER TABLE _ch_cleanup_run AD
 IF COL_LENGTH('_ch_cleanup_run', 'HeartbeatOn') IS NULL ALTER TABLE _ch_cleanup_run ADD HeartbeatOn datetime2 NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'MaterializedOn') IS NULL ALTER TABLE _ch_cleanup_run ADD MaterializedOn datetime2 NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'ProfileJson') IS NULL ALTER TABLE _ch_cleanup_run ADD ProfileJson nvarchar(max) NULL;
+IF COL_LENGTH('_ch_cleanup_run', 'PlanNotesJson') IS NULL ALTER TABLE _ch_cleanup_run ADD PlanNotesJson nvarchar(max) NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'FilterOperator') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterOperator nvarchar(20) NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'FilterDate') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterDate datetime2 NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'FilterMaxRows') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterMaxRows bigint NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'HasCreatedOnColumn') IS NULL ALTER TABLE _ch_cleanup_step ADD HasCreatedOnColumn bit NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'TriggerName') IS NULL ALTER TABLE _ch_cleanup_step ADD TriggerName sysname NULL;
+IF OBJECT_ID('_ch_cleanup_run_log') IS NULL
+CREATE TABLE _ch_cleanup_run_log (
+    Id bigint IDENTITY(1,1) NOT NULL,
+    RunId uniqueidentifier NOT NULL,
+    WrittenOn datetime2 NOT NULL,
+    Line nvarchar(max) NOT NULL,
+    CONSTRAINT PK_ch_cleanup_run_log PRIMARY KEY (Id)
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ch_cleanup_run_log_run')
+CREATE INDEX IX_ch_cleanup_run_log_run ON _ch_cleanup_run_log (RunId, Id);
 IF COL_LENGTH('_ch_cleanup_step', 'UsesStaging') IS NULL ALTER TABLE _ch_cleanup_step ADD UsesStaging bit NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'FilterColumn') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterColumn sysname NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'FilterValue') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterValue nvarchar(200) NULL;
@@ -116,8 +134,8 @@ IF OBJECT_ID('_ch_cleanup_run') IS NOT NULL AND COL_LENGTH('_ch_cleanup_run', 'H
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         const string sql = @"
-INSERT INTO _ch_cleanup_run (Id, ProfileName, StartedOn, Status, SchemaFingerprint, DryRun, StepCount, Phase, ProfileJson)
-VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @phase, @profileJson)";
+INSERT INTO _ch_cleanup_run (Id, ProfileName, StartedOn, Status, SchemaFingerprint, DryRun, StepCount, Phase, ProfileJson, PlanNotesJson)
+VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @phase, @profileJson, @planNotes)";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@id", runId);
         command.Parameters.AddWithValue("@profile", plan.ProfileName);
@@ -125,11 +143,109 @@ VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @ph
         command.Parameters.AddWithValue("@dry", dryRun);
         command.Parameters.AddWithValue("@steps", plan.Steps.Count);
         command.Parameters.AddWithValue("@phase", "starting");
-        command.Parameters.AddWithValue("@profileJson", JsonSerializer.Serialize(profile, ResumeJson));
+        command.Parameters.AddWithValue("@profileJson", JsonSerializer.Serialize(profile, CleanupJournalJsonContext.Default.CleanupProfile));
+        var notes = new CleanupPlanNotes(
+            plan.TriggerDecisions,
+            plan.Warnings,
+            plan.StopEdges,
+            plan.MissingRepointTargets ?? new List<string>(),
+            plan.KeepRisks ?? new List<CleanupKeepRisk>());
+        command.Parameters.AddWithValue("@planNotes", JsonSerializer.Serialize(notes, CleanupJournalJsonContext.Default.CleanupPlanNotes));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task InsertStepsAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CancellationToken cancellationToken)
+    public async Task AppendRunLogAsync(ICleanupDbSession session, Guid runId, IReadOnlyList<string> lines, CancellationToken cancellationToken = default)
+    {
+        if (lines.Count == 0)
+        {
+            return;
+        }
+
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var table = new DataTable();
+        table.Columns.Add("RunId", typeof(Guid));
+        table.Columns.Add("WrittenOn", typeof(DateTime));
+        table.Columns.Add("Line", typeof(string));
+        foreach (var line in lines)
+        {
+            table.Rows.Add(runId, DateTime.Now, line);
+        }
+
+        using var copy = new SqlBulkCopy(connection) { DestinationTableName = "_ch_cleanup_run_log", BulkCopyTimeout = 0 };
+        copy.ColumnMappings.Add("RunId", "RunId");
+        copy.ColumnMappings.Add("WrittenOn", "WrittenOn");
+        copy.ColumnMappings.Add("Line", "Line");
+        await copy.WriteToServerAsync(table, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<string>> ReadRunLogAsync(ICleanupDbSession session, Guid runId, int limit, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        if (!await ObjectExistsAsync(connection, "_ch_cleanup_run_log", cancellationToken))
+        {
+            return Array.Empty<string>();
+        }
+
+        string sql = $@"
+SELECT Line FROM (
+    SELECT TOP ({limit}) Id, Line FROM _ch_cleanup_run_log WHERE RunId = @run ORDER BY Id DESC
+) tail
+ORDER BY Id";
+        var result = new List<string>();
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result.Add(reader.IsDBNull(0) ? string.Empty : reader.GetString(0));
+        }
+
+        return result;
+    }
+
+    public async Task<int> StorePlanOnlyAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CleanupProfile profile, CancellationToken cancellationToken = default)
+    {
+        await EnsureJournalAsync(session, cancellationToken);
+        await EnsureResumeColumnsAsync(session, cancellationToken);
+        await EnsureProgressColumnsAsync(session, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var owned = await session.BeginTransactionAsync(cancellationToken);
+        var transaction = MsSqlCleanupTransaction.TransactionOf(owned);
+        await ExecuteAsync(connection, @"
+DELETE s FROM _ch_cleanup_step s JOIN _ch_cleanup_run r ON r.Id = s.RunId WHERE r.Status = 'planned';
+DELETE FROM _ch_cleanup_run WHERE Status = 'planned';", cancellationToken, transaction);
+        const string sql = @"
+INSERT INTO _ch_cleanup_run (Id, ProfileName, StartedOn, FinishedOn, Status, SchemaFingerprint, DryRun, StepCount, Phase, ProfileJson, PlanNotesJson, MaterializedOn)
+VALUES (@id, @profile, SYSDATETIME(), SYSDATETIME(), 'planned', @fingerprint, 1, @steps, '', @profileJson, @planNotes, SYSDATETIME())";
+        await using (var command = new SqlCommand(sql, connection, transaction) { CommandTimeout = 0 })
+        {
+            command.Parameters.AddWithValue("@id", runId);
+            command.Parameters.AddWithValue("@profile", plan.ProfileName);
+            command.Parameters.AddWithValue("@fingerprint", plan.SchemaFingerprint);
+            command.Parameters.AddWithValue("@steps", plan.Steps.Count);
+            command.Parameters.AddWithValue("@profileJson", JsonSerializer.Serialize(profile, CleanupJournalJsonContext.Default.CleanupProfile));
+            var notes = new CleanupPlanNotes(
+                plan.TriggerDecisions,
+                plan.Warnings,
+                plan.StopEdges,
+                plan.MissingRepointTargets ?? new List<string>(),
+                plan.KeepRisks ?? new List<CleanupKeepRisk>());
+            command.Parameters.AddWithValue("@planNotes", JsonSerializer.Serialize(notes, CleanupJournalJsonContext.Default.CleanupPlanNotes));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await InsertStepsAsync(session, runId, plan, cancellationToken, transaction);
+        int stored = Convert.ToInt32(await ScalarAsync(connection, "SELECT COUNT(*) FROM _ch_cleanup_step WHERE RunId = '" + runId + "'", cancellationToken, transaction));
+        await owned.CommitAsync(cancellationToken);
+        return stored;
+    }
+
+    public Task InsertStepsAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CancellationToken cancellationToken)
+    {
+        return InsertStepsAsync(session, runId, plan, cancellationToken, null);
+    }
+
+    private async Task InsertStepsAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CancellationToken cancellationToken, SqlTransaction? transaction)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         var table = new DataTable();
@@ -152,6 +268,11 @@ VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @ph
         table.Columns.Add("FilterValue", typeof(string));
         table.Columns.Add("SelfReferenceColumn", typeof(string));
         table.Columns.Add("TableClass", typeof(string));
+        table.Columns.Add("FilterOperator", typeof(string));
+        table.Columns.Add("FilterDate", typeof(DateTime));
+        table.Columns.Add("FilterMaxRows", typeof(long));
+        table.Columns.Add("HasCreatedOnColumn", typeof(bool));
+        table.Columns.Add("TriggerName", typeof(string));
 
         foreach (var step in plan.Steps)
         {
@@ -175,10 +296,22 @@ VALUES (@id, @profile, SYSDATETIME(), 'running', @fingerprint, @dry, @steps, @ph
             row["FilterValue"] = step.FilterValue ?? (object)DBNull.Value;
             row["SelfReferenceColumn"] = step.SelfReferenceColumn ?? (object)DBNull.Value;
             row["TableClass"] = step.TableClass.ToString();
+            var filter = step.RowFilter;
+            row["FilterOperator"] = filter is null
+                ? DBNull.Value
+                : filter.Unrestricted
+                    ? CleanupRowFilter.UnrestrictedMarker
+                    : filter.HasDate
+                        ? filter.DateOperator.ToString()
+                        : (object)DBNull.Value;
+            row["FilterDate"] = filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value;
+            row["FilterMaxRows"] = filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value;
+            row["HasCreatedOnColumn"] = step.HasCreatedOnColumn;
+            row["TriggerName"] = step.Trigger ?? (object)DBNull.Value;
             table.Rows.Add(row);
         }
 
-        using var copy = new SqlBulkCopy(connection) { DestinationTableName = "_ch_cleanup_step", BulkCopyTimeout = 0 };
+        using var copy = new SqlBulkCopy(connection, SqlBulkCopyOptions.Default, transaction) { DestinationTableName = "_ch_cleanup_step", BulkCopyTimeout = 0 };
         foreach (DataColumn column in table.Columns)
         {
             copy.ColumnMappings.Add(column.ColumnName, column.ColumnName);
@@ -261,7 +394,7 @@ WHERE Id = @id";
         command.Parameters.AddWithValue("@id", runId);
         command.Parameters.AddWithValue("@after", afterTotalRows);
         command.Parameters.AddWithValue("@affected", affected);
-        command.Parameters.AddWithValue("@invariants", JsonSerializer.Serialize(invariants, ResumeJson));
+        command.Parameters.AddWithValue("@invariants", JsonSerializer.Serialize(invariants, CleanupJournalJsonContext.Default.ListCleanupInvariantResult));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -278,7 +411,7 @@ WHERE Id = @id";
     public async Task<Guid?> ReadUnfinishedRunAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        const string sql = "SELECT TOP 1 Id FROM _ch_cleanup_run WHERE FinishedOn IS NULL";
+        const string sql = "SELECT TOP 1 Id FROM _ch_cleanup_run WHERE FinishedOn IS NULL ORDER BY StartedOn DESC";
         var value = await ScalarAsync(connection, sql, cancellationToken);
         return value is Guid id ? id : null;
     }
@@ -317,7 +450,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         {
             try
             {
-                invariants = JsonSerializer.Deserialize<List<CleanupInvariantResult>>(invariantsJson, ResumeJson) ?? new List<CleanupInvariantResult>();
+                invariants = JsonSerializer.Deserialize(invariantsJson, CleanupJournalJsonContext.Default.ListCleanupInvariantResult) ?? new List<CleanupInvariantResult>();
             }
             catch (JsonException ex)
             {
@@ -366,6 +499,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
 
     public async Task<CleanupResumeState?> ReadResumeStateAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken)
     {
+        await EnsureResumeColumnsAsync(session, cancellationToken);
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         var state = await ReadPlanOfRunAsync(session, runId, cancellationToken);
         return state is null || state.Before.Fingerprint.Length == 0 || !state.MaterializationFinished ? null : state;
@@ -373,10 +507,11 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
 
     public async Task<CleanupResumeState?> ReadPlanOfRunAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken)
     {
+        await EnsureResumeColumnsAsync(session, cancellationToken);
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         string head = $@"
 SELECT SchemaFingerprint, StepCount, BeforeFingerprint, BeforeProcessStateRows, BeforeOrphans, MaterializedRows,
-       MaterializedOn, ProfileJson, ProfileName, DryRun, BeforeTotalRows
+       MaterializedOn, ProfileJson, ProfileName, DryRun, BeforeTotalRows, PlanNotesJson
 FROM _ch_cleanup_run WHERE Id = '{runId}'";
         string? fingerprint = null;
         int stepCount = 0;
@@ -388,6 +523,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         bool materializedDone = false;
         string? profileJson = null;
         string profileName = string.Empty;
+        string? planNotesJson = null;
         await using (var command = new SqlCommand(head, connection) { CommandTimeout = 0 })
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -405,6 +541,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
             profileJson = reader.IsDBNull(7) ? null : reader.GetString(7);
             profileName = reader.IsDBNull(8) ? string.Empty : reader.GetString(8);
             beforeTotal = reader.IsDBNull(10) ? 0 : reader.GetInt64(10);
+            planNotesJson = reader.IsDBNull(11) ? null : reader.GetString(11);
         }
 
         if (profileJson is null)
@@ -415,7 +552,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         CleanupProfile? profile;
         try
         {
-            profile = JsonSerializer.Deserialize<CleanupProfile>(profileJson, ResumeJson);
+            profile = JsonSerializer.Deserialize(profileJson, CleanupJournalJsonContext.Default.CleanupProfile);
         }
         catch (JsonException)
         {
@@ -431,7 +568,8 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         var steps = new List<CleanupPlanStep>();
         string stepSql = $@"
 SELECT StepNumber, TableName, ActionName, Strategy, ColumnName, ParentTable, Status,
-       UsesStaging, FilterColumn, FilterValue, SelfReferenceColumn, TableClass
+       UsesStaging, FilterColumn, FilterValue, SelfReferenceColumn, TableClass,
+       FilterOperator, FilterDate, FilterMaxRows, HasCreatedOnColumn, TriggerName
 FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
         await using (var command = new SqlCommand(stepSql, connection) { CommandTimeout = 0 })
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -468,7 +606,10 @@ FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
                     reader.IsDBNull(8) ? null : reader.GetString(8),
                     reader.IsDBNull(9) ? null : reader.GetString(9),
                     reader.IsDBNull(10) ? null : reader.GetString(10),
-                    "restored from the journal of the run this one continues"));
+                    "restored from the journal of the run this one continues",
+                    reader.IsDBNull(16) ? null : reader.GetString(16),
+                    ReadStepFilter(reader, 12, 13, 14),
+                    !reader.IsDBNull(15) && reader.GetBoolean(15)));
             }
         }
 
@@ -477,6 +618,9 @@ FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
             return null;
         }
 
+        var notes = string.IsNullOrWhiteSpace(planNotesJson)
+            ? null
+            : JsonSerializer.Deserialize(planNotesJson, CleanupJournalJsonContext.Default.CleanupPlanNotes);
         var plan = new CleanupPlan(
             connection.Database,
             profileName,
@@ -485,9 +629,11 @@ FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
             profile.Roots,
             Array.Empty<string>(),
             steps,
-            Array.Empty<CleanupTriggerDecision>(),
-            Array.Empty<string>(),
-            Array.Empty<string>());
+            notes?.TriggerDecisions ?? Array.Empty<CleanupTriggerDecision>(),
+            notes?.Warnings ?? Array.Empty<string>(),
+            notes?.StopEdges ?? Array.Empty<string>(),
+            notes?.MissingRepointTargets,
+            notes?.KeepRisks);
 
         return new CleanupResumeState(fingerprint, stepCount, new CleanupSnapshot(beforeFingerprint ?? string.Empty, beforeProcess, beforeOrphans, beforeTotal), finished, materialized, plan, profile, materializedDone);
     }
@@ -504,10 +650,65 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         return value is not null && Convert.ToInt32(value) == 1;
     }
 
+    private static async Task<List<string>> ReadOwnTablesAsync(SqlConnection connection, CancellationToken cancellationToken)
+    {
+        const string sql = @"
+SELECT t.name
+FROM sys.tables t
+WHERE SCHEMA_NAME(t.schema_id) = 'dbo'
+  AND (t.name LIKE '[_]ch[_]cleanup[_]%'
+    OR t.name LIKE '[_]ch[_]del[_]%'
+    OR t.name LIKE '[_]ch[_]keep[_]%'
+    OR t.name LIKE '[_]ch[_]pnd[_]%'
+    OR t.name LIKE '[_]ch[_]frn[_]%'
+    OR t.name LIKE '[_]ch[_]kfr[_]%'
+    OR t.name LIKE '[_]ch[_]kpn[_]%'
+    OR t.name LIKE '[_]ch[_]rgc[_]%')
+ORDER BY CASE WHEN t.name = '_ch_cleanup_run' THEN 1 ELSE 0 END, t.name";
+        var result = new List<string>();
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result.Add(reader.GetString(0));
+        }
+
+        return result;
+    }
+
+    public async Task<CleanupTableRemoval> RemoveAllOwnTablesAsync(ICleanupDbSession session, CancellationToken cancellationToken)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var tables = await ReadOwnTablesAsync(connection, cancellationToken);
+        var outcome = await DropTablesAsync(
+            connection,
+            tables,
+            "no table of this tool was present to remove",
+            "the tables of this tool are gone by request: {0} table(s) removed, so this database keeps no decisions, no kept records, no roots, no settings and no record that it was ever cleaned",
+            cancellationToken);
+        return outcome;
+    }
+
     public async Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        var tables = new[] { "_ch_cleanup_step", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
+        var tables = new List<string> { "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
+        var outcome = await DropTablesAsync(
+            connection,
+            tables,
+            "no journal tables were present to remove",
+            "journal removed by request: {0} table(s) are gone, so this database keeps no record that it was cleaned and a later run cannot tell that one already happened",
+            cancellationToken);
+        return outcome.Note;
+    }
+
+    private static async Task<CleanupTableRemoval> DropTablesAsync(
+        SqlConnection connection,
+        IReadOnlyList<string> tables,
+        string nothingNote,
+        string removedNote,
+        CancellationToken cancellationToken)
+    {
         int removed = 0;
         var failures = new List<string>();
         foreach (var table in tables)
@@ -528,13 +729,14 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         }
 
         string note = removed == 0
-            ? "no journal tables were present to remove"
-            : $"journal removed by request: {removed} table(s) are gone, so this database keeps no record that it was cleaned and a later run cannot tell that one already happened";
+            ? nothingNote
+            : string.Format(CultureInfo.InvariantCulture, removedNote, removed);
         if (failures.Count > 0)
         {
             note += ". Still present: " + string.Join("; ", failures);
         }
-        return note;
+
+        return new CleanupTableRemoval(failures.Count == 0, note);
     }
 
     public async Task RecordSchemaChangeAsync(
@@ -668,9 +870,9 @@ GROUP BY c.RunId";
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static async Task<object?> ScalarAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
+    private static async Task<object?> ScalarAsync(SqlConnection connection, string sql, CancellationToken cancellationToken, SqlTransaction? transaction = null)
     {
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var command = new SqlCommand(sql, connection, transaction) { CommandTimeout = 0 };
         return await command.ExecuteScalarAsync(cancellationToken);
     }
 
@@ -693,7 +895,8 @@ IF @run IS NULL
            CONVERT(bigint, 0) AS Touched, CONVERT(bigint, 0) AS Deleted,
            CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName,
            CONVERT(nvarchar(200), '') AS Phase, CONVERT(bit, 0) AS Alive,
-           CONVERT(int, 0) AS CurrentStep, CONVERT(float, 0) AS CurrentStepSeconds, CONVERT(bigint, 0) AS Borrowed;
+           CONVERT(int, 0) AS CurrentStep, CONVERT(float, 0) AS CurrentStepSeconds, CONVERT(bigint, 0) AS Borrowed,
+           CONVERT(uniqueidentifier, '00000000-0000-0000-0000-000000000000') AS RunId;
 ELSE
 BEGIN
     DECLARE @closed int = (SELECT ISNULL(MAX(StepNumber), 0) FROM _ch_cleanup_step WHERE RunId = @run AND Status <> 'pending');
@@ -719,7 +922,8 @@ BEGIN
         CASE WHEN @onStep = 1
              THEN ISNULL((SELECT TOP 1 DATEDIFF(second, CurrentStepOn, SYSDATETIME()) FROM _ch_cleanup_run WHERE Id = @run), 0)
              ELSE 0 END AS CurrentStepSeconds,
-        (SELECT COUNT_BIG(*) FROM _ch_cleanup_schema_change WHERE RunId = @run AND RevertedOn IS NULL) AS Borrowed;
+        (SELECT COUNT_BIG(*) FROM _ch_cleanup_schema_change WHERE RunId = @run AND RevertedOn IS NULL) AS Borrowed,
+        @run AS RunId;
 END;";
 
         bool running;
@@ -728,6 +932,7 @@ END;";
         int currentStep;
         double currentStepSeconds;
         string table, action, phase;
+        Guid runId;
         await using (var command = new SqlCommand(headSql, connection) { CommandTimeout = 0 })
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -746,6 +951,7 @@ END;";
             phase = ReadText(reader, "Phase");
             alive = ReadBool(reader, "Alive");
             currentStep = (int)ReadLong(reader, "CurrentStep");
+            runId = ReadGuid(reader, "RunId");
             currentStepSeconds = ReadDouble(reader, "CurrentStepSeconds");
             borrowed = ReadLong(reader, "Borrowed");
         }
@@ -779,7 +985,35 @@ ORDER BY StepNumber";
             }
         }
 
-        return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted);
+        return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted, runId);
+    }
+
+    private static CleanupRowFilter? ReadStepFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal)
+    {
+        if (!reader.IsDBNull(operatorOrdinal)
+            && string.Equals(reader.GetString(operatorOrdinal), CleanupRowFilter.UnrestrictedMarker, StringComparison.OrdinalIgnoreCase))
+        {
+            return new CleanupRowFilter(CleanupDateOperator.None, null, null, true);
+        }
+
+        var dateOperator = CleanupDateOperator.None;
+        DateTime? date = null;
+        if (!reader.IsDBNull(operatorOrdinal) && !reader.IsDBNull(dateOrdinal)
+            && Enum.TryParse<CleanupDateOperator>(reader.GetString(operatorOrdinal), true, out var parsed))
+        {
+            dateOperator = parsed;
+            date = reader.GetDateTime(dateOrdinal);
+        }
+
+        long? maxRows = reader.IsDBNull(maxRowsOrdinal) ? null : reader.GetInt64(maxRowsOrdinal);
+        var filter = new CleanupRowFilter(dateOperator, date, maxRows);
+        return filter.IsSet ? filter : null;
+    }
+
+    private static Guid ReadGuid(SqlDataReader reader, string column)
+    {
+        int ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? Guid.Empty : reader.GetGuid(ordinal);
     }
 
     private static long ReadLong(SqlDataReader reader, string column)

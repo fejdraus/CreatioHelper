@@ -11,7 +11,9 @@ namespace CreatioHelper.Services;
 
 public static class CrashLogger
 {
-    private static readonly string CrashLogPath = "crash.log";
+    private static readonly string CrashLogPath = Path.Combine(
+        AppContext.BaseDirectory,
+        "crash.log");
 
     private static readonly object LockObject = new();
     private static DateTime _appStartTime = DateTime.UtcNow;
@@ -75,12 +77,15 @@ public static class CrashLogger
         {
             var assembly = Assembly.GetExecutingAssembly();
             var version = assembly.GetName().Version;
-            var fileVersion = FileVersionInfo.GetVersionInfo(assembly.Location);
+            var executablePath = OwnFilePath(assembly);
+            var fileVersion = string.IsNullOrEmpty(executablePath)
+                ? null
+                : FileVersionInfo.GetVersionInfo(executablePath);
 
             sb.AppendLine($"Application: {assembly.GetName().Name}");
             sb.AppendLine($"Version: {version}");
-            sb.AppendLine($"File Version: {fileVersion.FileVersion}");
-            sb.AppendLine($"Product Version: {fileVersion.ProductVersion}");
+            sb.AppendLine($"File Version: {fileVersion?.FileVersion ?? "[Unknown]"}");
+            sb.AppendLine($"Product Version: {fileVersion?.ProductVersion ?? "[Unknown]"}");
             sb.AppendLine($"Build Date: {GetBuildDate(assembly)}");
             sb.AppendLine($"Uptime: {DateTime.UtcNow - _appStartTime}");
             sb.AppendLine($"Working Directory: {Environment.CurrentDirectory}");
@@ -215,6 +220,18 @@ public static class CrashLogger
         return sb.ToString();
     }
 
+    private static string FirstStackFrame(string? stackTrace)
+    {
+        if (string.IsNullOrWhiteSpace(stackTrace))
+        {
+            return string.Empty;
+        }
+
+        var end = stackTrace.IndexOf('\n');
+        var line = end < 0 ? stackTrace : stackTrace.Substring(0, end);
+        return line.Trim();
+    }
+
     private static void AppendExceptionDetails(StringBuilder sb, Exception? exception, int level)
     {
         if (exception == null)
@@ -227,9 +244,10 @@ public static class CrashLogger
         sb.AppendLine($"{indent}Source: {exception.Source ?? "[Unknown]"}");
         sb.AppendLine($"{indent}HResult: 0x{exception.HResult:X8}");
 
-        if (exception.TargetSite != null)
+        var throwSite = FirstStackFrame(exception.StackTrace);
+        if (throwSite.Length > 0)
         {
-            sb.AppendLine($"{indent}Target Site: {exception.TargetSite}");
+            sb.AppendLine($"{indent}Thrown At: {throwSite}");
         }
 
         if (exception.Data.Count > 0)
@@ -257,6 +275,31 @@ public static class CrashLogger
         }
     }
 
+    private static string? OwnFilePath(Assembly assembly)
+    {
+        if (!string.IsNullOrEmpty(assembly.Location))
+        {
+            return assembly.Location;
+        }
+
+        var name = assembly.GetName().Name;
+        if (string.IsNullOrEmpty(name))
+        {
+            return null;
+        }
+
+        foreach (var candidate in new[] { name + ".exe", name, name + ".dll" })
+        {
+            var guess = Path.Combine(AppContext.BaseDirectory, candidate);
+            if (File.Exists(guess))
+            {
+                return guess;
+            }
+        }
+
+        return null;
+    }
+
     private static string GetBuildDate(Assembly assembly)
     {
         try
@@ -267,8 +310,13 @@ public static class CrashLogger
                 return attribute.Date.ToString("yyyy-MM-dd HH:mm:ss UTC");
             }
 
-            // Fallback: try to get from file info
-            var fileInfo = new FileInfo(assembly.Location);
+            var executablePath = OwnFilePath(assembly);
+            if (string.IsNullOrEmpty(executablePath))
+            {
+                return "[Unknown]";
+            }
+
+            var fileInfo = new FileInfo(executablePath);
             return fileInfo.LastWriteTimeUtc.ToString("yyyy-MM-dd HH:mm:ss UTC");
         }
         catch

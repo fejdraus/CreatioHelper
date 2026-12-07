@@ -1,20 +1,27 @@
-﻿using System.Text.Encodings.Web;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 
 using CreatioHelper.Domain.Entities;
-using Mapster;
+using CreatioHelper.Domain.Serialization;
 
 namespace CreatioHelper.Infrastructure.Services
 {
     public static class AppSettingsService
     {
         private const string SettingsFile = "settings.json";
-        private static readonly JsonSerializerOptions JsonOptions = new()
-        {
-            WriteIndented = true,
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-        };
 
+        private static readonly JsonTypeInfo<DtoAppSettings> WriteTypeInfo = BuildWriteTypeInfo();
+
+        private static JsonTypeInfo<DtoAppSettings> BuildWriteTypeInfo()
+        {
+            var options = new JsonSerializerOptions(AppSettingsJsonContext.Default.Options)
+            {
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+            };
+
+            return (JsonTypeInfo<DtoAppSettings>)options.GetTypeInfo(typeof(DtoAppSettings));
+        }
         public static async Task<AppSettings> LoadAsync(CancellationToken cancellationToken = default)
         {
             if (!File.Exists(SettingsFile))
@@ -23,8 +30,8 @@ namespace CreatioHelper.Infrastructure.Services
             try
             {
                 string json = await File.ReadAllTextAsync(SettingsFile, cancellationToken).ConfigureAwait(false);
-                var dtoAppSettings = JsonSerializer.Deserialize<DtoAppSettings>(json) ?? new DtoAppSettings();
-                return dtoAppSettings.Adapt<AppSettings>();
+                var dtoAppSettings = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.DtoAppSettings) ?? new DtoAppSettings();
+                return dtoAppSettings.ToSettings();
             }
             catch (Exception)
             {
@@ -46,8 +53,8 @@ namespace CreatioHelper.Infrastructure.Services
             try
             {
                 string json = File.ReadAllText(path);
-                var dtoAppSettings = JsonSerializer.Deserialize<DtoAppSettings>(json) ?? new DtoAppSettings();
-                return dtoAppSettings.Adapt<AppSettings>();
+                var dtoAppSettings = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.DtoAppSettings) ?? new DtoAppSettings();
+                return dtoAppSettings.ToSettings();
             }
             catch (Exception)
             {
@@ -60,8 +67,8 @@ namespace CreatioHelper.Infrastructure.Services
         {
             try
             {
-                var newSettings = settings.Adapt<DtoAppSettings>();
-                string json = JsonSerializer.Serialize(newSettings, JsonOptions);
+                var newSettings = settings.ToDto();
+                string json = JsonSerializer.Serialize(newSettings, WriteTypeInfo);
                 await File.WriteAllTextAsync(SettingsFile, json, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception)
@@ -74,8 +81,8 @@ namespace CreatioHelper.Infrastructure.Services
         {
             try
             {
-                var newSettings = settings.Adapt<DtoAppSettings>();
-                string json = JsonSerializer.Serialize(newSettings, JsonOptions);
+                var newSettings = settings.ToDto();
+                string json = JsonSerializer.Serialize(newSettings, WriteTypeInfo);
                 File.WriteAllText(SettingsFile, json);
             }
             catch (Exception)

@@ -8,6 +8,7 @@
         <RootNamespace>CreatioHelper.Cli</RootNamespace>
         <Version>1.1.2</Version>
         <LangVersion>default</LangVersion>
+        <IsAotCompatible>true</IsAotCompatible>
     </PropertyGroup>
 
     <ItemGroup>

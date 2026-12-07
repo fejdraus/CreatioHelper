@@ -302,30 +302,6 @@ public class DatabaseMaintenanceService : BackgroundService, IDatabaseMaintenanc
     }
 
     /// <summary>
-    /// Executes a raw SQL command. For advanced maintenance operations.
-    /// </summary>
-    public async Task<int> ExecuteAsync(string sql, object? param = null, CancellationToken cancellationToken = default)
-    {
-        using var connection = new SqliteConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        using var command = connection.CreateCommand();
-        command.CommandText = sql;
-
-        if (param != null)
-        {
-            var properties = param.GetType().GetProperties();
-            foreach (var prop in properties)
-            {
-                var value = prop.GetValue(param);
-                command.Parameters.AddWithValue($"@{prop.Name}", value ?? DBNull.Value);
-            }
-        }
-
-        return await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    /// <summary>
     /// Gets database statistics for monitoring.
     /// </summary>
     public async Task<DatabaseStatistics> GetStatisticsAsync(CancellationToken cancellationToken = default)

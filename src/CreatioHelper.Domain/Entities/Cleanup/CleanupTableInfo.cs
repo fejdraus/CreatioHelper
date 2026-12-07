@@ -12,4 +12,5 @@ public sealed record CleanupTableInfo(
     bool HasIdColumn,
     bool HasUniqueId,
     bool HasOwnContent,
-    DateTime CreatedOn);
+    DateTime CreatedOn,
+    bool HasCreatedOnColumn);

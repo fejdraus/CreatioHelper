@@ -105,7 +105,6 @@ jobs:
             -p:IncludeSourceRevisionInInformationalVersion=false \
             -p:PublishSingleFile=${{ steps.comp.outputs.single_file }} \
             -p:IncludeNativeLibrariesForSelfExtract=${{ steps.comp.outputs.single_file }} \
-            -p:IncludeAllContentForSelfExtract=${{ steps.comp.outputs.single_file }} \
             -p:EnableCompressionInSingleFile=${{ steps.comp.outputs.single_file }} \
             -p:PublishReadyToRun=true \
             -p:DebugType=None \

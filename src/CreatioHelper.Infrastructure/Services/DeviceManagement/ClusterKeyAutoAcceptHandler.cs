@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.Json.Serialization;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Infrastructure.Services.Network.Discovery;
 using Microsoft.Extensions.Logging;
@@ -10,7 +11,7 @@ namespace CreatioHelper.Infrastructure.Services.DeviceManagement;
 /// Subscribes to DiscoveryManager.DeviceDiscovered events and initiates pairing
 /// with remote agents that share the same cluster key.
 /// </summary>
-public class ClusterKeyAutoAcceptHandler : IDisposable
+public partial class ClusterKeyAutoAcceptHandler : IDisposable
 {
     private readonly ILogger<ClusterKeyAutoAcceptHandler> _logger;
     private readonly IClusterKeyService _clusterKeyService;
@@ -95,9 +96,9 @@ public class ClusterKeyAutoAcceptHandler : IDisposable
             client.Timeout = TimeSpan.FromSeconds(10);
 
             // Step 1: Request challenge
-            var challengePayload = new { deviceId = _syncEngine.DeviceId };
+            var challengePayload = new ChallengeRequestDto(_syncEngine.DeviceId);
             var challengeResponse = await client.PostAsJsonAsync(
-                $"{httpBaseUrl}/rest/cluster/key/challenge", challengePayload);
+                $"{httpBaseUrl}/rest/cluster/key/challenge", challengePayload, ClusterKeyJson.Default.ChallengeRequestDto);
 
             if (!challengeResponse.IsSuccessStatusCode)
             {
@@ -106,7 +107,7 @@ public class ClusterKeyAutoAcceptHandler : IDisposable
                 return false;
             }
 
-            var challenge = await challengeResponse.Content.ReadFromJsonAsync<ChallengeResponseDto>();
+            var challenge = await challengeResponse.Content.ReadFromJsonAsync(ClusterKeyJson.Default.ChallengeResponseDto);
             if (challenge == null || string.IsNullOrEmpty(challenge.Nonce))
                 return false;
 
@@ -116,15 +117,10 @@ public class ClusterKeyAutoAcceptHandler : IDisposable
                 challenge.Nonce, _syncEngine.DeviceId, challenge.DeviceId);
 
             // Step 3: Send verification
-            var verifyPayload = new
-            {
-                nonce = challenge.Nonce,
-                deviceId = _syncEngine.DeviceId,
-                hmacProof = proof
-            };
+            var verifyPayload = new VerifyRequestDto(challenge.Nonce, _syncEngine.DeviceId, proof);
 
             var verifyResponse = await client.PostAsJsonAsync(
-                $"{httpBaseUrl}/rest/cluster/key/verify", verifyPayload);
+                $"{httpBaseUrl}/rest/cluster/key/verify", verifyPayload, ClusterKeyJson.Default.VerifyRequestDto);
 
             return verifyResponse.IsSuccessStatusCode;
         }
@@ -196,5 +192,17 @@ public class ClusterKeyAutoAcceptHandler : IDisposable
     {
         public string Nonce { get; set; } = "";
         public string DeviceId { get; set; } = "";
+    }
+
+    private sealed record ChallengeRequestDto(string DeviceId);
+
+    private sealed record VerifyRequestDto(string Nonce, string DeviceId, string HmacProof);
+
+    [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, PropertyNameCaseInsensitive = true)]
+    [JsonSerializable(typeof(ChallengeRequestDto))]
+    [JsonSerializable(typeof(ChallengeResponseDto))]
+    [JsonSerializable(typeof(VerifyRequestDto))]
+    private partial class ClusterKeyJson : JsonSerializerContext
+    {
     }
 }

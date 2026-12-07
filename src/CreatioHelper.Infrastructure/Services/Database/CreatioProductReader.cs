@@ -9,20 +9,15 @@ namespace CreatioHelper.Infrastructure.Services.Database;
 
 public sealed class CreatioProductReader : ICreatioProductReader
 {
-    private const string SqlServerDbType = "MS SQL Server";
-
     private readonly IConnectionStringsEditor _connectionStrings;
-    private readonly ICleanupSessionFactory _sessions;
-    private readonly ICleanupSchemaRepository _schema;
+    private readonly IReadOnlyList<ICreatioProductRepository> _repositories;
 
     public CreatioProductReader(
         IConnectionStringsEditor connectionStrings,
-        ICleanupSessionFactory sessions,
-        ICleanupSchemaRepository schema)
+        IEnumerable<ICreatioProductRepository> repositories)
     {
         _connectionStrings = connectionStrings;
-        _sessions = sessions;
-        _schema = schema;
+        _repositories = repositories.ToList();
     }
 
     public async Task<CreatioProductInfo> ReadForSiteAsync(string sitePath, CancellationToken cancellationToken = default)
@@ -33,7 +28,8 @@ public sealed class CreatioProductReader : ICreatioProductReader
         }
 
         var data = _connectionStrings.Read(sitePath);
-        if (data.DbType != SqlServerDbType)
+        var repository = _repositories.FirstOrDefault(r => string.Equals(r.DbType, data.DbType, StringComparison.OrdinalIgnoreCase));
+        if (repository is null)
         {
             return CreatioProductInfo.Unknown;
         }
@@ -43,7 +39,6 @@ public sealed class CreatioProductReader : ICreatioProductReader
             return CreatioProductInfo.Unknown;
         }
 
-        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
-        return await _schema.ReadProductAsync(session, cancellationToken);
+        return await repository.ReadAsync(connectionString, cancellationToken);
     }
 }

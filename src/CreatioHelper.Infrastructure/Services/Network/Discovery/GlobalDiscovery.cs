@@ -23,7 +23,7 @@ namespace CreatioHelper.Infrastructure.Services.Network.Discovery;
 /// - HTTP/2 enabled for performance
 /// - TLS 1.2+ required
 /// </summary>
-public class GlobalDiscovery : IAsyncDisposable
+public partial class GlobalDiscovery : IAsyncDisposable
 {
     private readonly ILogger<GlobalDiscovery> _logger;
     private readonly HttpClient _announceClient;
@@ -540,7 +540,7 @@ public class GlobalDiscovery : IAsyncDisposable
             // POST directly to the server URL without device query parameter
             // Device identity is established via TLS client certificate
             var url = server.TrimEnd('/');
-            var json = JsonSerializer.Serialize(announcement);
+            var json = JsonSerializer.Serialize(announcement, DiscoveryJson.Default.DiscoveryAnnouncement);
             var content = new StringContent(json, Encoding.UTF8, "application/json");
 
             var response = await _announceClient.PostAsync(url, content, cancellationToken);
@@ -658,7 +658,7 @@ public class GlobalDiscovery : IAsyncDisposable
                 return new LookupResult(new List<string>(), cacheForSeconds, response.ReasonPhrase);
             }
 
-            var addresses = await response.Content.ReadFromJsonAsync<DiscoveryLookupResult>(cancellationToken: cancellationToken);
+            var addresses = await response.Content.ReadFromJsonAsync(DiscoveryJson.Default.DiscoveryLookupResult, cancellationToken);
             return addresses != null ? new LookupResult(addresses.Addresses, null, null) : null;
         }
         catch (Exception ex)
@@ -720,6 +720,12 @@ public class GlobalDiscovery : IAsyncDisposable
         await StopAsync();
         _announceClient.Dispose();
         _queryClient.Dispose();
+    }
+
+    [JsonSerializable(typeof(DiscoveryAnnouncement))]
+    [JsonSerializable(typeof(DiscoveryLookupResult))]
+    private partial class DiscoveryJson : JsonSerializerContext
+    {
     }
 
     private class DiscoveryAnnouncement

@@ -360,7 +360,7 @@ public class ApiTokenAuthService : IApiTokenAuthService
                 return;
 
             var json = File.ReadAllText(_storagePath);
-            var tokens = JsonSerializer.Deserialize<List<ApiToken>>(json);
+            var tokens = JsonSerializer.Deserialize(json, ApiTokenJson.Default.ListApiToken);
 
             if (tokens != null)
             {
@@ -397,7 +397,7 @@ public class ApiTokenAuthService : IApiTokenAuthService
                 tokens = _tokens.Values.ToList();
             }
 
-            var json = JsonSerializer.Serialize(tokens, JsonDefaults.Indented);
+            var json = JsonSerializer.Serialize(tokens, ApiTokenJson.Default.ListApiToken);
             File.WriteAllText(_storagePath, json);
         }
         catch (Exception ex)

@@ -10,12 +10,20 @@ public partial class LogTablePickerWindow : Window
     public LogTablePickerWindow()
     {
         InitializeComponent();
+        WireSorting();
     }
 
     public LogTablePickerWindow(LogTablePickerViewModel viewModel)
     {
         InitializeComponent();
+        WireSorting();
         DataContext = viewModel;
+    }
+
+    private void WireSorting()
+    {
+        GridSorting.Use<LogTablePickerRow>(LogTablesGrid, LogTablePickerRow.Order,
+            order => (DataContext as LogTablePickerViewModel)?.OrderBy(order));
     }
 
     private void AddButton_Click(object? sender, RoutedEventArgs e)

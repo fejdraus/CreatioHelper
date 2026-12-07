@@ -125,11 +125,7 @@ public class PackageFlagsResetter : IPackageFlagsResetter
 
     private static string EnsureSqlServerTrust(string connectionString)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
+        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
         return builder.ConnectionString;
     }
 

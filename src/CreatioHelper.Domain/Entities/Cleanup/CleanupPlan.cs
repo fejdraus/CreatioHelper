@@ -14,4 +14,10 @@ public sealed record CleanupPlan(
     IReadOnlyList<CleanupTriggerDecision> TriggerDecisions,
     IReadOnlyList<string> Warnings,
     IReadOnlyList<string> StopEdges,
-    IReadOnlyList<string>? MissingRepointTargets = null);
+    IReadOnlyList<string>? MissingRepointTargets = null,
+    IReadOnlyList<CleanupKeepRisk>? KeepRisks = null);
+
+public sealed record CleanupKeepRisk(
+    string Table,
+    string Column,
+    string ParentTable);

@@ -144,7 +144,8 @@ public static class CleanupPlanCommand
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
-            (stored.LogTables ?? new List<string>()).ToList());
+            (stored.LogTables ?? new List<string>()).ToList(),
+            CleanupRowFilter.FromOptions(stored.Options));
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))
@@ -157,12 +158,7 @@ public static class CleanupPlanCommand
 
         if (!string.IsNullOrWhiteSpace(outputPath))
         {
-            var options = new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Converters = { new JsonStringEnumConverter() }
-            };
-            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(plan, options), cancellationToken);
+            await File.WriteAllTextAsync(outputPath, JsonSerializer.Serialize(plan, CleanupReportJson.Default.CleanupPlan), cancellationToken);
             output.WriteLine($"Plan written to {outputPath}");
         }
 

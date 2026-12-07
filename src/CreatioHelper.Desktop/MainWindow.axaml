@@ -41,6 +41,19 @@
 
     <Window.Resources>
         <ResourceDictionary>
+            <DataTemplate x:Key="SiteVersionBadge" x:DataType="vm:MainWindowViewModel">
+                <Border CornerRadius="12"
+                        Padding="12,2"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource SiteUrlBadgeBackground}"
+                        IsVisible="{Binding LocalVersionText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                        Cursor="Hand"
+                        ToolTip.Tip="Click copies the version">
+                    <TextBlock Text="{Binding LocalVersionText}"
+                               Foreground="{DynamicResource SiteUrlBadgeForeground}"
+                               VerticalAlignment="Center"/>
+                </Border>
+            </DataTemplate>
             <DataTemplate x:Key="SiteProductBadge" x:DataType="vm:MainWindowViewModel">
                 <Border CornerRadius="12"
                         Padding="12,2"
@@ -56,7 +69,6 @@
             </DataTemplate>
             <converters:BoolToScrollBarVisibilityConverter x:Key="BoolToScrollBarVisibilityConverter"/>
             <converters:DeleteAppVersionToVisibilityConverter x:Key="DeleteAppVersionToVisibilityConverter"/>
-            <converters:NotConverter x:Key="NotConverter"/>
         </ResourceDictionary>
     </Window.Resources>
 
@@ -124,7 +136,7 @@
                             Tapped="SiteUrlBadge_Tapped"
                             PointerPressed="SiteUrlBadge_PointerPressed"
                             IsVisible="{Binding HasSiteUrl}"
-                            ToolTip.Tip="Left click opens the site, right click copies the address">
+                            ToolTip.Tip="Left click copies the address, right click opens the site">
                         <TextBlock Text="{Binding SiteUrl}"
                                    Foreground="{DynamicResource SiteUrlBadgeForeground}"
                                    FontWeight="SemiBold"
@@ -133,6 +145,8 @@
                     <ContentControl ContentTemplate="{StaticResource SiteProductBadge}" Content="{Binding}"
                                     PointerPressed="SiteProductBadge_PointerPressed"
                                     Tapped="SiteProductBadge_Tapped"/>
+                    <ContentControl ContentTemplate="{StaticResource SiteVersionBadge}" Content="{Binding}"
+                                    Tapped="SiteVersionBadge_Tapped"/>
                 </StackPanel>
                 <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
                     <TextBox x:Name="SitePathTextBox" Text="{Binding SitePath, Mode=TwoWay}"
@@ -156,7 +170,7 @@
                             Tapped="SiteUrlBadge_Tapped"
                             PointerPressed="SiteUrlBadge_PointerPressed"
                             IsVisible="{Binding HasSiteUrl}"
-                            ToolTip.Tip="Left click opens the site, right click copies the address">
+                            ToolTip.Tip="Left click copies the address, right click opens the site">
                         <TextBlock Text="{Binding SiteUrl}"
                                    Foreground="{DynamicResource SiteUrlBadgeForeground}"
                                    FontWeight="SemiBold"
@@ -165,6 +179,8 @@
                     <ContentControl ContentTemplate="{StaticResource SiteProductBadge}" Content="{Binding}"
                                     PointerPressed="SiteProductBadge_PointerPressed"
                                     Tapped="SiteProductBadge_Tapped"/>
+                    <ContentControl ContentTemplate="{StaticResource SiteVersionBadge}" Content="{Binding}"
+                                    Tapped="SiteVersionBadge_Tapped"/>
                 </StackPanel>
                 <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
                 <Grid Grid.Column="0" Margin="0,0,5,0">
@@ -174,7 +190,7 @@
                                  ItemsSource="{Binding IisSites}"
                                  SelectedItem="{Binding SelectedIisSite, Mode=TwoWay}"
                                  Text="{Binding IisSiteText, Mode=OneWayToSource}"
-                                 ValueMemberBinding="{ReflectionBinding Name}"
+                                 ValueMemberBinding="{CompiledBindingExtension Name, DataType=domain:IisSiteInfo}"
                                  MinimumPrefixLength="0"
                                  IsTextCompletionEnabled="False"
                                  PlaceholderText="Select or type to search by name, path or pool"
@@ -446,7 +462,7 @@
 
                 </Grid>
             </TabItem>
-            <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}" IsSelected="{Binding IsCleanupTabSelected, Mode=TwoWay}">
+            <TabItem Header="Cleanup" IsEnabled="{Binding AreSiteOperationsEnabled}" IsVisible="{Binding IsMsSqlSite}" IsSelected="{Binding IsCleanupTabSelected, Mode=TwoWay}">
                 <Grid Margin="5" RowDefinitions="Auto,*" DataContext="{Binding CleanupVm}">
                     <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="8">
                         <Button Content="Build plan" Command="{Binding BuildPlanCommand}" IsEnabled="{Binding CanBuildPlan}"/>
@@ -464,7 +480,7 @@
                                   SelectedItem="{Binding SelectedSettingsProfile, Mode=TwoWay}"
                                   IsEnabled="{Binding IsIdle}" IsVisible="{Binding PlanWasBuilt}"
                                   ToolTip.Tip="Profiles of what you fill in by hand: sections to delete, switches, declared journals and the decisions on tables and records"/>
-                        <Button Content="Apply" Command="{Binding ApplySettingsProfileCommand}" IsEnabled="{Binding IsIdle}"
+                        <Button Content="Apply" Command="{Binding ApplySettingsProfileCommand}" IsEnabled="{Binding CanApplySettingsProfile}"
                                 IsVisible="{Binding PlanWasBuilt}"
                                 ToolTip.Tip="Replace the settings on screen with the ones saved in the profile, then build the plan again"/>
                         <Button Content="Manage ▾" IsEnabled="{Binding IsIdle}"
@@ -476,6 +492,9 @@
                                               ToolTip.Tip="Save the settings on screen as a profile on this computer"/>
                                     <MenuItem Header="Delete" Command="{Binding DeleteSettingsProfileCommand}"
                                               ToolTip.Tip="Delete the chosen profile from this computer"/>
+                                    <Separator/>
+                                    <MenuItem Header="Remove the cleanup tables…" Command="{Binding RemoveCleanupTablesCommand}"
+                                              ToolTip.Tip="Drop every table this tool keeps in the database: the journal of the runs with their plans and logs, the decisions, the records to keep, the chosen roots and the working sets. The data of Creatio is not touched"/>
                                     <Separator/>
                                     <MenuItem Header="Export…" Command="{Binding ExportSettingsProfileCommand}"
                                               ToolTip.Tip="Write the chosen profile to a file you can carry to another computer"/>
@@ -525,7 +544,7 @@
                                               ToolTip.Tip="Repair references that were already broken before this cleanup: delete rows whose parent is gone, clear dangling references and move the author of orphaned rows to the chosen target"/>
                                 </Grid>
                                 <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
-                                    <DataGrid ItemsSource="{Binding VisibleSectionRows}" SelectedItem="{Binding SelectedSection, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                    <DataGrid x:Name="SectionsGrid" ItemsSource="{Binding VisibleSectionRows}" SelectedItem="{Binding SelectedSection, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
                                     <DataGrid.Columns>
                                     <DataGridTemplateColumn Header="Delete data" Width="Auto" MinWidth="110" SortMemberPath="DeleteData">
                                     <DataGridTemplateColumn.CellTemplate>
@@ -554,11 +573,11 @@
                                     </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                     </DataGridTemplateColumn>
-                                    <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="220"/>
-                                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="90"/>
-                                    <DataGridTextColumn Header="Shown as" Binding="{Binding Captions}" IsReadOnly="True" Width="240"/>
-                                    <DataGridTextColumn Header="Marks" Binding="{Binding Marks}" IsReadOnly="True" Width="160"/>
-                                    <DataGridTextColumn Header="In this plan" Binding="{Binding Reach}" IsReadOnly="True" Width="*"/>
+                                    <DataGridTextColumn Header="Table" Binding="{Binding Table}" SortMemberPath="Table" IsReadOnly="True" Width="220"/>
+                                    <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" SortMemberPath="Rows" IsReadOnly="True" Width="90"/>
+                                    <DataGridTextColumn Header="Shown as" Binding="{Binding Captions}" SortMemberPath="Captions" IsReadOnly="True" Width="240"/>
+                                    <DataGridTextColumn Header="Marks" Binding="{Binding Marks}" SortMemberPath="Marks" IsReadOnly="True" Width="160"/>
+                                    <DataGridTextColumn Header="In this plan" Binding="{Binding Reach}" SortMemberPath="Reach" IsReadOnly="True" Width="*"/>
                                     </DataGrid.Columns>
                                     </DataGrid>
                                 </Border>
@@ -566,22 +585,34 @@
                         </TabItem>
                         <TabItem Header="Records to keep">
                           <Grid Margin="0,4,0,0" RowDefinitions="Auto,Auto,*">
-                            <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,*">
+                            <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,Auto,*">
                                 <Button Grid.Column="0" Content="Pick records to keep..." Click="PickKeepRecords_Click" IsEnabled="{Binding !IsBusy}"/>
                                 <TextBox Grid.Column="1" Margin="8,0" Width="200" PlaceholderText="search this list"
                                          Text="{Binding KeepFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
-                                <Button Grid.Column="2" Margin="0,0,8,0" Content="Release all"
+                                <CheckBox Grid.Column="2" Margin="0,0,12,0" Content="only where keep is not guaranteed" VerticalAlignment="Center"
+                                          IsChecked="{Binding ShowOnlyKeepAtRisk, Mode=TwoWay}"
+                                          ToolTip.Tip="Show only records that are deleted anyway when the record they must point at goes: the column is mandatory and the parent has no replacement. The marks appear once the plan is built"/>
+                                <Button Grid.Column="3" Margin="0,0,8,0" Content="Release all"
                                         Command="{Binding RemoveFoundKeepRowsCommand}" IsEnabled="{Binding !IsBusy}"
                                         ToolTip.Tip="Releases every record of the keep list, whatever the search shows, except the ones the cleanup depends on: records the platform runs on, records a system setting or a configuration table names, the targets of the repoint and the last account"/>
-                                <TextBlock Grid.Column="3" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
+                                <TextBlock Grid.Column="4" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
                                            Text="Opens one tab per section whose data the plan deletes: search it, tick the records that must survive, and add them all at once."/>
                             </Grid>
                             <Border Grid.Row="2" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
-                                <DataGrid ItemsSource="{Binding VisibleKeepRows}" SelectedItem="{Binding SelectedKeepRow, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                <DataGrid x:Name="KeepsGrid" ItemsSource="{Binding VisibleKeepRows}" SelectedItem="{Binding SelectedKeepRow, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True"
+                                          ScrollViewer.HorizontalScrollBarVisibility="Auto">
                                 <DataGrid.Columns>
-                                <DataGridTextColumn Header="Object" Binding="{Binding Table}" IsReadOnly="True" Width="140"/>
-                                <DataGridTextColumn Header="Record" Binding="{Binding Name}" IsReadOnly="True" Width="220"/>
-                                <DataGridTextColumn Header="Held by" Binding="{Binding Reason}" IsReadOnly="True" Width="*"/>
+                                <DataGridTextColumn Header="Object" Binding="{Binding Table}" SortMemberPath="Table" IsReadOnly="True" Width="140" MinWidth="80"/>
+                                <DataGridTextColumn Header="Record" Binding="{Binding Name}" SortMemberPath="Name" IsReadOnly="True" Width="220" MinWidth="80"/>
+                                <DataGridTextColumn Header="Held by" Binding="{Binding Reason}" SortMemberPath="Reason" IsReadOnly="True" Width="*" MinWidth="220"/>
+                                <DataGridTemplateColumn Header="Keep risk" Width="Auto" MinWidth="90" IsReadOnly="True" SortMemberPath="KeepAtRisk">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBlock Text="not guaranteed" Foreground="#B45309" VerticalAlignment="Center"
+                                IsVisible="{Binding KeepAtRisk}" ToolTip.Tip="{Binding KeepRiskNote}"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
                                 <DataGridTemplateColumn Header="Repoint target" Width="Auto" MinWidth="125" SortMemberPath="IsRepointTarget">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -631,12 +662,12 @@
                                            Text="What the tool reads as a journal, by the rule in the Rule column. Tick Keep to leave a table alone. Add the journals the rule missed: they are emptied with the rest when journals are emptied."/>
                             </Grid>
                             <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
-                                <DataGrid ItemsSource="{Binding VisibleLogTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                <DataGrid x:Name="LogTablesGrid" ItemsSource="{Binding VisibleLogTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
                                 <DataGrid.Columns>
-                                <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="260"/>
-                                <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="100"/>
-                                <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" IsReadOnly="True" Width="80"/>
-                                <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" IsReadOnly="True" Width="*"/>
+                                <DataGridTextColumn Header="Table" Binding="{Binding Table}" SortMemberPath="Table" IsReadOnly="True" Width="260"/>
+                                <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" SortMemberPath="Rows" IsReadOnly="True" Width="100"/>
+                                <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" SortMemberPath="SizeMb" IsReadOnly="True" Width="80"/>
+                                <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" SortMemberPath="Rule" IsReadOnly="True" Width="*"/>
                                 <DataGridTemplateColumn Header="Keep" Width="Auto" MinWidth="70" SortMemberPath="Keep">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -667,16 +698,46 @@
                         </TabItem>
                         <TabItem Header="Advanced">
                           <Grid Margin="0,4,0,0" RowDefinitions="Auto,*">
-                            <TextBox Grid.Row="0" Width="220" HorizontalAlignment="Left" Margin="0,0,0,6"
-                                     PlaceholderText="search tables" Text="{Binding TableFilter, Mode=TwoWay}"/>
+                            <WrapPanel Grid.Row="0" Margin="0,0,0,6" Orientation="Horizontal">
+                                <TextBox Width="220" Margin="0,0,8,4"
+                                         PlaceholderText="search tables" Text="{Binding TableFilter, Mode=TwoWay}"/>
+                                <CheckBox Content="only where keep is not guaranteed" Margin="0,0,12,4" VerticalAlignment="Center"
+                                          IsChecked="{Binding ShowOnlyKeepAtRisk, Mode=TwoWay}"
+                                          ToolTip.Tip="Show only tables where a kept row is deleted anyway when the record it must point at goes: the column is mandatory and the parent has no replacement. The list fills once the plan is built"/>
+                                <TextBlock Text="For every table:" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                                <ComboBox Width="150" Margin="0,0,6,4" ItemsSource="{Binding DateConditions}"
+                                          SelectedItem="{Binding RowFilterOperator, Mode=TwoWay}"
+                                          IsEnabled="{Binding IsIdle}"
+                                          ToolTip.Tip="Deletes only the rows this condition selects, by their CreatedOn value. A condition set on a single table below wins over this one. Tables without a CreatedOn column are not reached by it"/>
+                                <DatePicker Margin="0,0,6,4" SelectedDate="{Binding RowFilterDate, Mode=TwoWay}"
+                                            IsEnabled="{Binding IsIdle}"
+                                            ToolTip.Tip="Before: rows created before this day. After: rows created from the next day on. On: rows created during this day"/>
+                                <TextBox Width="110" Margin="0,0,6,4" PlaceholderText="max rows"
+                                         Text="{Binding RowFilterMaxRows, Mode=TwoWay}"
+                                         IsEnabled="{Binding IsIdle}"
+                                         ToolTip.Tip="Delete at most this many rows per table the plan empties whole, oldest first. Rows the cascade brings along are not counted against it, and a table whose rows the plan only reaches through links is not limited at all"/>
+                            </WrapPanel>
                             <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
-                                <DataGrid ItemsSource="{Binding VisibleTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
+                                <DataGrid x:Name="AdvancedTablesGrid" ItemsSource="{Binding VisibleTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True"
+                                          ScrollViewer.HorizontalScrollBarVisibility="Auto">
                                 <DataGrid.Columns>
-                                <DataGridTextColumn Header="Table" Binding="{Binding Table}" IsReadOnly="True" Width="240"/>
-                                <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" IsReadOnly="True" Width="90"/>
-                                <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" IsReadOnly="True" Width="70"/>
-                                <DataGridTextColumn Header="Class" Binding="{Binding TableClass}" IsReadOnly="True" Width="100"/>
-                                <DataGridTextColumn Header="Rule" Binding="{Binding Rule}" IsReadOnly="True" Width="180"/>
+                                <DataGridTemplateColumn Header="Table" Width="240" MinWidth="80" SortMemberPath="Table">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBlock Text="{Binding Table}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTextColumn Header="Rows" Binding="{Binding Rows}" SortMemberPath="Rows" IsReadOnly="True" Width="Auto" MinWidth="60"/>
+                                <DataGridTextColumn Header="MB" Binding="{Binding SizeMb}" SortMemberPath="SizeMb" IsReadOnly="True" Width="Auto" MinWidth="60"/>
+                                <DataGridTextColumn Header="Class" Binding="{Binding TableClass}" SortMemberPath="TableClass" IsReadOnly="True" Width="Auto" MinWidth="70"/>
+                                <DataGridTemplateColumn Header="Rule" Width="180" MinWidth="80" SortMemberPath="Rule">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBlock Text="{Binding Rule}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
                                 <DataGridTemplateColumn Header="Planned" Width="Auto" MinWidth="90" IsReadOnly="True" SortMemberPath="Planned">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -686,13 +747,62 @@
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTextColumn Header="Plan" Binding="{Binding PlannedAction}" IsReadOnly="True" Width="*"/>
-                                <DataGridTemplateColumn Header="Decision" Width="120" SortMemberPath="Decision">
+                                <DataGridTemplateColumn Header="Plan" Width="260" MinWidth="80" SortMemberPath="PlannedAction">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBlock Text="{Binding PlannedAction}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Decision" Width="Auto" MinWidth="110" SortMemberPath="Decision">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                 <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).TableChoices}"
                                 SelectedItem="{Binding Decision, Mode=TwoWay}" HorizontalAlignment="Stretch"
                                 IsEnabled="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).IsIdle}"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Date condition" Width="Auto" MinWidth="150" SortMemberPath="FilterOperator">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).TableDateConditions}"
+                                SelectedItem="{Binding FilterOperator, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                                IsEnabled="{Binding RowsDeleted}"
+                                ToolTip.Tip="{Binding DateConditionHint}"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Date" Width="140" MinWidth="90" SortMemberPath="FilterDate">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                IsEnabled="{Binding CanSetDateCondition}"
+                                ToolTip.Tip="{Binding DateConditionHint}">
+                                <TextBlock Text="{Binding FilterDateCaption}"/>
+                                <Button.Flyout>
+                                <Flyout Placement="Bottom">
+                                <Calendar SelectedDate="{Binding FilterDateValue, Mode=TwoWay}"/>
+                                </Flyout>
+                                </Button.Flyout>
+                                </Button>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Max rows" Width="Auto" MinWidth="90" SortMemberPath="FilterMaxRows">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBox Text="{Binding FilterMaxRows, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                                IsEnabled="{Binding CanSetRowLimit}"
+                                ToolTip.Tip="{Binding RowLimitHint}"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Keep risk" Width="Auto" MinWidth="110" IsReadOnly="True" SortMemberPath="KeepAtRisk">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBlock Text="not guaranteed" Foreground="#B45309" VerticalAlignment="Center"
+                                IsVisible="{Binding KeepAtRisk}" ToolTip.Tip="{Binding KeepRiskNote}"/>
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
@@ -1479,14 +1589,8 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center"
                             IsVisible="{Binding IsLocalStatusVisible}">
                     <StackPanel Orientation="Horizontal" Spacing="4"
-                                IsVisible="{Binding LocalVersionText, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="App version:"/>
-                        <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalVersionText}"/>
-                    </StackPanel>
-
-                    <StackPanel Orientation="Horizontal" Spacing="4"
                                 IsVisible="{Binding LocalDbName, Converter={x:Static StringConverters.IsNotNullOrEmpty}}">
-                        <TextBlock FontSize="12" Foreground="Gray" Text="· DB:"/>
+                        <TextBlock FontSize="12" Foreground="Gray" Text="DB:"/>
                         <TextBlock FontSize="12" FontWeight="SemiBold" Text="{Binding LocalDbName}"/>
                     </StackPanel>
 

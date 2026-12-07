@@ -19,6 +19,12 @@ CREATE TABLE _ch_cleanup_decision (
     DecidedOn datetime2 NOT NULL,
     CONSTRAINT PK_ch_cleanup_decision PRIMARY KEY (TableName)
 );
+IF COL_LENGTH('_ch_cleanup_decision', 'FilterOperator') IS NULL
+ALTER TABLE _ch_cleanup_decision ADD FilterOperator nvarchar(20) NULL;
+IF COL_LENGTH('_ch_cleanup_decision', 'FilterDate') IS NULL
+ALTER TABLE _ch_cleanup_decision ADD FilterDate datetime2 NULL;
+IF COL_LENGTH('_ch_cleanup_decision', 'FilterMaxRows') IS NULL
+ALTER TABLE _ch_cleanup_decision ADD FilterMaxRows bigint NULL;
 IF OBJECT_ID('_ch_cleanup_keep') IS NULL
 CREATE TABLE _ch_cleanup_keep (
     TableName sysname NOT NULL,
@@ -69,14 +75,14 @@ TRUNCATE TABLE _ch_cleanup_log;";
         var released = new List<string>();
         var roots = new List<string>();
 
-        await using (var command = new SqlCommand("SELECT TableName, DecidedAction FROM _ch_cleanup_decision", connection))
+        await using (var command = new SqlCommand("SELECT TableName, DecidedAction, FilterOperator, FilterDate, FilterMaxRows FROM _ch_cleanup_decision", connection))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
                 if (Enum.TryParse<CleanupOverrideAction>(reader.GetString(1), true, out var action))
                 {
-                    tables.Add(new CleanupTableOverride(reader.GetString(0), null, action));
+                    tables.Add(new CleanupTableOverride(reader.GetString(0), null, action, ReadFilter(reader, 2, 3, 4)));
                 }
             }
         }
@@ -146,10 +152,15 @@ TRUNCATE TABLE _ch_cleanup_log;";
         foreach (var table in decisions.Tables)
         {
             await using var command = new SqlCommand(
-                "INSERT INTO _ch_cleanup_decision (TableName, DecidedAction, DecidedOn) VALUES (@table, @action, SYSDATETIME())",
+                "INSERT INTO _ch_cleanup_decision (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows)"
+                + " VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows)",
                 connection);
             command.Parameters.AddWithValue("@table", table.Table);
             command.Parameters.AddWithValue("@action", table.Action.ToString());
+            var filter = table.RowFilter;
+            command.Parameters.AddWithValue("@operator", OperatorValueOf(filter));
+            command.Parameters.AddWithValue("@date", filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value);
+            command.Parameters.AddWithValue("@maxRows", filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -203,6 +214,138 @@ TRUNCATE TABLE _ch_cleanup_log;";
         }
     }
 
+    private static CleanupRowFilter? ReadFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal)
+    {
+        if (!reader.IsDBNull(operatorOrdinal)
+            && string.Equals(reader.GetString(operatorOrdinal), CleanupRowFilter.UnrestrictedMarker, StringComparison.OrdinalIgnoreCase))
+        {
+            return new CleanupRowFilter(CleanupDateOperator.None, null, null, true);
+        }
+
+        var dateOperator = CleanupDateOperator.None;
+        DateTime? date = null;
+        if (!reader.IsDBNull(operatorOrdinal) && !reader.IsDBNull(dateOrdinal)
+            && Enum.TryParse<CleanupDateOperator>(reader.GetString(operatorOrdinal), true, out var parsed))
+        {
+            dateOperator = parsed;
+            date = reader.GetDateTime(dateOrdinal);
+        }
+
+        long? maxRows = reader.IsDBNull(maxRowsOrdinal) ? null : reader.GetInt64(maxRowsOrdinal);
+        var filter = new CleanupRowFilter(dateOperator, date, maxRows);
+        return filter.IsSet ? filter : null;
+    }
+
+    public async Task WriteTableDecisionAsync(string connectionString, CleanupTableOverride decision, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await using var command = new SqlCommand(@"
+MERGE _ch_cleanup_decision AS target
+USING (SELECT @table AS TableName) AS source
+ON target.TableName = source.TableName
+WHEN MATCHED THEN UPDATE SET DecidedAction = @action, DecidedOn = SYSDATETIME(),
+    FilterOperator = @operator, FilterDate = @date, FilterMaxRows = @maxRows
+WHEN NOT MATCHED THEN INSERT (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows)
+VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows);", connection);
+        command.Parameters.AddWithValue("@table", decision.Table);
+        command.Parameters.AddWithValue("@action", decision.Action.ToString());
+        var filter = decision.RowFilter;
+        command.Parameters.AddWithValue("@operator", OperatorValueOf(filter));
+        command.Parameters.AddWithValue("@date", filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value);
+        command.Parameters.AddWithValue("@maxRows", filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task DropTableDecisionAsync(string connectionString, string table, CancellationToken cancellationToken)
+    {
+        await DeleteByNameAsync(connectionString, "_ch_cleanup_decision", table, cancellationToken);
+    }
+
+    public async Task WriteKeptRecordAsync(string connectionString, CleanupKeepEntry record, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await SaveRecordAsync(connection, record.Table, record.Id, record.Name, record.Reason, record.KeepLinkedData, false, record.RepointTarget, cancellationToken);
+    }
+
+    public async Task ReleaseKeptRecordAsync(string connectionString, string table, Guid id, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await SaveRecordAsync(connection, table, id, null, null, true, true, false, cancellationToken);
+    }
+
+    public async Task WriteRootAsync(string connectionString, string table, CancellationToken cancellationToken)
+    {
+        await WriteByNameAsync(connectionString, "_ch_cleanup_root", table, cancellationToken);
+    }
+
+    public async Task DropRootAsync(string connectionString, string table, CancellationToken cancellationToken)
+    {
+        await DeleteByNameAsync(connectionString, "_ch_cleanup_root", table, cancellationToken);
+    }
+
+    public async Task WriteLogTableAsync(string connectionString, string table, CancellationToken cancellationToken)
+    {
+        await WriteByNameAsync(connectionString, "_ch_cleanup_log", table, cancellationToken);
+    }
+
+    public async Task DropLogTableAsync(string connectionString, string table, CancellationToken cancellationToken)
+    {
+        await DeleteByNameAsync(connectionString, "_ch_cleanup_log", table, cancellationToken);
+    }
+
+    public async Task WriteOptionAsync(string connectionString, string name, string value, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await using var command = new SqlCommand(@"
+MERGE _ch_cleanup_option AS target
+USING (SELECT @name AS Name) AS source
+ON target.Name = source.Name
+WHEN MATCHED THEN UPDATE SET Value = @value, DecidedOn = SYSDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value, DecidedOn) VALUES (@name, @value, SYSDATETIME());", connection);
+        command.Parameters.AddWithValue("@name", name);
+        command.Parameters.AddWithValue("@value", value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static object OperatorValueOf(CleanupRowFilter? filter)
+    {
+        if (filter is null)
+        {
+            return DBNull.Value;
+        }
+
+        if (filter.Unrestricted)
+        {
+            return CleanupRowFilter.UnrestrictedMarker;
+        }
+
+        return filter.HasDate ? filter.DateOperator.ToString() : DBNull.Value;
+    }
+
+    private async Task WriteByNameAsync(string connectionString, string table, string name, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await using var command = new SqlCommand($@"
+IF NOT EXISTS (SELECT 1 FROM {table} WHERE TableName = @table)
+INSERT INTO {table} (TableName, DecidedOn) VALUES (@table, SYSDATETIME());", connection);
+        command.Parameters.AddWithValue("@table", name);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private async Task DeleteByNameAsync(string connectionString, string table, string name, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(connectionString, cancellationToken);
+        await RunAsync(connection, Schema, cancellationToken);
+        await using var command = new SqlCommand($"DELETE FROM {table} WHERE TableName = @table", connection);
+        command.Parameters.AddWithValue("@table", name);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private static async Task SaveRecordAsync(
         SqlConnection connection,
         string table,
@@ -233,11 +376,7 @@ VALUES (@table, @id, @name, @reason, @keep, @released, @target, SYSDATETIME());"
 
     private static async Task<SqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(connectionString);
-        if (!connectionString.Contains("TrustServerCertificate", StringComparison.OrdinalIgnoreCase))
-        {
-            builder.TrustServerCertificate = true;
-        }
+        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
         var connection = new SqlConnection(builder.ConnectionString);
         await connection.OpenAsync(cancellationToken);

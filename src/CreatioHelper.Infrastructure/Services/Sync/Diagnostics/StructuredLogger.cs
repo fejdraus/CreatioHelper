@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -411,35 +412,39 @@ public class StructuredLogger : IStructuredLogger
 
     private string SerializeToJson(StructuredLogEntry entry)
     {
-        var jsonObj = new Dictionary<string, object?>
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = _config.JsonOptions.WriteIndented }))
         {
-            ["time"] = entry.Timestamp.ToString("O"),
-            ["level"] = entry.LevelString,
-            ["msg"] = entry.Message,
-            ["id"] = entry.Id
-        };
+            writer.WriteStartObject();
+            writer.WriteString("time", entry.Timestamp.ToString("O"));
+            writer.WriteString("level", entry.LevelString);
+            writer.WriteString("msg", entry.Message);
+            writer.WriteString("id", entry.Id);
 
-        if (!string.IsNullOrEmpty(entry.Component))
-        {
-            jsonObj["component"] = entry.Component;
-        }
-
-        foreach (var field in entry.Fields)
-        {
-            jsonObj[field.Key] = field.Value;
-        }
-
-        if (entry.Exception != null)
-        {
-            jsonObj["error"] = new Dictionary<string, object?>
+            if (!string.IsNullOrEmpty(entry.Component))
             {
-                ["type"] = entry.Exception.Type,
-                ["message"] = entry.Exception.Message,
-                ["stack"] = entry.Exception.StackTrace
-            };
+                writer.WriteString("component", entry.Component);
+            }
+
+            foreach (var field in entry.Fields)
+            {
+                writer.WritePropertyName(field.Key);
+                JsonValueWriter.Write(writer, field.Value);
+            }
+
+            if (entry.Exception != null)
+            {
+                writer.WriteStartObject("error");
+                writer.WriteString("type", entry.Exception.Type);
+                writer.WriteString("message", entry.Exception.Message);
+                writer.WriteString("stack", entry.Exception.StackTrace);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndObject();
         }
 
-        return JsonSerializer.Serialize(jsonObj, _config.JsonOptions);
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
     private string FormatPlainText(StructuredLogEntry entry)

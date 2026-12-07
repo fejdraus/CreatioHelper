@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using CreatioHelper.Application.Interfaces;
@@ -298,7 +300,7 @@ public class SyncEventQueue : IDisposable
                             GlobalId = e.GlobalId,
                             EventType = e.Type.ToString(),
                             EventTime = e.Time,
-                            Data = JsonSerializer.Serialize(e.Data)
+                            Data = WriteEventData(e.Data)
                         });
 
                         await _eventLogRepository.SaveEventsAsync(entries);
@@ -363,6 +365,24 @@ public class SyncEventQueue : IDisposable
     }
 
     private bool _disposed;
+
+    private static string WriteEventData(IReadOnlyDictionary<string, object?> data)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            foreach (var pair in data)
+            {
+                writer.WritePropertyName(pair.Key);
+                JsonValueWriter.Write(writer, pair.Value);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
 }
 
 /// <summary>

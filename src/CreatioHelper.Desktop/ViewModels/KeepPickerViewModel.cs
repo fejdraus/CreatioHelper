@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
@@ -59,6 +59,38 @@ public sealed partial class KeepPickerViewModel : ObservableObject
         .ToList();
 
     public int PickedCount => Tabs.Sum(tab => tab.Records.Count(row => row.IsPicked));
+
+    private Comparison<KeepPickerRow>? _order;
+
+    public void OrderBy(Comparison<KeepPickerRow>? order)
+    {
+        _order = order;
+        foreach (var tab in Tabs)
+        {
+            ReorderLoadedRows(tab);
+        }
+    }
+
+    private void ReorderLoadedRows(KeepPickerTab tab)
+    {
+        if (_order is null || tab.Records.Count < 2)
+        {
+            return;
+        }
+
+        var sorted = tab.Records.ToList();
+        sorted.Sort(_order);
+        if (tab.Records.SequenceEqual(sorted))
+        {
+            return;
+        }
+
+        tab.Records.Clear();
+        foreach (var row in sorted)
+        {
+            tab.Records.Add(row);
+        }
+    }
 
     [RelayCommand]
     private async Task LoadAsync(CancellationToken cancellationToken)
@@ -131,6 +163,7 @@ public sealed partial class KeepPickerViewModel : ObservableObject
             }
 
             tab.Offset += found.Count;
+            ReorderLoadedRows(tab);
             tab.HasMore = found.Count == PageSize;
             State = found.Count == 0 && tab.Records.Count == 0
                 ? $"{tab.Table}: nothing matches"

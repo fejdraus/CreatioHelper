@@ -8,18 +8,13 @@ using System.Text.Json.Serialization;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
+using CreatioHelper.Domain.Serialization;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
 public sealed class CleanupProfileStore : ICleanupProfileStore
 {
     private const string ResourcePrefix = "CreatioHelper.Infrastructure.Resources.CleanupProfiles.";
-
-    private static readonly JsonSerializerOptions Options = new()
-    {
-        PropertyNameCaseInsensitive = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
 
     private readonly Lazy<IReadOnlyList<CleanupDecisionProfile>> _profiles = new(Load);
 
@@ -60,7 +55,7 @@ public sealed class CleanupProfileStore : ICleanupProfileStore
             }
 
             using var reader = new StreamReader(stream);
-            var profile = JsonSerializer.Deserialize<CleanupDecisionProfile>(reader.ReadToEnd(), Options);
+            var profile = JsonSerializer.Deserialize(reader.ReadToEnd(), CleanupDecisionProfileJsonContext.Default.CleanupDecisionProfile);
             if (profile is not null)
             {
                 profiles.Add(profile);

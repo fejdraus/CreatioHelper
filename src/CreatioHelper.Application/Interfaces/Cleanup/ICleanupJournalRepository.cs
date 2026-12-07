@@ -20,6 +20,8 @@ public interface ICleanupJournalRepository
 
     Task InsertStepsAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CancellationToken cancellationToken = default);
 
+    Task<int> StorePlanOnlyAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CleanupProfile profile, CancellationToken cancellationToken = default);
+
     Task MarkStepAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, Guid runId, int stepNumber, string status, long planned, long affected, string? message, CancellationToken cancellationToken = default);
 
     Task SetPhaseAsync(ICleanupDbSession session, Guid runId, string phase, CancellationToken cancellationToken = default);
@@ -44,7 +46,13 @@ public interface ICleanupJournalRepository
 
     Task<bool> IsRunAliveAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
 
+    Task AppendRunLogAsync(ICleanupDbSession session, Guid runId, IReadOnlyList<string> lines, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<string>> ReadRunLogAsync(ICleanupDbSession session, Guid runId, int limit, CancellationToken cancellationToken = default);
+
     Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
+    Task<CleanupTableRemoval> RemoveAllOwnTablesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task RecordSchemaChangeAsync(ICleanupDbSession session, Guid runId, string objectName, string changeKind, string revertScript, CancellationToken cancellationToken = default);
 

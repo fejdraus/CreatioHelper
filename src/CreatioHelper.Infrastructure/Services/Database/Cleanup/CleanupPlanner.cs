@@ -26,8 +26,6 @@ public sealed class CleanupPlanner : ICleanupPlanner
     private const string SystemTablePrefix = "Sys";
     private const string AccountTable = "Account";
     private const string ImageStoreTable = "SysImage";
-    private const string SupervisorUserId = "7F3B869F-34F3-4F20-AB4D-7480A5FDF647";
-    private const string SupervisorContactId = "410006E1-CA4E-4502-A9EC-E54D922D2C00";
 
     private static Dictionary<string, CleanupTableOverride> ApplyProductProfile(
         SchemaIntrospectionResult introspection,
@@ -60,7 +58,11 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 continue;
             }
 
-            decisions[entry.Table] = new CleanupTableOverride(entry.Table, null, entry.Action);
+            decisions[entry.Table] = new CleanupTableOverride(
+                entry.Table,
+                null,
+                entry.Action,
+                owner.TryGetValue(entry.Table, out var carried) ? carried.RowFilter : null);
             applied++;
         }
 
@@ -960,6 +962,19 @@ public sealed class CleanupPlanner : ICleanupPlanner
             warnings.Add($"{unresolved} guid columns have no resolved target: rows referenced only through them stay unreachable for the plan");
         }
 
+        var filtered = ApplyRowFilters(steps, profile, decisions, tableByName, warnings);
+        bool anyAccountIsKept = profile.KeepIds.TryGetValue(AccountTable, out var keptAccounts) && keptAccounts.Count > 0;
+        var keepRisks = CollectKeepRisks(introspection, filtered, anyAccountIsKept);
+        if (!anyAccountIsKept)
+        {
+            warnings.Add("no account is kept, so a row that must point at an account has nothing to be moved to: such rows are reported as not guaranteed and are deleted with their account");
+        }
+        if (keepRisks.Count > 0)
+        {
+            warnings.Add($"{keepRisks.Count} reference(s) cannot hold a kept row back: the column is mandatory and the parent has no replacement, so a kept row pointing at a deleted parent is deleted with it: "
+                + string.Join(", ", keepRisks.Take(10).Select(r => $"{r.Table}.{r.Column} -> {r.ParentTable}")));
+        }
+
         return new CleanupPlan(
             introspection.Database,
             profile.Name,
@@ -967,11 +982,209 @@ public sealed class CleanupPlanner : ICleanupPlanner
             introspection.SchemaFingerprint,
             accepted,
             rejected,
-            steps,
+            filtered,
             triggerDecisions,
             warnings,
             stopEdges.Distinct().Take(200).ToList(),
-            missingRepointTargets.ToList());
+            missingRepointTargets.ToList(),
+            keepRisks);
+    }
+
+    private static List<CleanupPlanStep> ApplyRowFilters(
+        List<CleanupPlanStep> steps,
+        CleanupProfile profile,
+        IReadOnlyDictionary<string, CleanupTableOverride> decisions,
+        IReadOnlyDictionary<string, CleanupTableInfo> tableByName,
+        List<string> warnings)
+    {
+        var global = profile.RowFilter;
+        bool anyIndividual = decisions.Values.Any(d => d.RowFilter is not null && d.RowFilter.IsSet);
+        if ((global is null || !global.IsSet) && !anyIndividual)
+        {
+            return steps;
+        }
+
+        var limitCarriers = new HashSet<string>(
+            steps.Where(step => step.Action == CleanupAction.DeleteAllRows
+                && step.UsesStaging
+                && tableByName.TryGetValue(step.Table, out var carrier)
+                && carrier.HasUniqueId)
+                .Select(step => step.Table),
+            StringComparer.OrdinalIgnoreCase);
+        var dateCarriers = new HashSet<string>(
+            steps.Where(step => step.UsesStaging
+                && step.Action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows or CleanupAction.DeleteOrphans)
+                .Select(step => step.Table),
+            StringComparer.OrdinalIgnoreCase);
+        var effective = new Dictionary<string, CleanupRowFilter?>(StringComparer.OrdinalIgnoreCase);
+        var withoutColumn = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var outOfScope = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unfilterable = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var beyondTheCondition = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<CleanupPlanStep>(steps.Count);
+        foreach (var step in steps)
+        {
+            if (TakesRowsOfItsOwn(step.Action)
+                && ResolveRowFilter(step.Table, global, decisions, tableByName, new SortedSet<string>(StringComparer.OrdinalIgnoreCase)) is { IsSet: true })
+            {
+                beyondTheCondition.Add(step.Table);
+            }
+
+            if (DeletesRows(step.Action) && RequestedRowFilter(step.Table, global, decisions) is { } asked)
+            {
+                if (!dateCarriers.Contains(step.Table) && (asked.HasDate || asked.HasLimit))
+                {
+                    unfilterable.Add(step.Table);
+                }
+
+                if (asked.HasDate && !(tableByName.TryGetValue(step.Table, out var reach) && reach.HasCreatedOnColumn))
+                {
+                    withoutColumn.Add(step.Table);
+                }
+            }
+
+            if (!effective.TryGetValue(step.Table, out var filter))
+            {
+                filter = dateCarriers.Contains(step.Table)
+                    ? ResolveRowFilter(step.Table, global, decisions, tableByName, withoutColumn)
+                    : null;
+                if (filter is not null && filter.HasLimit && !limitCarriers.Contains(step.Table))
+                {
+                    outOfScope.Add(step.Table);
+                    var withoutLimit = filter with { MaxRows = null };
+                    filter = withoutLimit.IsSet ? withoutLimit : null;
+                }
+
+                effective[step.Table] = filter;
+            }
+
+            bool hasColumn = tableByName.TryGetValue(step.Table, out var info) && info.HasCreatedOnColumn;
+            result.Add(filter is null ? step : step with { RowFilter = filter, HasCreatedOnColumn = hasColumn });
+        }
+
+        var reachedThroughLinks = new HashSet<string>(
+            steps.Where(step => step.Action == CleanupAction.DeleteLinkedRows).Select(step => step.Table),
+            StringComparer.OrdinalIgnoreCase);
+        var unboundable = new SortedSet<string>(
+            effective
+                .Where(pair => pair.Value is not null && pair.Value.HasLimit && reachedThroughLinks.Contains(pair.Key))
+                .Select(pair => pair.Key),
+            StringComparer.OrdinalIgnoreCase);
+        if (beyondTheCondition.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"the plan cannot be built with this row condition: {beyondTheCondition.Count} table(s) also lose rows the plan picks by its own rules, such as files no record holds and rows owned by deleted records, and those rules cannot tell the dates apart, so rows outside the condition would go. Take the condition off these tables, or keep them out of the plan by deciding them as kept: "
+                + string.Join(", ", beyondTheCondition.Take(10)));
+        }
+
+        if (unboundable.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"the plan cannot be built with this row limit: {unboundable.Count} table(s) also lose rows that point at records deleted elsewhere, and those rows must go whatever the limit says, so the limit could not be kept. Take the limit off these tables, or keep them out of the plan by deciding them as kept: "
+                + string.Join(", ", unboundable.Take(10)));
+        }
+
+        if (withoutColumn.Count > 0)
+        {
+            warnings.Add($"the date condition does not reach {withoutColumn.Count} table(s) the plan deletes from because they have no CreatedOn column, so every row of theirs the plan reaches goes: "
+                + string.Join(", ", withoutColumn.Take(10)));
+        }
+
+        if (unfilterable.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"the plan cannot be built with this row condition: {unfilterable.Count} table(s) the plan deletes have no Id column, so their rows go by one statement that cannot tell the dates apart. Leaving them out would strand rows that point at deleted records and the server would refuse those deletes. Take the condition off these tables, or keep them out of the plan by deciding them as kept: "
+                + string.Join(", ", unfilterable.Take(10)));
+        }
+
+        if (outOfScope.Count > 0)
+        {
+            warnings.Add($"a row limit reaches {outOfScope.Count} table(s) the plan does not empty whole, and the limit is dropped there: rows of these tables go because the record they belong to goes, so there is no selection to limit. A date condition still holds on them. Set the limit on the table the plan empties, or make the table a root: "
+                + string.Join(", ", outOfScope.Take(10)));
+        }
+
+        return result;
+    }
+
+    private static bool DeletesRows(CleanupAction action)
+    {
+        return action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows or CleanupAction.DeleteOrphans;
+    }
+
+    private static bool TakesRowsOfItsOwn(CleanupAction action)
+    {
+        return action is CleanupAction.CollectOwnedRows
+            or CleanupAction.CollectOwnedHolderRows
+            or CleanupAction.ReverseGarbageCollect
+            or CleanupAction.CollectUnusedBlobs;
+    }
+
+    private static CleanupRowFilter? RequestedRowFilter(
+        string table,
+        CleanupRowFilter? global,
+        IReadOnlyDictionary<string, CleanupTableOverride> decisions)
+    {
+        var chosen = decisions.TryGetValue(table, out var over) && over.RowFilter is not null && over.RowFilter.IsSet
+            ? over.RowFilter
+            : global;
+        return chosen is null || !chosen.IsSet || chosen.Unrestricted ? null : chosen;
+    }
+
+    private static CleanupRowFilter? ResolveRowFilter(
+        string table,
+        CleanupRowFilter? global,
+        IReadOnlyDictionary<string, CleanupTableOverride> decisions,
+        IReadOnlyDictionary<string, CleanupTableInfo> tableByName,
+        SortedSet<string> withoutColumn)
+    {
+        var chosen = RequestedRowFilter(table, global, decisions);
+        if (chosen is null)
+        {
+            return null;
+        }
+
+        bool hasColumn = tableByName.TryGetValue(table, out var info) && info.HasCreatedOnColumn;
+        if (chosen.HasDate && !hasColumn)
+        {
+            withoutColumn.Add(table);
+            var withoutDate = chosen with { DateOperator = CleanupDateOperator.None, Date = null };
+            return withoutDate.IsEmpty ? null : withoutDate;
+        }
+
+        return chosen;
+    }
+
+    private static List<CleanupKeepRisk> CollectKeepRisks(
+        SchemaIntrospectionResult introspection,
+        List<CleanupPlanStep> steps,
+        bool anyAccountIsKept)
+    {
+        var nullable = new HashSet<string>(
+            introspection.ForeignKeys
+                .Where(fk => fk.IsParentColumnNullable)
+                .Select(fk => fk.ParentTable + "." + fk.ParentColumn),
+            StringComparer.OrdinalIgnoreCase);
+        var risks = new List<CleanupKeepRisk>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var step in steps)
+        {
+            if (step.Column is null || step.ParentTable is null || step.Action != CleanupAction.DeleteLinkedRows)
+            {
+                continue;
+            }
+
+            if (nullable.Contains(step.Table + "." + step.Column) || CleanupKeepProtection.ParentHasReplacement(step.ParentTable, anyAccountIsKept))
+            {
+                continue;
+            }
+
+            if (seen.Add(step.Table + "." + step.Column + "->" + step.ParentTable))
+            {
+                risks.Add(new CleanupKeepRisk(step.Table, step.Column, step.ParentTable));
+            }
+        }
+
+        return risks;
     }
 
     private static string BuildLinkReason(ReferenceEdge edge, CleanupTableClassification? childClass)

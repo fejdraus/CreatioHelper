@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Xml;
 using CreatioHelper.Application.Interfaces;
@@ -28,7 +28,6 @@ public class WorkspacePreparer : IWorkspacePreparer
 
     private async Task<(bool success, bool quartzIsActiveOriginal)> PrepareInternalAsync(string sitePath, CancellationToken cancellationToken = default)
     {
-        _output.WriteLine("Starting WorkspaceConsole preparation...");
         bool quartzIsActiveOriginal = true;
         if (string.IsNullOrWhiteSpace(sitePath) || !Directory.Exists(sitePath))
         {
@@ -216,7 +215,6 @@ public class WorkspacePreparer : IWorkspacePreparer
             quartzNode.SetAttribute("isActive", "true");
 
         xmlDoc.Save(configPath);
-        _output.WriteLine("Updated WorkspaceConsole configuration file.");
     }
 
     public void UpdateOutConfig(string configPath, bool quartzIsActive)
@@ -309,9 +307,15 @@ public class WorkspacePreparer : IWorkspacePreparer
             return;
         }
 
+        var siteBinDirectory = Path.GetFullPath(Path.Combine(consoleDir, "..", "..", "bin"));
+        var targetWasReachable = Directory.Exists(Path.Combine(siteBinDirectory, "Roslyn"))
+                                 || Directory.Exists(Path.Combine(consoleDir, "Roslyn"));
+
         string originalBatchContent = await File.ReadAllTextAsync(batchFilePath, cancellationToken).ConfigureAwait(false);
         string modifiedBatchContent = originalBatchContent.Replace("pause", "REM pause");
         await File.WriteAllTextAsync(batchFilePath, modifiedBatchContent, cancellationToken).ConfigureAwait(false);
+
+        var batchOutput = new List<string>();
 
         try
         {
@@ -327,8 +331,26 @@ public class WorkspacePreparer : IWorkspacePreparer
             });
 
             if (process == null) return;
-            process.OutputDataReceived += (_, e) => { if (e.Data != null) _output.WriteLine(e.Data); };
-            process.ErrorDataReceived += (_, e) => { if (e.Data != null) _output.WriteLine($"[ERROR] {e.Data}"); };
+            process.OutputDataReceived += (_, e) =>
+            {
+                if (e.Data != null)
+                {
+                    lock (batchOutput)
+                    {
+                        batchOutput.Add(e.Data);
+                    }
+                }
+            };
+            process.ErrorDataReceived += (_, e) =>
+            {
+                if (e.Data != null)
+                {
+                    lock (batchOutput)
+                    {
+                        batchOutput.Add($"[ERROR] {e.Data}");
+                    }
+                }
+            };
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
@@ -337,11 +359,20 @@ public class WorkspacePreparer : IWorkspacePreparer
         {
             await File.WriteAllTextAsync(batchFilePath, originalBatchContent, cancellationToken).ConfigureAwait(false);
         }
-    }
 
-    private void ExecuteModifiedBatchIfNeeded(string sitePath, string batchFileName, string targetFileRelativePath)
-    {
-        ExecuteModifiedBatchIfNeededAsync(sitePath, batchFileName, targetFileRelativePath).GetAwaiter().GetResult();
+        if (!targetWasReachable || File.Exists(targetFilePath))
+        {
+            return;
+        }
+
+        _output.WriteLine($"[ERROR] {batchFileName} did not produce {targetFileRelativePath}; its output follows.");
+        lock (batchOutput)
+        {
+            foreach (var line in batchOutput)
+            {
+                _output.WriteLine(line);
+            }
+        }
     }
 
     private int GrantAccessViaIcacls(string filePath, string permission)
@@ -362,7 +393,17 @@ public class WorkspacePreparer : IWorkspacePreparer
         }
 
         string userName = Environment.UserName;
-        return ProcessHelper.Run("icacls", $"\"{filePath}\" /grant \"{userName}\":{permission}", _output);
+        var exitCode = ProcessHelper.RunQuiet("icacls", $"\"{filePath}\" /grant \"{userName}\":{permission}", out var lines);
+        if (exitCode != 0)
+        {
+            _output.WriteLine($"[ERROR] Could not grant {permission} on {filePath} to {userName}; icacls ended with code {exitCode}.");
+            foreach (var line in lines)
+            {
+                _output.WriteLine(line);
+            }
+        }
+
+        return exitCode;
     }
 
     public int InstallFromRepository(string sitePath, string packagesPath)
