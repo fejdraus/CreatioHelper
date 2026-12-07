@@ -56,3 +56,9 @@ website-registry.json
 # Test run artifacts
 TestResults/
 /docs
+
+# Build and scratch output
+/artifacts
+/node_modules
+/scratchpad
+crash.log
