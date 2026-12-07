@@ -7,11 +7,11 @@
         <ApplicationManifest>app.manifest</ApplicationManifest>
         <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
         <ApplicationIcon>icon1.ico</ApplicationIcon>
-        <Version>1.2.20</Version>
+        <Version>1.3.0</Version>
         <LangVersion>default</LangVersion>
     </PropertyGroup>
 
-    <PropertyGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+    <PropertyGroup Condition="'$(AotEdition)' == 'true'">
         <PublishAot>true</PublishAot>
     </PropertyGroup>
 
@@ -43,7 +43,7 @@
         <CopyToOutputDirectory>Never</CopyToOutputDirectory>
       </None>
     </ItemGroup>
-<ItemGroup Condition="'$(RuntimeIdentifier)' == 'win-x64'">
+<ItemGroup Condition="'$(AotEdition)' == 'true'">
         <RuntimeHostConfigurationOption Include="Switch.Microsoft.Data.SqlClient.EnableAppConfig" Value="false" Trim="true" />
         <RuntimeHostConfigurationOption Include="Switch.Microsoft.Data.SqlClient.EnableAzureExtensionDiscovery" Value="false" Trim="true" />
     </ItemGroup>

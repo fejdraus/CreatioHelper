@@ -34,11 +34,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        include:
-          - os: windows-latest
-            rid: win-x64
-          - os: ubuntu-latest
-            rid: linux-x64
+        include: ${{ fromJSON(inputs.component == 'agent' && '[{"os":"windows-latest","rid":"win-x64","edition":"plain"},{"os":"ubuntu-latest","rid":"linux-x64","edition":"plain"}]' || '[{"os":"windows-latest","rid":"win-x64","edition":"plain"},{"os":"windows-latest","rid":"win-x64","edition":"aot"},{"os":"ubuntu-latest","rid":"linux-x64","edition":"plain"},{"os":"ubuntu-latest","rid":"linux-x64","edition":"aot"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -50,6 +46,10 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+
+      - name: Install the native toolchain the ahead-of-time edition links with
+        if: matrix.edition == 'aot' && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
 
       - name: Resolve component
         id: comp
@@ -76,13 +76,24 @@ jobs:
               exit 1
               ;;
           esac
+          if [ '${{ matrix.edition }}' = 'aot' ]; then
+            archive="$archive-aot"
+            single_file='false'
+            ready_to_run='false'
+            aot='true'
+          else
+            ready_to_run='true'
+            aot='false'
+          fi
           echo "project=$project" >> "$GITHUB_OUTPUT"
           echo "archive=$archive-${{ matrix.rid }}-${{ inputs.version }}" >> "$GITHUB_OUTPUT"
           echo "single_file=$single_file" >> "$GITHUB_OUTPUT"
-          echo "Building $project as $archive (single file: $single_file)"
+          echo "ready_to_run=$ready_to_run" >> "$GITHUB_OUTPUT"
+          echo "aot=$aot" >> "$GITHUB_OUTPUT"
+          echo "Building $project as $archive (single file: $single_file, ahead of time: $aot)"
 
       - name: Restore
-        run: dotnet restore ${{ steps.comp.outputs.project }} --runtime ${{ matrix.rid }} -p:PublishReadyToRun=true
+        run: dotnet restore ${{ steps.comp.outputs.project }} --runtime ${{ matrix.rid }} -p:PublishReadyToRun=${{ steps.comp.outputs.ready_to_run }} -p:AotEdition=${{ steps.comp.outputs.aot }}
 
       - name: Publish
         shell: bash
@@ -103,10 +114,11 @@ jobs:
             -p:AssemblyVersion="$version_prefix" \
             -p:FileVersion="$version_prefix" \
             -p:IncludeSourceRevisionInInformationalVersion=false \
+            -p:AotEdition=${{ steps.comp.outputs.aot }} \
             -p:PublishSingleFile=${{ steps.comp.outputs.single_file }} \
             -p:IncludeNativeLibrariesForSelfExtract=${{ steps.comp.outputs.single_file }} \
             -p:EnableCompressionInSingleFile=${{ steps.comp.outputs.single_file }} \
-            -p:PublishReadyToRun=true \
+            -p:PublishReadyToRun=${{ steps.comp.outputs.ready_to_run }} \
             -p:DebugType=None \
             -p:DebugSymbols=false \
             -p:CopyDebugSymbolFilesFromPackages=false
