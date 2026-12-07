@@ -59,16 +59,19 @@ jobs:
             desktop)
               project='src/CreatioHelper.Desktop/CreatioHelper.csproj'
               archive='CreatioHelper-Desktop'
+              aot_archive='CreatioHelper-AOT-Edition-Desktop'
               single_file='true'
               ;;
             cli)
               project='src/CreatioHelper.Cli/CreatioHelper.Cli.csproj'
               archive='creatio-helper-cli'
+              aot_archive='creatio-helper-cli-AOT-Edition'
               single_file='true'
               ;;
             agent)
               project='src/CreatioHelper.Agent/CreatioHelper.Agent.csproj'
               archive='CreatioHelper-Agent'
+              aot_archive='CreatioHelper-Agent-AOT-Edition'
               single_file='false'
               ;;
             *)
@@ -77,7 +80,7 @@ jobs:
               ;;
           esac
           if [ '${{ matrix.edition }}' = 'aot' ]; then
-            archive="$archive-aot"
+            archive="$aot_archive"
             single_file='false'
             ready_to_run='false'
             aot='true'
