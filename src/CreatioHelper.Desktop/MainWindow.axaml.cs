@@ -5,6 +5,8 @@ using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Media;
 using Avalonia.VisualTree;
 using Avalonia.Input.Platform;
 using Avalonia.Input;
@@ -60,6 +62,17 @@ namespace CreatioHelper
 
             IisSitesComboBox.ItemFilter = MatchesIisSiteSearch;
             IisSitesComboBox.TextChanged += (_, _) => _browsingAllIisSites = false;
+            IisSitesComboBox.Loaded += (_, _) => RefreshIisSiteDisplay();
+            IisSitesComboBox.GotFocus += (_, _) => RefreshIisSiteDisplay();
+            IisSitesComboBox.LostFocus += (_, _) => RefreshIisSiteDisplay();
+            IisSitesComboBox.PropertyChanged += (_, args) =>
+            {
+                if (args.Property == AutoCompleteBox.SelectedItemProperty
+                    || args.Property == InputElement.IsKeyboardFocusWithinProperty)
+                {
+                    RefreshIisSiteDisplay();
+                }
+            };
 
             var provider = App.Services ?? throw new InvalidOperationException("Service provider not initialized");
             var writer = provider.GetRequiredService<IOutputWriter>();
@@ -831,6 +844,30 @@ namespace CreatioHelper
             _browsingAllIisSites = true;
             IisSitesComboBox.Focus();
             IisSitesComboBox.IsDropDownOpen = true;
+        }
+
+        private void RefreshIisSiteDisplay()
+        {
+            var editor = IisSitesComboBox.GetVisualDescendants().OfType<TextBox>().FirstOrDefault();
+            bool show = editor is not null
+                && IisSitesComboBox.SelectedItem is IisSiteInfo
+                && !IisSitesComboBox.IsKeyboardFocusWithin;
+            if (!show)
+            {
+                IisSiteDisplay.IsVisible = false;
+                if (editor is not null)
+                {
+                    editor.ClearValue(TemplatedControl.ForegroundProperty);
+                }
+
+                return;
+            }
+
+            var site = (IisSiteInfo)IisSitesComboBox.SelectedItem!;
+            IisSiteDisplayName.Text = site.ShortName;
+            IisSiteDisplayPath.Text = site.PathSuffix;
+            IisSiteDisplay.IsVisible = true;
+            editor!.Foreground = Brushes.Transparent;
         }
 
         private bool MatchesIisSiteSearch(string? search, object? item)

@@ -190,7 +190,7 @@ internal static class CliEntryPoint
             SitePath = site.Path,
             SiteVersion = site.Version,
             IsIisMode = effectiveIisMode,
-            IisSiteName = site.Name,
+            IisSiteName = site.SiteName,
             IisPoolName = site.PoolName,
             ServiceName = settings.ServiceName,
             PackagesPath = settings.PackagesPath,
@@ -563,7 +563,7 @@ internal static class CliEntryPoint
             SitePath = site.Path,
             IsIisMode = effectiveIisMode,
             IisSiteName = site.SiteName,
-            IisPoolName = site.OwnPoolName,
+            IisPoolName = site.PoolName,
             ServiceName = settings.ServiceName,
             InstallPackageData = !cli.HasFlag("no-package-data"),
             IgnoreSqlScriptBackwardCompatibilityCheck = cli.HasFlag("ignore-sql-compatibility"),
@@ -685,7 +685,7 @@ internal static class CliEntryPoint
             {
                 Name = new CreatioHelper.Domain.ValueObjects.ServerName(Environment.MachineName),
                 SiteName = site is not null ? site.SiteName : resolvedName,
-                PoolName = site?.OwnPoolName ?? string.Empty
+                PoolName = site?.PoolName ?? string.Empty
             };
         }
 

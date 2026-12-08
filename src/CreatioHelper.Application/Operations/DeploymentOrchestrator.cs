@@ -101,7 +101,7 @@ public class DeploymentOrchestrator : IDeploymentOrchestrator
 
                 if (options.IsIisMode && string.IsNullOrWhiteSpace(poolName))
                 {
-                    _output.WriteLine("[INFO] The application runs in the pool of its site, so the pool is left running and only the website is stopped.");
+                    _output.WriteLine("[INFO] No application pool is known for this site, so only the website is stopped and started.");
                 }
 
                 var appVersion = options.SiteVersion;

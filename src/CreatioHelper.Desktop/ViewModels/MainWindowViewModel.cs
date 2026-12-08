@@ -982,7 +982,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             Name = new ServerName(Environment.MachineName),
             SiteName = SelectedIisSite.SiteName,
-            PoolName = SelectedIisSite.OwnPoolName
+            PoolName = SelectedIisSite.PoolName
         };
     }
 

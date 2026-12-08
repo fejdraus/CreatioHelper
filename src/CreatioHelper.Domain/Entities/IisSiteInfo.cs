@@ -33,12 +33,6 @@ public class IisSiteInfo
 
     public string SiteName => IsVirtualApp ? Name.Split('/')[0] : Name;
 
-    public bool SharesParentPool => IsVirtualApp
-        && !string.IsNullOrWhiteSpace(PoolName)
-        && string.Equals(PoolName, ParentPoolName, StringComparison.OrdinalIgnoreCase);
-
-    public string OwnPoolName => SharesParentPool ? string.Empty : PoolName;
-
     public string ShortName => IsVirtualApp ? Name.Split('/').Last() : Name;
 
     public string PathSuffix => IsVirtualApp ? $" ({Name})" : string.Empty;
