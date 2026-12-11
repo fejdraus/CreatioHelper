@@ -176,6 +176,19 @@ WHERE t.name = @table AND i.name = @index";
         return value as string;
     }
 
+    public async Task SuspendForeignKeyAsync(ICleanupDbSession session, string parentTable, string constraint, CancellationToken cancellationToken = default)
+    {
+        await RunSchemaScriptAsync(session, $"ALTER TABLE {Quote(parentTable)} NOCHECK CONSTRAINT {Quote(constraint)}", cancellationToken);
+    }
+
+    public async Task<string?> ReadRecoveryModelAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand("SELECT CONVERT(nvarchar(20), DATABASEPROPERTYEX(DB_NAME(), 'Recovery'))", connection) { CommandTimeout = 30 };
+        object? found = await command.ExecuteScalarAsync(cancellationToken);
+        return found as string;
+    }
+
     public async Task RunSchemaScriptAsync(ICleanupDbSession session, string script, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);

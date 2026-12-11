@@ -19,6 +19,8 @@ public interface ICleanupDataRepository
 
     Task<long> CountTotalRowsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
+    Task<long> CountMeasuredRowsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
     Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default);
 
     Task<long> CountSetRowsAsync(ICleanupDbSession session, string setName, CancellationToken cancellationToken = default);

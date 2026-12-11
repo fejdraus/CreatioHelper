@@ -818,14 +818,14 @@ WHERE Id = @id";
         await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET MaterializedRows = " + rows + ", MaterializedOn = SYSDATETIME() WHERE Id = '" + runId + "'", cancellationToken);
     }
 
-    public async Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, IReadOnlyCollection<string> changeKinds, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         var pending = new List<CleanupSchemaChange>();
-        const string sql = @"
+        string sql = $@"
 SELECT Id, ObjectName, ChangeKind, RevertScript
 FROM _ch_cleanup_schema_change
-WHERE RunId = @run AND RevertedOn IS NULL AND ChangeKind IN ('index-restored', 'index-unfiltered')
+WHERE RunId = @run AND RevertedOn IS NULL AND ChangeKind IN ({KindList(changeKinds)})
 ORDER BY AppliedOn DESC";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@run", runId);
@@ -863,6 +863,73 @@ GROUP BY c.RunId";
         }
 
         return runs;
+    }
+
+    public async Task<long> CountAllPendingSchemaChangesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var value = await ScalarAsync(connection, "SELECT COUNT_BIG(*) FROM _ch_cleanup_schema_change WHERE RevertedOn IS NULL", cancellationToken);
+        return Convert.ToInt64(value);
+    }
+
+    private static string KindList(IReadOnlyCollection<string> changeKinds)
+    {
+        if (changeKinds.Count == 0)
+        {
+            return "''";
+        }
+
+        return string.Join(", ", changeKinds.Select(kind => "'" + kind.Replace("'", "''") + "'"));
+    }
+
+    public async Task<IReadOnlyDictionary<string, long>> CountPendingSchemaChangesByKindAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var counted = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        const string sql = @"
+SELECT ChangeKind, COUNT_BIG(*)
+FROM _ch_cleanup_schema_change
+WHERE RunId = @run AND RevertedOn IS NULL
+GROUP BY ChangeKind";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            counted[reader.GetString(0)] = reader.GetInt64(1);
+        }
+
+        return counted;
+    }
+
+    public async Task ResumeRunAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand("UPDATE _ch_cleanup_run SET Status = 'running' WHERE Id = @id", connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@id", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task CancelUnfinishedStepsAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = "UPDATE _ch_cleanup_step SET Status = 'cancelled', FinishedOn = SYSDATETIME() WHERE RunId = @id AND Status IN ('pending', 'running')";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@id", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<Guid?> ReadLastPlannedRunAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT TOP 1 r.Id
+FROM _ch_cleanup_run r
+WHERE r.ProfileJson IS NOT NULL
+  AND EXISTS (SELECT 1 FROM _ch_cleanup_step s WHERE s.RunId = r.Id AND s.UsesStaging IS NOT NULL)
+ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
+        var value = await ScalarAsync(connection, sql, cancellationToken);
+        return value is Guid runId ? runId : null;
     }
 
     public async Task MarkSchemaChangeRevertedAsync(ICleanupDbSession session, Guid changeId, CancellationToken cancellationToken = default)

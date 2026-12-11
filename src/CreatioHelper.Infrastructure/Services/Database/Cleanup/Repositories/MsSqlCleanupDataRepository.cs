@@ -116,6 +116,17 @@ WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'";
         return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
     }
 
+    public async Task<long> CountMeasuredRowsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT ISNULL(SUM(p.row_count), 0)
+FROM sys.dm_db_partition_stats p
+JOIN sys.tables t ON t.object_id = p.object_id
+WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'";
+        return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+    }
+
     public async Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
