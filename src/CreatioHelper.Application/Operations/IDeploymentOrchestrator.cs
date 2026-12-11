@@ -22,4 +22,8 @@ public interface IDeploymentOrchestrator
     Task RestartLocalServerAsync(ServerInfo localServer, string sitePath, string? serviceName, CancellationToken cancellationToken = default);
 
     Task RestartAllIisAsync(IEnumerable<ServerInfo> servers, IDeploymentUiCallbacks? ui = null, CancellationToken cancellationToken = default);
+
+    Task SetAppPoolStateAsync(ServerInfo server, bool start, CancellationToken cancellationToken = default);
+
+    Task SetWebsiteStateAsync(ServerInfo server, bool start, CancellationToken cancellationToken = default);
 }

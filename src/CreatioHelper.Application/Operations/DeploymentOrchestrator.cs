@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.ValueObjects;
@@ -1024,6 +1024,54 @@ public class DeploymentOrchestrator : IDeploymentOrchestrator
         {
             _output.WriteLine($"[ERROR] Failed to stop IIS: {ex.Message}");
         }
+    }
+
+    public async Task SetAppPoolStateAsync(ServerInfo server, bool start, CancellationToken cancellationToken = default)
+    {
+        if (!_iisManager.IsSupported())
+        {
+            _output.WriteLine("[ERROR] IIS is not supported on this platform");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(server.PoolName))
+        {
+            _output.WriteLine("[INFO] No application pool is configured for this site");
+            return;
+        }
+
+        string serverName = string.IsNullOrWhiteSpace(server.Name) ? Environment.MachineName : server.Name;
+        _output.WriteLine($"[INFO] {(start ? "Starting" : "Stopping")} application pool {server.PoolName}...");
+        var result = start
+            ? await _iisManager.StartAppPoolAsync(serverName, server.PoolName, cancellationToken).ConfigureAwait(false)
+            : await _iisManager.StopAppPoolAsync(serverName, server.PoolName, cancellationToken).ConfigureAwait(false);
+        _output.WriteLine(result.IsSuccess
+            ? $"[OK] Application pool {server.PoolName} is {(start ? "started" : "stopped")}."
+            : $"[ERROR] Application pool {server.PoolName} did not change state: {result.ErrorMessage}");
+    }
+
+    public async Task SetWebsiteStateAsync(ServerInfo server, bool start, CancellationToken cancellationToken = default)
+    {
+        if (!_iisManager.IsSupported())
+        {
+            _output.WriteLine("[ERROR] IIS is not supported on this platform");
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(server.SiteName))
+        {
+            _output.WriteLine("[INFO] No website is configured for this site");
+            return;
+        }
+
+        string serverName = string.IsNullOrWhiteSpace(server.Name) ? Environment.MachineName : server.Name;
+        _output.WriteLine($"[INFO] {(start ? "Starting" : "Stopping")} website {server.SiteName}...");
+        var result = start
+            ? await _iisManager.StartWebsiteAsync(serverName, server.SiteName, cancellationToken).ConfigureAwait(false)
+            : await _iisManager.StopWebsiteAsync(serverName, server.SiteName, cancellationToken).ConfigureAwait(false);
+        _output.WriteLine(result.IsSuccess
+            ? $"[OK] Website {server.SiteName} is {(start ? "started" : "stopped")}."
+            : $"[ERROR] Website {server.SiteName} did not change state: {result.ErrorMessage}");
     }
 
     public async Task RestartAllIisAsync(IEnumerable<ServerInfo> servers, IDeploymentUiCallbacks? ui = null, CancellationToken cancellationToken = default)

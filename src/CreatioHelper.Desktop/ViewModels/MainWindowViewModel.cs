@@ -67,8 +67,19 @@ public partial class MainWindowViewModel : ObservableObject
 
     [ObservableProperty] private bool _isLocalStatusVisible;
     [ObservableProperty] private string _localVersionText = "";
-    [ObservableProperty] private string _localPoolStatus = "";
-    [ObservableProperty] private string _localSiteStatus = "";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStartLocalIis))]
+    [NotifyPropertyChangedFor(nameof(CanStopLocalIis))]
+    [NotifyPropertyChangedFor(nameof(CanStartLocalPool))]
+    [NotifyPropertyChangedFor(nameof(CanStopLocalPool))]
+    private string _localPoolStatus = "";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStartLocalIis))]
+    [NotifyPropertyChangedFor(nameof(CanStopLocalIis))]
+    [NotifyPropertyChangedFor(nameof(CanStartLocalSite))]
+    [NotifyPropertyChangedFor(nameof(CanStopLocalSite))]
+    private string _localSiteStatus = "";
     [ObservableProperty] private string _localServiceStatus = "";
     [ObservableProperty] private string _localAppHealth = "";
     [ObservableProperty] private string _localDbName = "";
@@ -141,6 +152,7 @@ public partial class MainWindowViewModel : ObservableObject
                 OnPropertyChanged(nameof(AreControlsEnabled));
                 RefreshSiteOperationsAvailability();
                 OnPropertyChanged(nameof(CanRestartLocalIis));
+                NotifyIisControlsChanged();
                 OnPropertyChanged(nameof(CanRestartLocalService));
                 if (!_operationsService.IsBusy)
                 {
@@ -568,6 +580,32 @@ public partial class MainWindowViewModel : ObservableObject
         !string.IsNullOrWhiteSpace(ServiceName) &&
         !IsBusy;
 
+    private static bool IsStarted(string status) => string.Equals(status, "Started", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsStopped(string status) => string.Equals(status, "Stopped", StringComparison.OrdinalIgnoreCase);
+
+    public bool CanStartLocalPool => CanRestartLocalIis && IsStopped(LocalPoolStatus);
+
+    public bool CanStopLocalPool => CanRestartLocalIis && IsStarted(LocalPoolStatus);
+
+    public bool CanStartLocalSite => CanRestartLocalIis && IsStopped(LocalSiteStatus);
+
+    public bool CanStopLocalSite => CanRestartLocalIis && IsStarted(LocalSiteStatus);
+
+    public bool CanStartLocalIis => CanStartLocalPool && CanStartLocalSite;
+
+    public bool CanStopLocalIis => CanStopLocalPool && CanStopLocalSite;
+
+    private void NotifyIisControlsChanged()
+    {
+        OnPropertyChanged(nameof(CanStartLocalPool));
+        OnPropertyChanged(nameof(CanStopLocalPool));
+        OnPropertyChanged(nameof(CanStartLocalSite));
+        OnPropertyChanged(nameof(CanStopLocalSite));
+        OnPropertyChanged(nameof(CanStartLocalIis));
+        OnPropertyChanged(nameof(CanStopLocalIis));
+    }
+
 
     public ObservableCollection<IisSiteInfo> IisSites { get; } = new();
 
@@ -952,6 +990,53 @@ public partial class MainWindowViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private Task StartLocalIis() => ChangeLocalIisStateAsync(start: true, pool: true, site: true, "Start IIS pool and site");
+
+    [RelayCommand]
+    private Task StopLocalIis() => ChangeLocalIisStateAsync(start: false, pool: true, site: true, "Stop IIS pool and site");
+
+    [RelayCommand]
+    private Task StartLocalPool() => ChangeLocalIisStateAsync(start: true, pool: true, site: false, "Start IIS pool");
+
+    [RelayCommand]
+    private Task StopLocalPool() => ChangeLocalIisStateAsync(start: false, pool: true, site: false, "Stop IIS pool");
+
+    [RelayCommand]
+    private Task StartLocalSite() => ChangeLocalIisStateAsync(start: true, pool: false, site: true, "Start IIS site");
+
+    [RelayCommand]
+    private Task StopLocalSite() => ChangeLocalIisStateAsync(start: false, pool: false, site: true, "Stop IIS site");
+
+    private async Task ChangeLocalIisStateAsync(bool start, bool pool, bool site, string title)
+    {
+        var local = BuildIisServer();
+        if (local is null)
+        {
+            _output.WriteLine("[INFO] No IIS site selected — cannot change its state.");
+            return;
+        }
+
+        _output.Clear();
+        _output.WriteSeparator(title);
+        if (pool && start)
+        {
+            await _operationsService.SetAppPoolStateAsync(local, start: true);
+        }
+
+        if (site)
+        {
+            await _operationsService.SetWebsiteStateAsync(local, start);
+        }
+
+        if (pool && !start)
+        {
+            await _operationsService.SetAppPoolStateAsync(local, start: false);
+        }
+
+        await RefreshLocalStatusAsync();
+    }
+
+    [RelayCommand]
     private async Task RestartLocalService()
     {
         if (!CanRestartLocalService)
@@ -1178,6 +1263,7 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanUseIisBulkOperations));
         OnPropertyChanged(nameof(CanRestartLocalIis));
+        NotifyIisControlsChanged();
         OnPropertyChanged(nameof(CanRestartLocalService));
         OnPropertyChanged(nameof(SkipServerRestartText));
         OnPropertyChanged(nameof(IsSkipServerRestartAvailable));
@@ -1254,6 +1340,7 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedIisSiteVersion));
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanRestartLocalIis));
+        NotifyIisControlsChanged();
         RefreshSiteOperationsAvailability();
         SaveServerSettings();
         RefreshFileDesignMode();

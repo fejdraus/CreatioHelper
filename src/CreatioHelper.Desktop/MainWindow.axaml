@@ -333,15 +333,44 @@
                         Height="32"
                         Margin="10,0,0,0" />
 
-                <Button x:Name="RestartLocalIisButton"
-                        Grid.Column="1"
-                        Content="Restart IIS"
-                        Command="{Binding RestartLocalIisCommand}"
-                        IsVisible="{Binding CanRestartLocalIis}"
-                        Width="140"
-                        Height="32"
-                        Margin="10,0,0,0"
-                        ToolTip.Tip="Restart local IIS application pool and website for the selected site."/>
+                <SplitButton x:Name="RestartLocalIisButton"
+                             Grid.Column="1"
+                             Content="Restart IIS"
+                             Command="{Binding RestartLocalIisCommand}"
+                             IsVisible="{Binding CanRestartLocalIis}"
+                             Width="140"
+                             Height="32"
+                             Margin="10,0,0,0"
+                             ToolTip.Tip="Click: restart the local IIS application pool and website for the selected site. Dropdown: start or stop them, together or one at a time. Only what the current state allows is listed.">
+                    <SplitButton.Flyout>
+                        <MenuFlyout Placement="Bottom">
+                            <MenuItem Header="Start IIS (pool and site)"
+                                      Command="{Binding StartLocalIisCommand}"
+                                      IsVisible="{Binding CanStartLocalIis}"
+                                      ToolTip.Tip="Start the application pool, then the website."/>
+                            <MenuItem Header="Stop IIS (pool and site)"
+                                      Command="{Binding StopLocalIisCommand}"
+                                      IsVisible="{Binding CanStopLocalIis}"
+                                      ToolTip.Tip="Stop the website, then the application pool."/>
+                            <MenuItem Header="Start pool"
+                                      Command="{Binding StartLocalPoolCommand}"
+                                      IsVisible="{Binding CanStartLocalPool}"
+                                      ToolTip.Tip="Start the application pool only, leaving the website as it is."/>
+                            <MenuItem Header="Stop pool"
+                                      Command="{Binding StopLocalPoolCommand}"
+                                      IsVisible="{Binding CanStopLocalPool}"
+                                      ToolTip.Tip="Stop the application pool only, leaving the website as it is."/>
+                            <MenuItem Header="Start site"
+                                      Command="{Binding StartLocalSiteCommand}"
+                                      IsVisible="{Binding CanStartLocalSite}"
+                                      ToolTip.Tip="Start the website only, leaving the application pool as it is."/>
+                            <MenuItem Header="Stop site"
+                                      Command="{Binding StopLocalSiteCommand}"
+                                      IsVisible="{Binding CanStopLocalSite}"
+                                      ToolTip.Tip="Stop the website only, leaving the application pool as it is."/>
+                        </MenuFlyout>
+                    </SplitButton.Flyout>
+                </SplitButton>
 
                 <Button x:Name="RestartLocalServiceButton"
                         Grid.Column="2"

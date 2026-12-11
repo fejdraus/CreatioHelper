@@ -43,4 +43,8 @@ public interface IOperationsService : INotifyPropertyChanged
     /// Restart (stop, wait, start) all IIS sites and application pools for servers in the list
     /// </summary>
     Task RestartAllIisAsync(IEnumerable<ServerInfo> servers);
+
+    Task SetAppPoolStateAsync(ServerInfo server, bool start);
+
+    Task SetWebsiteStateAsync(ServerInfo server, bool start);
 }

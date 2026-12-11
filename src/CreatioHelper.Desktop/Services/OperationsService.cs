@@ -245,6 +245,28 @@ public partial class OperationsService : ObservableObject, IOperationsService
         return _orchestrator.RestartAllIisAsync(servers, callbacks);
     }
 
+    public Task SetAppPoolStateAsync(ServerInfo server, bool start)
+    {
+        if (IsBusy)
+        {
+            _output.WriteLine("[WARN] Another operation is already running.");
+            return Task.CompletedTask;
+        }
+
+        return _orchestrator.SetAppPoolStateAsync(server, start);
+    }
+
+    public Task SetWebsiteStateAsync(ServerInfo server, bool start)
+    {
+        if (IsBusy)
+        {
+            _output.WriteLine("[WARN] Another operation is already running.");
+            return Task.CompletedTask;
+        }
+
+        return _orchestrator.SetWebsiteStateAsync(server, start);
+    }
+
 
     private sealed class DesktopUiCallbacks : IDeploymentUiCallbacks
     {
