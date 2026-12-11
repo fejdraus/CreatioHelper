@@ -49,6 +49,11 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
         return _inner.CountMeasuredRowsAsync(session, cancellationToken);
     }
 
+    public Task<long> CountStagedRowsLeftAsync(ICleanupDbSession session, string table, string stagingSet, string sparedCondition, CancellationToken cancellationToken = default)
+    {
+        return _inner.CountStagedRowsLeftAsync(session, table, stagingSet, sparedCondition, cancellationToken);
+    }
+
     public Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default)
     {
         return _inner.CountProcessStateRowsAsync(session, tables, cancellationToken);

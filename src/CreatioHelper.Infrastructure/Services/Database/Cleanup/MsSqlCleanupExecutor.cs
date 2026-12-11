@@ -141,9 +141,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         var invariants = new List<CleanupInvariantResult>();
         var started = DateTimeOffset.Now;
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
 
         await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken, notes.Add);
         if (!ownership.Held)
@@ -411,9 +410,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     {
         var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
         if (!await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_run", cancellationToken))
         {
             return null;
@@ -438,9 +436,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     {
         var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
         if (!await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_run", cancellationToken))
         {
             return null;
@@ -484,9 +481,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     {
         var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
         await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
         if (!ownership.Held)
         {
@@ -574,9 +570,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     {
         var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
 
         await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
         if (!ownership.Held)
@@ -1706,10 +1701,12 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
             {
                 continue;
             }
-            string spared = CascadeOnlyExclusion(profile, table, "t");
-            string sql = $"SELECT COUNT_BIG(*) FROM {Quote(table)} t JOIN {Quote(staging)} d ON d.Id = t.Id"
-                + (spared.Length > 0 ? " WHERE" + spared.Substring(" AND".Length) : string.Empty);
-            leftovers += Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+            leftovers += await _data.CountStagedRowsLeftAsync(
+                SessionOf(connection),
+                table,
+                staging,
+                CascadeOnlyExclusion(profile, table, "t"),
+                cancellationToken);
         }
 
         results.Add(dryRun
@@ -1829,9 +1826,8 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         {
             workers.Add(Task.Run(async () =>
             {
-                await using var laneConnection = new SqlConnection(connectionString);
-                await laneConnection.OpenAsync(cancellationToken);
-                await ApplySessionOptionsAsync(laneConnection, cancellationToken);
+                await using var laneSession = await _sessions.OpenAsync(connectionString, cancellationToken);
+                var laneConnection = MsSqlCleanupSession.ConnectionOf(laneSession);
                 while (true)
                 {
                     int index = Interlocked.Increment(ref next);
@@ -2591,25 +2587,6 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     }
 
 
-
-    private async Task<long> ExecuteAsync(SqlConnection connection, string sql, CancellationToken cancellationToken, SqlTransaction? transaction = null)
-    {
-        await using var command = new SqlCommand(sql, connection, transaction) { CommandTimeout = 0 };
-        return await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private async Task<object?> ScalarAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
-    {
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        return await command.ExecuteScalarAsync(cancellationToken);
-    }
-
-    private const string SessionOptions = "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON; SET NUMERIC_ROUNDABORT OFF;";
-
-    private Task ApplySessionOptionsAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        return ExecuteAsync(connection, SessionOptions, cancellationToken);
-    }
 
     private static string StructuralKeepPredicate(string table, string alias)
     {

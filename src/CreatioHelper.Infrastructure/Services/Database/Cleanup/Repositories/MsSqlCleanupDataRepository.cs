@@ -127,6 +127,14 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'";
         return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
     }
 
+    public async Task<long> CountStagedRowsLeftAsync(ICleanupDbSession session, string table, string stagingSet, string sparedCondition, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        string sql = $"SELECT COUNT_BIG(*) FROM {Quote(table)} t JOIN {Quote(stagingSet)} d ON d.Id = t.Id"
+            + (sparedCondition.Length > 0 ? " WHERE" + sparedCondition.Substring(" AND".Length) : string.Empty);
+        return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+    }
+
     public async Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
