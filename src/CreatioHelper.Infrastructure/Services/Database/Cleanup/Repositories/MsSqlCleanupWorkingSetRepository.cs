@@ -212,14 +212,16 @@ WHERE NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} d WH
         return await ExecuteAsync(session, sql, cancellationToken);
     }
 
-    public async Task<long> ReleaseKeptLinkAsync(ICleanupDbSession session, string table, string column, string parentTable, string? replacement, CancellationToken cancellationToken = default)
+    public async Task<long> ReleaseKeptLinkAsync(ICleanupDbSession session, string table, string column, string parentTable, string? replacement, int batchSize, CancellationToken cancellationToken = default)
     {
-        string join = $@"
+        string value = replacement is not null ? "'" + replacement.Replace("'", "''") + "'" : "NULL";
+        string guard = replacement is not null ? $"{Environment.NewLine}WHERE c.{Quote(column)} <> {value}" : string.Empty;
+        string sql = $@"
+UPDATE TOP ({batchSize}) c SET c.{Quote(column)} = {value}
 FROM {Quote(table)} c
 JOIN {Quote(NameOf(CleanupSetKind.Keep, table))} k ON k.Id = c.Id
-JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}";
-        string value = replacement is not null ? "'" + replacement.Replace("'", "''") + "'" : "NULL";
-        return await ExecuteAsync(session, $"UPDATE c SET c.{Quote(column)} = {value}{join}", cancellationToken);
+JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}{guard}";
+        return await ExecuteAsync(session, sql, cancellationToken);
     }
 
     public async Task<long> CountKeptLinksToReleaseAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default)

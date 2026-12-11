@@ -802,6 +802,42 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         }
     }
 
+    private static string ReleasingPhase(int pass, long released, string? edge)
+    {
+        string head = $"releasing links of kept rows: pass {pass + 1} of {OrphanPassLimit}";
+        return edge is null
+            ? $"{head}, {released:N0} released so far"
+            : $"{head}, {edge}, {released:N0} released so far";
+    }
+
+    private async Task<long> ReleaseKeptLinkInBatchesAsync(
+        SqlConnection connection,
+        Guid runId,
+        int pass,
+        CleanupPlanStep step,
+        string? replacement,
+        long released,
+        CancellationToken cancellationToken)
+    {
+        long cleared = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            long batch = await _sets.ReleaseKeptLinkAsync(SessionOf(connection), step.Table, step.Column!, step.ParentTable!, replacement, BatchSize, cancellationToken);
+            cleared += batch;
+            if (batch == 0)
+            {
+                return cleared;
+            }
+
+            await _journal.SetPhaseAsync(SessionOf(connection), runId, ReleasingPhase(pass, released + cleared, $"{step.Table}.{step.Column}"), cancellationToken);
+            if (batch < BatchSize)
+            {
+                return cleared;
+            }
+        }
+    }
+
     private async Task ReleaseKeptLinksAsync(
         SqlConnection connection,
         Guid runId,
@@ -850,7 +886,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         for (int pass = 0; pass < OrphanPassLimit; pass++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, $"releasing links of kept rows: pass {pass + 1} of {OrphanPassLimit}, {released:N0} released so far", cancellationToken);
+            await _journal.SetPhaseAsync(SessionOf(connection), runId, ReleasingPhase(pass, released, null), cancellationToken);
             long moved = 0;
             foreach (var edges in outgoing.Values)
             {
@@ -871,7 +907,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                             continue;
                         }
 
-                        long cleared = await _sets.ReleaseKeptLinkAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, replacement, cancellationToken);
+                        long cleared = await ReleaseKeptLinkInBatchesAsync(connection, runId, pass, step, replacement, released, cancellationToken);
                         moved += cleared;
                         released += cleared;
                         continue;
