@@ -72,7 +72,7 @@ public static class ServiceCollectionExtensions
         services.AddTransient<ICleanupDbErrors, MsSqlCleanupDbErrors>();
         services.AddTransient<ICleanupDataRepository, MsSqlCleanupDataRepository>();
         services.AddSingleton<ICleanupSessionFactory, MsSqlCleanupSessionFactory>();
-        services.AddTransient<ICleanupExecutor, MsSqlCleanupExecutor>();
+        services.AddTransient<ICleanupExecutor, CleanupExecutor>();
         services.AddTransient<ICleanupKeepResolver, MsSqlCleanupKeepResolver>();
         services.AddTransient<ICleanupKeepStore, CleanupKeepStore>();
         services.AddTransient<ICleanupOverrideStore, CleanupOverrideStore>();
@@ -138,3 +138,4 @@ public static class ServiceCollectionExtensions
         return services;
     }
 }
+
