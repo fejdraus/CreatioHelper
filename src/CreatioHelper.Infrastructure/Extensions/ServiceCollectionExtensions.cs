@@ -69,6 +69,7 @@ public static class ServiceCollectionExtensions
         services.AddTransient<ICreatioProductRepository, PostgreSqlCreatioProductRepository>();
         services.AddTransient<ICleanupSchemaRepository, MsSqlCleanupSchemaRepository>();
         services.AddTransient<ICleanupWorkingSetRepository, MsSqlCleanupWorkingSetRepository>();
+        services.AddTransient<ICleanupDbErrors, MsSqlCleanupDbErrors>();
         services.AddTransient<ICleanupDataRepository, MsSqlCleanupDataRepository>();
         services.AddSingleton<ICleanupSessionFactory, MsSqlCleanupSessionFactory>();
         services.AddTransient<ICleanupExecutor, MsSqlCleanupExecutor>();

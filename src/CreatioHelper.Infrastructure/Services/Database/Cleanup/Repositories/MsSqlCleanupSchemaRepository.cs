@@ -181,6 +181,11 @@ WHERE t.name = @table AND i.name = @index";
         await RunSchemaScriptAsync(session, $"ALTER TABLE {Quote(parentTable)} NOCHECK CONSTRAINT {Quote(constraint)}", cancellationToken);
     }
 
+    public async Task<ICleanupRunLock> TakeRunLockAsync(ICleanupDbSession session, TimeSpan wait, Action<string>? report, CancellationToken cancellationToken = default)
+    {
+        return await CleanupDatabaseLock.TakeAsync(session, wait, cancellationToken, report);
+    }
+
     public async Task<string?> ReadRecoveryModelAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);

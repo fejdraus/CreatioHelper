@@ -79,14 +79,14 @@ EXEC sp_executesql @sql;");
         await using var second = new SqlConnection(MsSqlConnectionStrings.Normalize(Probe));
         await second.OpenAsync();
 
-        await using (var mine = await CleanupDatabaseLock.TakeAsync(first, TimeSpan.FromSeconds(1), CancellationToken.None))
+        await using (var mine = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(first, first.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None))
         {
             Assert.True(mine.Held);
-            await using var theirs = await CleanupDatabaseLock.TakeAsync(second, TimeSpan.FromSeconds(1), CancellationToken.None);
+            await using var theirs = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(second, second.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None);
             Assert.False(theirs.Held);
         }
 
-        await using var afterRelease = await CleanupDatabaseLock.TakeAsync(second, TimeSpan.FromSeconds(1), CancellationToken.None);
+        await using var afterRelease = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(second, second.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None);
         Assert.True(afterRelease.Held);
     }
 
@@ -230,3 +230,4 @@ WHERE Id = '{interrupted}';");
             0);
     }
 }
+

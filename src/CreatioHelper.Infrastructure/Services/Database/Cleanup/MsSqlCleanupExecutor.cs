@@ -54,8 +54,9 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     private readonly ICleanupSessionFactory _sessions;
     private readonly ICleanupWorkingSetRepository _sets;
     private readonly ICleanupDataRepository _data;
+    private readonly ICleanupDbErrors _errors;
 
-    public MsSqlCleanupExecutor(IAppSettingsManager appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data)
+    public MsSqlCleanupExecutor(IAppSettingsManager appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data, ICleanupDbErrors errors)
     {
         _appSettings = appSettings;
         _journal = journal;
@@ -63,6 +64,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         _sessions = sessions;
         _sets = sets;
         _data = data;
+        _errors = errors;
     }
 
     public MsSqlCleanupExecutor()
@@ -73,6 +75,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         _sessions = new MsSqlCleanupSessionFactory();
         _sets = new MsSqlCleanupWorkingSetRepository();
         _data = new MsSqlCleanupDataRepository();
+        _errors = new MsSqlCleanupDbErrors();
     }
 
     private int OrphanProbeLanes
@@ -144,7 +147,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
         var connection = MsSqlCleanupSession.ConnectionOf(session);
 
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken, notes.Add);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, notes.Add, cancellationToken);
         if (!ownership.Held)
         {
             return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
@@ -223,7 +226,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
             await _journal.AppendRunLogAsync(SessionOf(connection), runId, new List<string> { logRisk }, cancellationToken);
         }
 
-        await using var heartbeat = new RunHeartbeat(_sessions, _journal, builder.ConnectionString, runId);
+        await using var heartbeat = new RunHeartbeat(_sessions, _journal, _errors, builder.ConnectionString, runId);
 
         if (carried is not null)
         {
@@ -317,15 +320,15 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                             affected = await RunStepAsync(connection, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, SuspendUpdateTriggers, ContentTriggersOf(plan, step.Table), cancellationToken);
                             break;
                         }
-                        catch (SqlException transientError) when (IsTransient(transientError) && attempt < TransientRetries)
+                        catch (Exception transientError) when (_errors.Classify(transientError) == CleanupDbFailure.Transient && attempt < TransientRetries)
                         {
                             attempt++;
-                            notes.Add($"step {step.Order} {step.Table}: {DescribeTransient(transientError)} on attempt {attempt}, retrying after {attempt} second(s); another process holds locks on this database");
+                            notes.Add($"step {step.Order} {step.Table}: {_errors.DescribeTransient(transientError)} on attempt {attempt}, retrying after {attempt} second(s); another process holds locks on this database");
                             await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
                         }
-                        catch (SqlException conflict) when (IsReferenceConflict(conflict) && releasedConstraints.Count < ReferenceConflictReleases)
+                        catch (Exception conflict) when (_errors.Classify(conflict) == CleanupDbFailure.ReferenceConflict && releasedConstraints.Count < ReferenceConflictReleases)
                         {
-                            string? constraint = ReadConflictingConstraint(conflict);
+                            string? constraint = _errors.ReadConflictingConstraint(conflict);
                             if (constraint is null || !releasedConstraints.Add(constraint))
                             {
                                 throw;
@@ -337,7 +340,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                             }
                             notes.Add($"step {step.Order} {step.Table}: foreign key {constraint} held the delete back because a row still pointed at a record this run deletes, which the plan could not see when it was built {(int)(DateTimeOffset.Now - started).TotalMinutes} minute(s) earlier; the step was repeated after deleting {released}, because the record it described is deleted by this run and no reference can take its place");
                         }
-                        catch (SqlException options) when (IsSetOptionsConflict(options) && !filtersDropped)
+                        catch (Exception options) when (_errors.Classify(options) == CleanupDbFailure.SetOptionsConflict && !filtersDropped)
                         {
                             filtersDropped = true;
                             string? dropped = await DropFiltersReachedByTriggersAsync(connection, runId, step.Table, cancellationToken);
@@ -351,7 +354,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     affectedTotal += affected;
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, affected, "done", null));
                 }
-                catch (SqlException ex)
+                catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, 0, "failed", ex.Message));
                     await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "failed", planned, 0, ex.Message, cancellationToken);
@@ -468,7 +471,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     public async Task<int> StorePlanAsync(string connectionString, CleanupPlan plan, CleanupProfile profile, CancellationToken cancellationToken = default)
     {
         await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.ConnectionOf(session), LockWait, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             throw new InvalidOperationException("the plan was not kept: a cleanup owns this database right now, and replacing the stored plan under it would take away the plan that run plans to resume. Wait for it to finish, then press Build plan again");
@@ -483,7 +486,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 
         await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             return new CleanupTableRemoval(false, "a cleanup owns this database right now: it holds the cleanup lock, and dropping the tables under it would destroy the records needed to finish or undo that run, so the cleanup tables stay");
@@ -573,7 +576,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         await using var session = await _sessions.OpenAsync(builder.ConnectionString, cancellationToken);
         var connection = MsSqlCleanupSession.ConnectionOf(session);
 
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             return "a cleanup owns this database right now: it holds the cleanup lock, so closing its run from here would leave it writing into a journal that says it is over. Wait for it to finish";
@@ -2036,7 +2039,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                         : $"ALTER TABLE {Quote(key.ParentTable)} WITH CHECK CHECK CONSTRAINT {Quote(key.Name)};",
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{key.ParentTable}.{key.Name}: {ex.Message}");
             }
@@ -2108,7 +2111,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     $"ALTER INDEX {Quote(candidate.Index)} ON {Quote(candidate.Table)} DISABLE;",
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{candidate.Table}.{candidate.Index}: {ex.Message}");
             }
@@ -2192,7 +2195,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     BuildRefilterIndexScript(script, candidate.Filter),
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{candidate.Table}.{candidate.Index}: {ex.Message}");
             }
@@ -2387,7 +2390,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                 await _journal.MarkSchemaChangeRevertedAsync(SessionOf(connection), change.Id, cancellationToken);
                 reverted++;
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{change.ObjectName}: {ex.Message}");
             }
@@ -2465,17 +2468,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 
     private const int TransientRetries = 5;
 
-    private static bool IsTransient(SqlException error)
-    {
-        return error.Number is 1205 or 1222 or -2;
-    }
-
     private const int ReferenceConflictReleases = 8;
-
-    private static bool IsSetOptionsConflict(SqlException error)
-    {
-        return error.Number == 1934;
-    }
 
     private async Task<string?> DropFiltersReachedByTriggersAsync(
         SqlConnection connection,
@@ -2517,28 +2510,6 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         return string.Join(", ", dropped);
     }
 
-    private static bool IsReferenceConflict(SqlException error)
-    {
-        return error.Number == 547 && error.Message.Contains("REFERENCE constraint", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string? ReadConflictingConstraint(SqlException error)
-    {
-        const string marker = "REFERENCE constraint \"";
-        int start = error.Message.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-        if (start < 0)
-        {
-            return null;
-        }
-        start += marker.Length;
-        int end = error.Message.IndexOf('"', start);
-        if (end < 0)
-        {
-            return null;
-        }
-        return error.Message[start..end];
-    }
-
     private async Task<string?> ReleaseConflictingReferenceAsync(
         SqlConnection connection,
         CleanupPlanStep step,
@@ -2574,16 +2545,6 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         }
 
         return $"{released:N0} row(s) of {end.ChildTable} that pointed at it through {end.ChildColumn}";
-    }
-
-    private static string DescribeTransient(SqlException error)
-    {
-        return error.Number switch
-        {
-            1205 => "the server chose this statement as a deadlock victim",
-            1222 => "the statement timed out waiting for a lock",
-            _ => "the statement timed out"
-        };
     }
 
 
@@ -2649,16 +2610,18 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         private readonly CancellationTokenSource _stop = new();
         private readonly ICleanupSessionFactory _sessions;
         private readonly ICleanupJournalRepository _journal;
+        private readonly ICleanupDbErrors _errors;
         private readonly string _connectionString;
         private readonly Guid _runId;
         private readonly Task _loop;
         private string? _failure;
         private CleanupCurrentStep? _step;
 
-        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, string connectionString, Guid runId)
+        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, ICleanupDbErrors errors, string connectionString, Guid runId)
         {
             _sessions = sessions;
             _journal = journal;
+            _errors = errors;
             _connectionString = connectionString;
             _runId = runId;
             _loop = BeatAsync(connectionString, runId);
@@ -2693,7 +2656,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                 {
                     return;
                 }
-                catch (SqlException ex)
+                catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
                 {
                     _failure = ex.Message;
                 }
@@ -2717,7 +2680,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                 await using var session = await _sessions.OpenAsync(_connectionString, CancellationToken.None);
                 await _journal.ClearHeartbeatAsync(session, _runId, CancellationToken.None);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 _failure ??= "the run stays marked as alive in the journal, and another cleanup has to wait for that mark to go stale: " + ex.Message;
             }
@@ -2726,3 +2689,6 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         }
     }
 }
+
+
+

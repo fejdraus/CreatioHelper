@@ -165,7 +165,7 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
         var settings = new Mock<IAppSettingsManager>();
         settings.Setup(x => x.Load()).Returns(new AppSettings { OrphanProbeLanes = 1 });
         return new MsSqlCleanupExecutor(settings.Object, Journal, Schema, new MsSqlCleanupSessionFactory(), Sets,
-            new CleanupSyntheticDataRepository());
+            new CleanupSyntheticDataRepository(), new MsSqlCleanupDbErrors());
     }
 
     public Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null)
