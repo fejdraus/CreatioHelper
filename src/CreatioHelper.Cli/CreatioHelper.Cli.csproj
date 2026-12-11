@@ -6,7 +6,7 @@
         <ImplicitUsings>enable</ImplicitUsings>
         <AssemblyName>creatio-helper-cli</AssemblyName>
         <RootNamespace>CreatioHelper.Cli</RootNamespace>
-        <Version>1.2.3</Version>
+        <Version>1.2.4</Version>
         <LangVersion>default</LangVersion>
         <IsAotCompatible>true</IsAotCompatible>
     </PropertyGroup>
@@ -37,3 +37,4 @@
     <InternalsVisibleTo Include="CreatioHelper.Tests" />
   </ItemGroup>
 </Project>
+
