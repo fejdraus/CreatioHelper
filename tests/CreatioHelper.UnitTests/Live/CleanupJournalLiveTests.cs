@@ -79,14 +79,14 @@ EXEC sp_executesql @sql;");
         await using var second = new SqlConnection(MsSqlConnectionStrings.Normalize(Probe));
         await second.OpenAsync();
 
-        await using (var mine = await CleanupDatabaseLock.TakeAsync(first, TimeSpan.FromSeconds(1), CancellationToken.None))
+        await using (var mine = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(first, first.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None))
         {
             Assert.True(mine.Held);
-            await using var theirs = await CleanupDatabaseLock.TakeAsync(second, TimeSpan.FromSeconds(1), CancellationToken.None);
+            await using var theirs = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(second, second.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None);
             Assert.False(theirs.Held);
         }
 
-        await using var afterRelease = await CleanupDatabaseLock.TakeAsync(second, TimeSpan.FromSeconds(1), CancellationToken.None);
+        await using var afterRelease = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.Wrap(second, second.ConnectionString), TimeSpan.FromSeconds(1), CancellationToken.None);
         Assert.True(afterRelease.Held);
     }
 
@@ -130,7 +130,7 @@ INSERT INTO _ch_cleanup_schema_change (Id, RunId, ObjectName, ChangeKind, Applie
 VALUES (NEWID(), NEWID(), 'IX_Contact_Name', 'index', SYSDATETIME(), NULL, 'CREATE INDEX IX_Contact_Name ON Contact (Name);');
 DROP TABLE _ch_cleanup_run;");
 
-        var outcome = await new MsSqlCleanupExecutor().RemoveOwnTablesAsync(Probe, CancellationToken.None);
+        var outcome = await MsSqlCleanup.Executor().RemoveOwnTablesAsync(Probe, CancellationToken.None);
 
         Assert.False(outcome.Removed, outcome.Note);
         Assert.Contains("waiting to be put back", outcome.Note);
@@ -162,7 +162,7 @@ WHERE Id = '{interrupted}';");
             await journal.StorePlanOnlyAsync(session, Guid.NewGuid(), PlanOf("Contact", "TR_Contact_Delete"), Profile(), CancellationToken.None);
         }
 
-        var loaded = await new MsSqlCleanupExecutor().ReadLastPlanAsync(Probe, CancellationToken.None);
+        var loaded = await MsSqlCleanup.Executor().ReadLastPlanAsync(Probe, CancellationToken.None);
 
         Assert.NotNull(loaded);
         Assert.Equal(interrupted, loaded!.RunId);
@@ -230,3 +230,5 @@ WHERE Id = '{interrupted}';");
             0);
     }
 }
+
+

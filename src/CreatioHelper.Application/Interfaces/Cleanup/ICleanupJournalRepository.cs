@@ -58,11 +58,21 @@ public interface ICleanupJournalRepository
 
     Task RecordSchemaChangeAsync(ICleanupDbSession session, Guid runId, string objectName, string changeKind, string revertScript, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, IReadOnlyCollection<string> changeKinds, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyDictionary<string, long>> CountPendingSchemaChangesByKindAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
+    Task ResumeRunAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
+    Task CancelUnfinishedStepsAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
+    Task<Guid?> ReadLastPlannedRunAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<Guid>> ReadRunsWithPendingSchemaChangesAsync(ICleanupDbSession session, bool closedOnly, CancellationToken cancellationToken = default);
 
     Task MarkSchemaChangeRevertedAsync(ICleanupDbSession session, Guid changeId, CancellationToken cancellationToken = default);
 
     Task<long> CountPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
+    Task<long> CountAllPendingSchemaChangesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 }

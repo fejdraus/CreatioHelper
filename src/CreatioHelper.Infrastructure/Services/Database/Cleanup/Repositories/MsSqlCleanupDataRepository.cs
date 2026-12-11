@@ -116,6 +116,25 @@ WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name NOT LIKE '[_]ch[_]%'";
         return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
     }
 
+    public async Task<long> CountMeasuredRowsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT ISNULL(SUM(p.row_count), 0)
+FROM sys.dm_db_partition_stats p
+JOIN sys.tables t ON t.object_id = p.object_id
+WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'";
+        return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+    }
+
+    public async Task<long> CountStagedRowsLeftAsync(ICleanupDbSession session, string table, string stagingSet, string sparedCondition, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        string sql = $"SELECT COUNT_BIG(*) FROM {Quote(table)} t JOIN {Quote(stagingSet)} d ON d.Id = t.Id"
+            + (sparedCondition.Length > 0 ? " WHERE" + sparedCondition.Substring(" AND".Length) : string.Empty);
+        return Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+    }
+
     public async Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);

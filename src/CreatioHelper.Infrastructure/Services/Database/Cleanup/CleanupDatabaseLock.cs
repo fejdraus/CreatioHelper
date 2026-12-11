@@ -1,8 +1,10 @@
+using CreatioHelper.Application.Interfaces.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 using Microsoft.Data.SqlClient;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
-public sealed class CleanupDatabaseLock : IAsyncDisposable
+public sealed class CleanupDatabaseLock : ICleanupRunLock
 {
     private const string Resource = "CreatioHelper.Cleanup";
 
@@ -18,11 +20,12 @@ public sealed class CleanupDatabaseLock : IAsyncDisposable
     public bool Held => _connection is not null;
 
     public static async Task<CleanupDatabaseLock> TakeAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         TimeSpan wait,
         CancellationToken cancellationToken,
         Action<string>? report = null)
     {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
         await using var command = new SqlCommand("sp_getapplock", connection)
         {
             CommandType = System.Data.CommandType.StoredProcedure,

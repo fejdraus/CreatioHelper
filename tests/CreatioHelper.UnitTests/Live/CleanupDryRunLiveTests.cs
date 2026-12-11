@@ -129,7 +129,7 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
         }
 
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new MsSqlCleanupExecutor().ExecuteAsync(
+            MsSqlCleanup.Executor().ExecuteAsync(
                 Probe,
                 IntrospectionWithAMandatoryHolder(),
                 PlanWithAMandatoryHolder(fingerprint),
@@ -158,7 +158,7 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
             fingerprint = await schema.ReadFingerprintAsync(session, CancellationToken.None);
         }
 
-        var result = await new MsSqlCleanupExecutor().ExecuteAsync(
+        var result = await MsSqlCleanup.Executor().ExecuteAsync(
             Probe,
             Introspection(),
             Plan(fingerprint),
@@ -208,7 +208,7 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
             fingerprint = await schema.ReadFingerprintAsync(session, CancellationToken.None);
         }
 
-        var result = await new MsSqlCleanupExecutor().ExecuteAsync(
+        var result = await MsSqlCleanup.Executor().ExecuteAsync(
             Probe,
             Introspection(),
             Plan(fingerprint, "a_database_of_its_own"),
@@ -312,3 +312,4 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
         return await command.ExecuteScalarAsync();
     }
 }
+

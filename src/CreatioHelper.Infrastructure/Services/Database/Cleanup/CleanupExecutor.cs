@@ -6,16 +6,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Interfaces.Cleanup;
-using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.Data.SqlClient;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
-public sealed class MsSqlCleanupExecutor : ICleanupExecutor
+public sealed class CleanupExecutor : ICleanupExecutor
 {
 
     private const int BatchSize = 20000;
@@ -27,6 +25,11 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     private const string IndexUnfilterChangeKind = "index-unfiltered";
     private const string CascadeSuspendChangeKind = "cascade-suspended";
     private const string TriggerHoldChangeKind = "trigger-held";
+    private static readonly string[] IndexChangeKinds = [IndexRestoreChangeKind, IndexUnfilterChangeKind];
+
+    private static readonly string[] RevertableChangeKinds =
+        [IndexRestoreChangeKind, IndexUnfilterChangeKind, CascadeSuspendChangeKind, TriggerHoldChangeKind];
+
     private const int HeartbeatSeconds = 30;
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(10);
 
@@ -49,8 +52,9 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
     private readonly ICleanupSessionFactory _sessions;
     private readonly ICleanupWorkingSetRepository _sets;
     private readonly ICleanupDataRepository _data;
+    private readonly ICleanupDbErrors _errors;
 
-    public MsSqlCleanupExecutor(IAppSettingsManager appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data)
+    public CleanupExecutor(IAppSettingsManager? appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data, ICleanupDbErrors errors)
     {
         _appSettings = appSettings;
         _journal = journal;
@@ -58,16 +62,7 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         _sessions = sessions;
         _sets = sets;
         _data = data;
-    }
-
-    public MsSqlCleanupExecutor()
-    {
-        _appSettings = null;
-        _journal = new MsSqlCleanupJournalRepository();
-        _schema = new MsSqlCleanupSchemaRepository();
-        _sessions = new MsSqlCleanupSessionFactory();
-        _sets = new MsSqlCleanupWorkingSetRepository();
-        _data = new MsSqlCleanupDataRepository();
+        _errors = errors;
     }
 
     private int OrphanProbeLanes
@@ -129,60 +124,57 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         bool resume,
         CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
         var notes = new List<string>();
         var stepResults = new List<CleanupStepResult>();
         var invariants = new List<CleanupInvariantResult>();
         var started = DateTimeOffset.Now;
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
 
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken, notes.Add);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, notes.Add, cancellationToken);
         if (!ownership.Held)
         {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+            return new CleanupRunResult(Guid.Empty, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 "database-busy", 0, 0, 0, 0, stepResults, invariants,
                 new List<string> { "another cleanup owns this database right now: it holds the cleanup lock, so starting a second one could run the same steps twice or remove the tables this one needs. Wait for it to finish" });
         }
 
-        await _journal.EnsureJournalAsync(SessionOf(connection), cancellationToken);
-        await _journal.EnsureResumeColumnsAsync(SessionOf(connection), cancellationToken);
-        await _journal.EnsureProgressColumnsAsync(SessionOf(connection), cancellationToken);
+        await _journal.EnsureJournalAsync(session, cancellationToken);
+        await _journal.EnsureResumeColumnsAsync(session, cancellationToken);
+        await _journal.EnsureProgressColumnsAsync(session, cancellationToken);
 
-        await RevertClosedRunIndexChangesAsync(connection, notes, cancellationToken);
+        await RevertClosedRunIndexChangesAsync(session, notes, cancellationToken);
 
-        var unfinished = await _journal.ReadUnfinishedRunAsync(SessionOf(connection), cancellationToken);
+        var unfinished = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
 
-        string liveFingerprint = await _schema.ReadFingerprintAsync(SessionOf(connection), cancellationToken);
+        string liveFingerprint = await _schema.ReadFingerprintAsync(session, cancellationToken);
         if (!string.Equals(liveFingerprint, plan.SchemaFingerprint, StringComparison.OrdinalIgnoreCase))
         {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+            return new CleanupRunResult(Guid.Empty, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 "stale-plan", 0, 0, 0, 0, stepResults, invariants,
                 new List<string> { "the schema changed after the plan was built: run the planner again" });
         }
 
         if (!string.IsNullOrWhiteSpace(plan.Database)
-            && !string.Equals(plan.Database, connection.Database, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(plan.Database, session.Database, StringComparison.OrdinalIgnoreCase))
         {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+            return new CleanupRunResult(Guid.Empty, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 "other-database", 0, 0, 0, 0, stepResults, invariants,
-                new List<string> { $"this plan was built for {plan.Database} and this connection opens {connection.Database}: the decisions and the step list belong to the database they were built from, and two databases restored from one backup carry the same schema, so the fingerprint cannot tell them apart. Build the plan again for {connection.Database}" });
+                new List<string> { $"this plan was built for {plan.Database} and this connection opens {session.Database}: the decisions and the step list belong to the database they were built from, and two databases restored from one backup carry the same schema, so the fingerprint cannot tell them apart. Build the plan again for {session.Database}" });
         }
 
         var withoutTarget = TablesWithoutRepointTarget(plan, profile);
         if (withoutTarget.Count > 0)
         {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+            return new CleanupRunResult(Guid.Empty, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 "no-repoint-target", 0, 0, 0, 0, stepResults, invariants,
                 new List<string> { "no kept record is marked as the target of the repoint for: " + string.Join(", ", withoutTarget) + ". References of surviving rows to deleted records of these tables would be emptied. Mark one kept record per table as the target, then build the plan again" });
         }
 
-        if (unfinished is not null && await _journal.IsRunAliveAsync(SessionOf(connection), unfinished.Value, cancellationToken))
+        if (unfinished is not null && await _journal.IsRunAliveAsync(session, unfinished.Value, cancellationToken))
         {
-            return new CleanupRunResult(Guid.Empty, connection.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+            return new CleanupRunResult(Guid.Empty, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 "run-in-progress", 0, 0, 0, 0, stepResults, invariants,
                 new List<string> { $"run {unfinished.Value} of this database is being executed right now by another cleanup: it reported itself alive less than {HeartbeatStaleSeconds / 60} minute(s) ago. Starting a second one would run the same steps twice. Wait for it, or cancel the run if you know the process behind it is gone" });
         }
@@ -194,14 +186,14 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         long materialized;
         var alreadyDone = new HashSet<int>();
 
-        var carried = unfinished is null ? null : await _journal.ReadResumeStateAsync(SessionOf(connection), unfinished.Value, cancellationToken);
+        var carried = unfinished is null ? null : await _journal.ReadResumeStateAsync(session, unfinished.Value, cancellationToken);
         if (unfinished is not null
             && (carried is null
                 || !string.Equals(carried.Fingerprint, liveFingerprint, StringComparison.OrdinalIgnoreCase)))
         {
             notes.Add($"run {unfinished.Value} cannot be continued: its journal holds no finished preparation, no decisions of its own or a different schema, so it is closed and the cleanup starts a new one");
-            await RevertIndexChangesAsync(connection, unfinished.Value, notes, cancellationToken);
-            await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET Status = 'cancelled', FinishedOn = SYSDATETIME() WHERE Id = '" + unfinished.Value + "'", cancellationToken);
+            await RevertIndexChangesAsync(session, unfinished.Value, notes, cancellationToken);
+            await _journal.CloseRunAsync(session, unfinished.Value, "cancelled", cancellationToken);
             carried = null;
             unfinished = null;
         }
@@ -209,17 +201,17 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         runId = carried is not null ? unfinished!.Value : Guid.NewGuid();
         if (carried is null)
         {
-            await _journal.InsertRunAsync(SessionOf(connection), runId, plan, profile, dryRun, cancellationToken);
+            await _journal.InsertRunAsync(session, runId, plan, profile, dryRun, cancellationToken);
         }
 
-        string? logRisk = await DescribeTransactionLogRiskAsync(connection, cancellationToken);
+        string? logRisk = await DescribeTransactionLogRiskAsync(session, cancellationToken);
         if (logRisk is not null)
         {
             notes.Add(logRisk);
-            await _journal.AppendRunLogAsync(SessionOf(connection), runId, new List<string> { logRisk }, cancellationToken);
+            await _journal.AppendRunLogAsync(session, runId, new List<string> { logRisk }, cancellationToken);
         }
 
-        await using var heartbeat = new RunHeartbeat(_sessions, _journal, builder.ConnectionString, runId);
+        await using var heartbeat = new RunHeartbeat(_sessions, _journal, _errors, session.ConnectionString, runId);
 
         if (carried is not null)
         {
@@ -229,18 +221,18 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
             plan = carried.Plan;
             profile = carried.Profile;
             notes.Add($"the cleanup carries on from what the database records: the plan and the decisions are restored from the journal of run {runId}, {alreadyDone.Count} of {plan.Steps.Count} step(s) are already marked done, the working sets are reused as they are");
-            await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET Status = 'running' WHERE Id = '" + runId + "'", cancellationToken);
+            await _journal.ResumeRunAsync(session, runId, cancellationToken);
         }
         else
         {
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, "measuring the database before the run", cancellationToken);
-            before = await SnapshotAsync(connection, builder.ConnectionString, probes, lanes, runId, "measuring the database before the run", cancellationToken);
-            await _journal.SaveBeforeAsync(SessionOf(connection), runId, before, cancellationToken);
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, $"writing the step list: {plan.Steps.Count:N0} step(s)", cancellationToken);
-            await _journal.InsertStepsAsync(SessionOf(connection), runId, plan, cancellationToken);
-            materialized = await MaterializeAsync(connection, runId, introspection, plan, profile, dryRun, notes, cancellationToken);
-            await ExecuteAsync(connection, "UPDATE _ch_cleanup_run SET MaterializedRows = " + materialized + ", MaterializedOn = SYSDATETIME() WHERE Id = '" + runId + "'", cancellationToken);
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, string.Empty, cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, "measuring the database before the run", cancellationToken);
+            before = await SnapshotAsync(session, session.ConnectionString, probes, lanes, runId, "measuring the database before the run", cancellationToken);
+            await _journal.SaveBeforeAsync(session, runId, before, cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, $"writing the step list: {plan.Steps.Count:N0} step(s)", cancellationToken);
+            await _journal.InsertStepsAsync(session, runId, plan, cancellationToken);
+            materialized = await MaterializeAsync(session, runId, introspection, plan, profile, dryRun, notes, cancellationToken);
+            await _journal.SaveMaterializedAsync(session, runId, materialized, cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
         }
 
         long affectedTotal = 0;
@@ -248,28 +240,28 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         {
             foreach (var step in plan.Steps)
             {
-                long planned = await CountStagingAsync(connection, introspection, profile, step, cancellationToken);
+                long planned = await CountStagingAsync(session, introspection, profile, step, cancellationToken);
                 stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, 0, "dry-run", null));
-                await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "skipped", planned, 0, "dry run", cancellationToken);
+                await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", planned, 0, "dry run", cancellationToken);
             }
-            await _journal.CloseRunAsync(SessionOf(connection), runId, "dry-run", cancellationToken);
+            await _journal.CloseRunAsync(session, runId, "dry-run", cancellationToken);
         }
         else
         {
             if (RestoreDisabledIndexes)
             {
-                await RestoreDisabledIndexesAsync(connection, runId, plan, alreadyDone, notes, cancellationToken);
+                await RestoreDisabledIndexesAsync(session, runId, plan, alreadyDone, notes, cancellationToken);
             }
             if (RebuildEmptyFilteredIndexes)
             {
-                await RebuildEmptyFilteredIndexesAsync(connection, runId, plan, alreadyDone, notes, cancellationToken);
+                await RebuildEmptyFilteredIndexesAsync(session, runId, plan, alreadyDone, notes, cancellationToken);
             }
 
-            await SuspendHeavyCascadesAsync(connection, introspection, runId, plan, alreadyDone, notes, cancellationToken);
+            await SuspendHeavyCascadesAsync(session, introspection, runId, plan, alreadyDone, notes, cancellationToken);
 
-            var supervisor = await _data.ReadSupervisorContactAsync(SessionOf(connection), cancellationToken);
-            var supervisorUnit = await _data.ReadSupervisorUnitAsync(SessionOf(connection), cancellationToken);
-            var ownCompany = await ReadOwnCompanyAsync(connection, profile, cancellationToken);
+            var supervisor = await _data.ReadSupervisorContactAsync(session, cancellationToken);
+            var supervisorUnit = await _data.ReadSupervisorUnitAsync(session, cancellationToken);
+            var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
             foreach (var step in plan.Steps)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -278,25 +270,25 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     continue;
                 }
                 heartbeat.OnStep(step);
-                if (!await _schema.ObjectExistsAsync(SessionOf(connection), step.Table, cancellationToken))
+                if (!await _schema.ObjectExistsAsync(session, step.Table, cancellationToken))
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "the table no longer exists: the schema changed after the plan was built"));
-                    await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "skipped", 0, 0, "table is gone", cancellationToken);
+                    await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "table is gone", cancellationToken);
                     continue;
                 }
 
-                if (step.ParentTable is not null && !await _schema.ObjectExistsAsync(SessionOf(connection), step.ParentTable, cancellationToken))
+                if (step.ParentTable is not null && !await _schema.ObjectExistsAsync(session, step.ParentTable, cancellationToken))
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "the referenced table no longer exists: the schema changed after the plan was built"));
-                    await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "skipped", 0, 0, "referenced table is gone", cancellationToken);
+                    await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "referenced table is gone", cancellationToken);
                     continue;
                 }
 
-                long planned = await CountStagingAsync(connection, introspection, profile, step, cancellationToken);
+                long planned = await CountStagingAsync(session, introspection, profile, step, cancellationToken);
                 if (planned == 0)
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "nothing to do"));
-                    await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "skipped", 0, 0, "nothing to do", cancellationToken);
+                    await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "nothing to do", cancellationToken);
                     continue;
                 }
 
@@ -310,33 +302,33 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     {
                         try
                         {
-                            affected = await RunStepAsync(connection, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, SuspendUpdateTriggers, ContentTriggersOf(plan, step.Table), cancellationToken);
+                            affected = await RunStepAsync(session, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, SuspendUpdateTriggers, ContentTriggersOf(plan, step.Table), cancellationToken);
                             break;
                         }
-                        catch (SqlException transientError) when (IsTransient(transientError) && attempt < TransientRetries)
+                        catch (Exception transientError) when (_errors.Classify(transientError) == CleanupDbFailure.Transient && attempt < TransientRetries)
                         {
                             attempt++;
-                            notes.Add($"step {step.Order} {step.Table}: {DescribeTransient(transientError)} on attempt {attempt}, retrying after {attempt} second(s); another process holds locks on this database");
+                            notes.Add($"step {step.Order} {step.Table}: {_errors.DescribeTransient(transientError)} on attempt {attempt}, retrying after {attempt} second(s); another process holds locks on this database");
                             await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
                         }
-                        catch (SqlException conflict) when (IsReferenceConflict(conflict) && releasedConstraints.Count < ReferenceConflictReleases)
+                        catch (Exception conflict) when (_errors.Classify(conflict) == CleanupDbFailure.ReferenceConflict && releasedConstraints.Count < ReferenceConflictReleases)
                         {
-                            string? constraint = ReadConflictingConstraint(conflict);
+                            string? constraint = _errors.ReadConflictingConstraint(conflict);
                             if (constraint is null || !releasedConstraints.Add(constraint))
                             {
                                 throw;
                             }
-                            string? released = await ReleaseConflictingReferenceAsync(connection, step, constraint, cancellationToken);
+                            string? released = await ReleaseConflictingReferenceAsync(session, step, constraint, cancellationToken);
                             if (released is null)
                             {
                                 throw;
                             }
                             notes.Add($"step {step.Order} {step.Table}: foreign key {constraint} held the delete back because a row still pointed at a record this run deletes, which the plan could not see when it was built {(int)(DateTimeOffset.Now - started).TotalMinutes} minute(s) earlier; the step was repeated after deleting {released}, because the record it described is deleted by this run and no reference can take its place");
                         }
-                        catch (SqlException options) when (IsSetOptionsConflict(options) && !filtersDropped)
+                        catch (Exception options) when (_errors.Classify(options) == CleanupDbFailure.SetOptionsConflict && !filtersDropped)
                         {
                             filtersDropped = true;
-                            string? dropped = await DropFiltersReachedByTriggersAsync(connection, runId, step.Table, cancellationToken);
+                            string? dropped = await DropFiltersReachedByTriggersAsync(session, runId, step.Table, cancellationToken);
                             if (dropped is null)
                             {
                                 throw;
@@ -347,30 +339,30 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
                     affectedTotal += affected;
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, affected, "done", null));
                 }
-                catch (SqlException ex)
+                catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, 0, "failed", ex.Message));
-                    await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "failed", planned, 0, ex.Message, cancellationToken);
-                    await _journal.CloseRunAsync(SessionOf(connection), runId, "failed", cancellationToken);
-                    var failedAfter = await SnapshotAsync(connection, builder.ConnectionString, probes, lanes, runId, "measuring the database after the run", cancellationToken);
-                    invariants.AddRange(await VerifyAsync(connection, plan, before, failedAfter, false, profile, cancellationToken));
+                    await _journal.MarkStepAsync(session, null, runId, step.Order, "failed", planned, 0, ex.Message, cancellationToken);
+                    await _journal.CloseRunAsync(session, runId, "failed", cancellationToken);
+                    var failedAfter = await SnapshotAsync(session, session.ConnectionString, probes, lanes, runId, "measuring the database after the run", cancellationToken);
+                    invariants.AddRange(await VerifyAsync(session, plan, before, failedAfter, false, profile, cancellationToken));
                     notes.Add("the working sets are kept in the database because the run failed: they show what the plan had marked, and the next run reuses their names");
                     notes.Add("the indexes this run rebuilt stay rebuilt for now, because a run that carries on searches by them: the next run returns them to the state they were found in before it starts");
-                    return new CleanupRunResult(runId, connection.Database, plan.ProfileName, false, started, DateTimeOffset.Now,
+                    return new CleanupRunResult(runId, session.Database, plan.ProfileName, false, started, DateTimeOffset.Now,
                         "failed", materialized, affectedTotal, before.TotalRows, failedAfter.TotalRows, stepResults, invariants, notes);
                 }
             }
-            await RevertIndexChangesAsync(connection, runId, notes, cancellationToken);
-            await _journal.CloseRunAsync(SessionOf(connection), runId, "done", cancellationToken);
+            await RevertIndexChangesAsync(session, runId, notes, cancellationToken);
+            await _journal.CloseRunAsync(session, runId, "done", cancellationToken);
         }
 
-        var after = await SnapshotAsync(connection, builder.ConnectionString, probes, lanes, runId, "measuring the database after the run", cancellationToken);
-        invariants.AddRange(await VerifyAsync(connection, plan, before, after, dryRun, profile, cancellationToken));
+        var after = await SnapshotAsync(session, session.ConnectionString, probes, lanes, runId, "measuring the database after the run", cancellationToken);
+        invariants.AddRange(await VerifyAsync(session, plan, before, after, dryRun, profile, cancellationToken));
         await _journal.SaveOutcomeAsync(
-                SessionOf(connection), runId, after.TotalRows, affectedTotal, invariants, cancellationToken);
+                session, runId, after.TotalRows, affectedTotal, invariants, cancellationToken);
         if (invariants.All(i => i.Passed) && !dryRun)
         {
-            notes.Add(await _sets.ReleaseAllSetsAsync(SessionOf(connection), cancellationToken));
+            notes.Add(await _sets.ReleaseAllSetsAsync(session, cancellationToken));
         }
         else if (dryRun)
         {
@@ -382,12 +374,12 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
         }
         if (removeJournal)
         {
-            notes.Add(await _journal.RemoveJournalAsync(SessionOf(connection), cancellationToken));
+            notes.Add(await _journal.RemoveJournalAsync(session, cancellationToken));
         }
 
         return new CleanupRunResult(
             runId,
-            connection.Database,
+            session.Database,
             plan.ProfileName,
             dryRun,
             started,
@@ -404,75 +396,63 @@ public sealed class MsSqlCleanupExecutor : ICleanupExecutor
 
     public async Task<CleanupOpenRun?> ReadOpenRunAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
-        if (!await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_run", cancellationToken))
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        if (!await _schema.ObjectExistsAsync(session, "_ch_cleanup_run", cancellationToken))
         {
             return null;
         }
 
-        var open = await _journal.ReadUnfinishedRunAsync(SessionOf(connection), cancellationToken);
+        var open = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
         if (open is null)
         {
             return null;
         }
 
-        var carried = await _journal.ReadResumeStateAsync(SessionOf(connection), open.Value, cancellationToken);
+        var carried = await _journal.ReadResumeStateAsync(session, open.Value, cancellationToken);
         if (carried is null)
         {
             return null;
         }
 
-        return new CleanupOpenRun(open.Value, carried.Plan, carried.Profile, carried.FinishedSteps.Count, true, await _journal.ReadOutcomeAsync(SessionOf(connection), open.Value, cancellationToken));
+        return new CleanupOpenRun(open.Value, carried.Plan, carried.Profile, carried.FinishedSteps.Count, true, await _journal.ReadOutcomeAsync(session, open.Value, cancellationToken));
     }
 
     public async Task<CleanupOpenRun?> ReadLastPlanAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
-        if (!await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_run", cancellationToken))
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        if (!await _schema.ObjectExistsAsync(session, "_ch_cleanup_run", cancellationToken))
         {
             return null;
         }
 
-        const string sql = @"
-SELECT TOP 1 r.Id
-FROM _ch_cleanup_run r
-WHERE r.ProfileJson IS NOT NULL
-  AND EXISTS (SELECT 1 FROM _ch_cleanup_step s WHERE s.RunId = r.Id AND s.UsesStaging IS NOT NULL)
-ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
-        var value = await ScalarAsync(connection, sql, cancellationToken);
-        if (value is not Guid runId)
+        var found = await _journal.ReadLastPlannedRunAsync(session, cancellationToken);
+        if (found is not Guid runId)
         {
             return null;
         }
 
-        var carried = await _journal.ReadPlanOfRunAsync(SessionOf(connection), runId, cancellationToken);
+        var carried = await _journal.ReadPlanOfRunAsync(session, runId, cancellationToken);
         if (carried is null)
         {
             return null;
         }
 
-        bool stillOpen = (await _journal.ReadUnfinishedRunAsync(SessionOf(connection), cancellationToken)) == runId;
+        bool stillOpen = (await _journal.ReadUnfinishedRunAsync(session, cancellationToken)) == runId;
         return new CleanupOpenRun(
             runId,
             carried.Plan,
             carried.Profile,
             stillOpen ? carried.FinishedSteps.Count : 0,
             stillOpen,
-            await _journal.ReadOutcomeAsync(SessionOf(connection), runId, cancellationToken));
+            await _journal.ReadOutcomeAsync(session, runId, cancellationToken));
     }
 
     public async Task<int> StorePlanAsync(string connectionString, CleanupPlan plan, CleanupProfile profile, CancellationToken cancellationToken = default)
     {
         await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(MsSqlCleanupSession.ConnectionOf(session), LockWait, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             throw new InvalidOperationException("the plan was not kept: a cleanup owns this database right now, and replacing the stored plan under it would take away the plan that run plans to resume. Wait for it to finish, then press Build plan again");
@@ -483,48 +463,42 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
 
     public async Task<CleanupTableRemoval> RemoveOwnTablesAsync(string connectionString, CancellationToken cancellationToken = default)
     {
-        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             return new CleanupTableRemoval(false, "a cleanup owns this database right now: it holds the cleanup lock, and dropping the tables under it would destroy the records needed to finish or undo that run, so the cleanup tables stay");
         }
 
-        bool journalIsThere = await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_run", cancellationToken);
+        bool journalIsThere = await _schema.ObjectExistsAsync(session, "_ch_cleanup_run", cancellationToken);
         Guid? open = null;
         var notes = new List<string>();
         if (journalIsThere)
         {
-            open = await _journal.ReadUnfinishedRunAsync(SessionOf(connection), cancellationToken);
-            if (open is not null && await _journal.IsRunAliveAsync(SessionOf(connection), open.Value, cancellationToken))
+            open = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
+            if (open is not null && await _journal.IsRunAliveAsync(session, open.Value, cancellationToken))
             {
                 return new CleanupTableRemoval(false, $"run {open.Value} of this database is alive right now, so the cleanup tables stay: stop it and cancel the run first");
             }
 
-            await RevertClosedRunIndexChangesAsync(connection, notes, cancellationToken);
+            await RevertClosedRunIndexChangesAsync(session, notes, cancellationToken);
             if (open is not null)
             {
-                await RevertIndexChangesAsync(connection, open.Value, notes, cancellationToken);
+                await RevertIndexChangesAsync(session, open.Value, notes, cancellationToken);
             }
         }
 
-        if (await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_schema_change", cancellationToken))
+        if (await _schema.ObjectExistsAsync(session, "_ch_cleanup_schema_change", cancellationToken))
         {
-            long pending = Convert.ToInt64(await ScalarAsync(
-                connection,
-                "SELECT COUNT_BIG(*) FROM _ch_cleanup_schema_change WHERE RevertedOn IS NULL",
-                cancellationToken));
+            long pending = await _journal.CountAllPendingSchemaChangesAsync(session, cancellationToken);
             if (pending > 0)
             {
                 return new CleanupTableRemoval(false, $"{pending:N0} index or trigger change(s) of earlier runs are still waiting to be put back, and their revert scripts live in the tables you are removing, so the cleanup tables stay: cancel the run that borrowed them, or put them back by hand from _ch_cleanup_schema_change");
             }
         }
 
-        var outcome = await _journal.RemoveAllOwnTablesAsync(SessionOf(connection), cancellationToken);
+        var outcome = await _journal.RemoveAllOwnTablesAsync(session, cancellationToken);
         return notes.Count > 0
             ? outcome with { Note = string.Join("; ", notes) + "; " + outcome.Note }
             : outcome;
@@ -576,24 +550,21 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
 
     public async Task<string> CancelOpenRunAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var builder = new SqlConnectionStringBuilder(MsSqlConnectionStrings.Normalize(connectionString));
 
-        await using var connection = new SqlConnection(builder.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await ApplySessionOptionsAsync(connection, cancellationToken);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
 
-        await using var ownership = await CleanupDatabaseLock.TakeAsync(connection, LockWait, cancellationToken);
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, null, cancellationToken);
         if (!ownership.Held)
         {
             return "a cleanup owns this database right now: it holds the cleanup lock, so closing its run from here would leave it writing into a journal that says it is over. Wait for it to finish";
         }
 
-        await _journal.EnsureJournalAsync(SessionOf(connection), cancellationToken);
+        await _journal.EnsureJournalAsync(session, cancellationToken);
 
         var closedNotes = new List<string>();
-        await RevertClosedRunIndexChangesAsync(connection, closedNotes, cancellationToken);
+        await RevertClosedRunIndexChangesAsync(session, closedNotes, cancellationToken);
 
-        var open = await _journal.ReadUnfinishedRunAsync(SessionOf(connection), cancellationToken);
+        var open = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
         if (open is null)
         {
             return closedNotes.Count > 0
@@ -602,19 +573,16 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         }
 
         var indexNotes = new List<string>();
-        await RevertIndexChangesAsync(connection, open.Value, indexNotes, cancellationToken);
+        await RevertIndexChangesAsync(session, open.Value, indexNotes, cancellationToken);
 
-        long pendingSchemaChanges = Convert.ToInt64(await ScalarAsync(
-            connection,
-            "SELECT COUNT_BIG(*) FROM _ch_cleanup_schema_change WHERE RunId = '" + open.Value + "' AND RevertedOn IS NULL",
-            cancellationToken));
+        long pendingSchemaChanges = await _journal.CountPendingSchemaChangesAsync(session, open.Value, cancellationToken);
         if (pendingSchemaChanges > 0)
         {
             return $"run {open.Value} still holds {pendingSchemaChanges} schema change(s) that were never reverted: apply the revert script before closing it";
         }
 
-        await ExecuteAsync(connection, "UPDATE _ch_cleanup_step SET Status = 'cancelled', FinishedOn = SYSDATETIME() WHERE RunId = '" + open.Value + "' AND Status IN ('pending', 'running')", cancellationToken);
-        await _journal.CloseRunAsync(SessionOf(connection), open.Value, "cancelled", cancellationToken);
+        await _journal.CancelUnfinishedStepsAsync(session, open.Value, cancellationToken);
+        await _journal.CloseRunAsync(session, open.Value, "cancelled", cancellationToken);
         if (indexNotes.Count > 0)
         {
             return $"run {open.Value} closed as cancelled; " + string.Join("; ", indexNotes);
@@ -623,7 +591,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<long> MaterializeAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         SchemaIntrospectionResult introspection,
         CleanupPlan plan,
@@ -641,22 +609,22 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             .OrderByDescending(g => g.Min(s => s.Order))
             .ToList();
 
-        await _journal.SetPhaseAsync(SessionOf(connection), runId, $"preparing the working sets: {tables.Count:N0} table(s)", cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, $"preparing the working sets: {tables.Count:N0} table(s)", cancellationToken);
         foreach (var group in tables.Where(g => g.Any(s => s.UsesStaging)))
         {
-            if (await _schema.ObjectExistsAsync(SessionOf(connection), group.Key, cancellationToken))
+            if (await _schema.ObjectExistsAsync(session, group.Key, cancellationToken))
             {
-                await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.Staging, group.Key, cancellationToken);
-                await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.Frontier, group.Key, cancellationToken);
-                await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.Pending, group.Key, cancellationToken);
+                await _sets.CreateSetAsync(session, CleanupSetKind.Staging, group.Key, cancellationToken);
+                await _sets.CreateSetAsync(session, CleanupSetKind.Frontier, group.Key, cancellationToken);
+                await _sets.CreateSetAsync(session, CleanupSetKind.Pending, group.Key, cancellationToken);
             }
         }
 
-        var staged = await StagedTablesAsync(connection, tables, notes, cancellationToken);
+        var staged = await StagedTablesAsync(session, tables, notes, cancellationToken);
         var outgoing = BuildOutgoing(staged, notes);
-        await ProtectAsync(connection, runId, staged, outgoing, profile, notes, cancellationToken);
-        total += await CollectAsync(connection, runId, staged, outgoing, profile, notes, cancellationToken);
-        await ReleaseKeptLinksAsync(connection, runId, introspection, outgoing, profile, dryRun, notes, cancellationToken);
+        await ProtectAsync(session, runId, staged, outgoing, profile, notes, cancellationToken);
+        total += await CollectAsync(session, runId, staged, outgoing, profile, notes, cancellationToken);
+        await ReleaseKeptLinksAsync(session, runId, introspection, outgoing, profile, dryRun, notes, cancellationToken);
 
         var seededSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var step in plan.Steps.Where(s => s.Action is CleanupAction.ReverseGarbageCollect or CleanupAction.CollectOwnedRows))
@@ -669,16 +637,16 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             string staging = ReverseStagingPrefix + step.Table;
             if (seededSets.Add(step.Table))
             {
-                await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.ReverseStaging, step.Table, cancellationToken);
+                await _sets.CreateSetAsync(session, CleanupSetKind.ReverseStaging, step.Table, cancellationToken);
             }
             string parentStaging = StagingPrefix + step.ParentTable;
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), parentStaging, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, parentStaging, cancellationToken))
             {
                 notes.Add($"step {step.Order}: reverse set for {step.Table} skipped, {parentStaging} does not exist");
                 continue;
             }
 
-            total += await _sets.SeedOwnedHoldersAsync(SessionOf(connection), staging, step.ParentTable, step.Column, parentStaging, cancellationToken);
+            total += await _sets.SeedOwnedHoldersAsync(session, staging, step.ParentTable, step.Column, parentStaging, cancellationToken);
         }
 
         return total;
@@ -701,7 +669,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task ProtectAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         Dictionary<string, List<CleanupPlanStep>> staged,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
@@ -711,9 +679,9 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     {
         foreach (string table in staged.Keys)
         {
-            await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.Keep, table, cancellationToken);
-            await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.KeepFrontier, table, cancellationToken);
-            await _sets.CreateSetAsync(SessionOf(connection), CleanupSetKind.KeepPending, table, cancellationToken);
+            await _sets.CreateSetAsync(session, CleanupSetKind.Keep, table, cancellationToken);
+            await _sets.CreateSetAsync(session, CleanupSetKind.KeepFrontier, table, cancellationToken);
+            await _sets.CreateSetAsync(session, CleanupSetKind.KeepPending, table, cancellationToken);
         }
 
         var queue = new Queue<string>();
@@ -727,7 +695,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 continue;
             }
 
-            if (await _sets.SeedKeptRowsAsync(SessionOf(connection), table, ids, cancellationToken) > 0 && queued.Add(table))
+            if (await _sets.SeedKeptRowsAsync(session, table, ids, cancellationToken) > 0 && queued.Add(table))
             {
                 queue.Enqueue(table);
             }
@@ -742,7 +710,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 continue;
             }
 
-            long held = await _sets.SeedKeptRowsByDateAsync(SessionOf(connection), pair.Key, filter, cancellationToken);
+            long held = await _sets.SeedKeptRowsByDateAsync(session, pair.Key, filter, cancellationToken);
             if (held == 0)
             {
                 continue;
@@ -767,8 +735,8 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             string table = queue.Dequeue();
             queued.Remove(table);
             walked++;
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, $"protecting kept records: {walked:N0} table(s) done, {queue.Count:N0} queued, now {table} ({total:N0} row(s) held)", cancellationToken);
-            long promoted = await _sets.PromoteAsync(SessionOf(connection), table, CleanupSetKind.Keep, CleanupSetKind.KeepFrontier, CleanupSetKind.KeepPending, cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, $"protecting kept records: {walked:N0} table(s) done, {queue.Count:N0} queued, now {table} ({total:N0} row(s) held)", cancellationToken);
+            long promoted = await _sets.PromoteAsync(session, table, CleanupSetKind.Keep, CleanupSetKind.KeepFrontier, CleanupSetKind.KeepPending, cancellationToken);
             if (promoted == 0)
             {
                 continue;
@@ -787,15 +755,15 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     continue;
                 }
 
-                if (await _sets.PushKeptEdgeAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, step.FilterColumn, step.FilterValue, cancellationToken) > 0 && queued.Add(step.Table))
+                if (await _sets.PushKeptEdgeAsync(session, step.Table, step.Column, step.ParentTable, step.FilterColumn, step.FilterValue, cancellationToken) > 0 && queued.Add(step.Table))
                 {
                     queue.Enqueue(step.Table);
                 }
             }
         }
 
-        await _sets.ReleaseSetAsync(SessionOf(connection), CleanupSetKind.KeepFrontier, string.Empty, cancellationToken);
-        await _sets.ReleaseSetAsync(SessionOf(connection), CleanupSetKind.KeepPending, string.Empty, cancellationToken);
+        await _sets.ReleaseSetAsync(session, CleanupSetKind.KeepFrontier, string.Empty, cancellationToken);
+        await _sets.ReleaseSetAsync(session, CleanupSetKind.KeepPending, string.Empty, cancellationToken);
         if (total > 0)
         {
             notes.Add($"{total:N0} row(s) are held back because they belong to a record kept with its data: they stay out of the delete set and their links to deleted records are released");
@@ -811,7 +779,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<long> ReleaseKeptLinkInBatchesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         int pass,
         CleanupPlanStep step,
@@ -823,14 +791,14 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            long batch = await _sets.ReleaseKeptLinkAsync(SessionOf(connection), step.Table, step.Column!, step.ParentTable!, replacement, BatchSize, cancellationToken);
+            long batch = await _sets.ReleaseKeptLinkAsync(session, step.Table, step.Column!, step.ParentTable!, replacement, BatchSize, cancellationToken);
             cleared += batch;
             if (batch == 0)
             {
                 return cleared;
             }
 
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, ReleasingPhase(pass, released + cleared, $"{step.Table}.{step.Column}"), cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, ReleasingPhase(pass, released + cleared, $"{step.Table}.{step.Column}"), cancellationToken);
             if (batch < BatchSize)
             {
                 return cleared;
@@ -839,7 +807,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task ReleaseKeptLinksAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         SchemaIntrospectionResult introspection,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
@@ -848,7 +816,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         List<string> notes,
         CancellationToken cancellationToken)
     {
-        var ownCompany = await ReadOwnCompanyAsync(connection, profile, cancellationToken);
+        var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
         var carrying = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var edges in outgoing.Values)
         {
@@ -860,12 +828,12 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 }
 
                 string keep = KeepPrefix + step.Table;
-                if (!await _schema.ObjectExistsAsync(SessionOf(connection), keep, cancellationToken))
+                if (!await _schema.ObjectExistsAsync(session, keep, cancellationToken))
                 {
                     continue;
                 }
 
-                long rows = await _sets.CountSetAsync(SessionOf(connection), CleanupSetKind.Keep, step.Table, cancellationToken);
+                long rows = await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken);
                 if (rows > 0)
                 {
                     carrying.Add(step.Table);
@@ -878,7 +846,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             return;
         }
 
-        await RefuseDateHeldGiveUpsAsync(connection, runId, introspection, outgoing, carrying, ownCompany, cancellationToken);
+        await RefuseDateHeldGiveUpsAsync(session, runId, introspection, outgoing, carrying, ownCompany, cancellationToken);
 
         var dropped = new List<string>();
         long released = 0;
@@ -886,7 +854,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         for (int pass = 0; pass < OrphanPassLimit; pass++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, ReleasingPhase(pass, released, null), cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, ReleasingPhase(pass, released, null), cancellationToken);
             long moved = 0;
             foreach (var edges in outgoing.Values)
             {
@@ -903,11 +871,11 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     {
                         if (dryRun)
                         {
-                            released += await _sets.CountKeptLinksToReleaseAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, cancellationToken);
+                            released += await _sets.CountKeptLinksToReleaseAsync(session, step.Table, step.Column, step.ParentTable, cancellationToken);
                             continue;
                         }
 
-                        long cleared = await ReleaseKeptLinkInBatchesAsync(connection, runId, pass, step, replacement, released, cancellationToken);
+                        long cleared = await ReleaseKeptLinkInBatchesAsync(session, runId, pass, step, replacement, released, cancellationToken);
                         moved += cleared;
                         released += cleared;
                         continue;
@@ -915,16 +883,16 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
 
                     if (step.RowFilter is { HasDate: true } dateFilter)
                     {
-                        long held = await _sets.CountDateHeldGiveUpsAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, dateFilter, cancellationToken);
+                        long held = await _sets.CountDateHeldGiveUpsAsync(session, step.Table, step.Column, step.ParentTable, dateFilter, cancellationToken);
                         if (held > 0)
                         {
-                            await _journal.CloseRunAsync(SessionOf(connection), runId, "failed", cancellationToken);
+                            await _journal.CloseRunAsync(session, runId, "failed", cancellationToken);
                             throw new InvalidOperationException(
                                 $"The run was stopped before anything was deleted: {held:N0} row(s) of {step.Table} that the date condition of the run keeps point at rows of {step.ParentTable} that the plan deletes, through {step.Table}.{step.Column}, which cannot be emptied and has no replacement. Deleting them would go past the date the run was given. This came to light only while the links of held back rows were being released, so {released:N0} link(s) of this run are already emptied or moved to the supervisor: the journal of the run records them. Narrow the plan so {step.ParentTable} stays, or drop the date condition if those rows may go after all.");
                         }
                     }
 
-                    long given = await _sets.GiveUpKeptRowsAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, cancellationToken);
+                    long given = await _sets.GiveUpKeptRowsAsync(session, step.Table, step.Column, step.ParentTable, cancellationToken);
                     if (given == 0)
                     {
                         continue;
@@ -956,7 +924,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task RefuseDateHeldGiveUpsAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         SchemaIntrospectionResult introspection,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
@@ -985,10 +953,10 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     continue;
                 }
 
-                long held = await _sets.CountDateHeldGiveUpsAsync(SessionOf(connection), step.Table, step.Column, step.ParentTable, dateFilter, cancellationToken);
+                long held = await _sets.CountDateHeldGiveUpsAsync(session, step.Table, step.Column, step.ParentTable, dateFilter, cancellationToken);
                 if (held > 0)
                 {
-                    await _journal.CloseRunAsync(SessionOf(connection), runId, "failed", cancellationToken);
+                    await _journal.CloseRunAsync(session, runId, "failed", cancellationToken);
                     throw new InvalidOperationException(DateHeldRefusal(held, step.Table, step.Column, step.ParentTable));
                 }
             }
@@ -1009,7 +977,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<Dictionary<string, List<CleanupPlanStep>>> StagedTablesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         List<IGrouping<string, CleanupPlanStep>> tables,
         List<string> notes,
         CancellationToken cancellationToken)
@@ -1022,7 +990,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 continue;
             }
 
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), group.Key, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, group.Key, cancellationToken))
             {
                 notes.Add($"{group.Key}: the table disappeared between planning and execution, its steps are skipped");
                 continue;
@@ -1074,7 +1042,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<long> CollectAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         Dictionary<string, List<CleanupPlanStep>> staged,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
@@ -1092,7 +1060,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         int seedDone = 0;
         foreach (var pair in staged)
         {
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, $"marking rows to delete: {pair.Key}, table {++seedDone:N0} of {staged.Count:N0}", cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, $"marking rows to delete: {pair.Key}, table {++seedDone:N0} of {staged.Count:N0}", cancellationToken);
             long seeded = 0;
             long? budget = pair.Value
                 .Select(step => step.RowFilter)
@@ -1114,7 +1082,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     }
 
                     long taken = await _sets.SeedAllRowsAsync(
-                        SessionOf(connection),
+                        session,
                         step.Table,
                         KeepScopeOf(profile, step.Table),
                         step.FilterColumn,
@@ -1135,7 +1103,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     }
 
                     long taken = await _sets.SeedOrphansAsync(
-                        SessionOf(connection),
+                        session,
                         step.Table,
                         step.Column,
                         step.ParentTable,
@@ -1159,9 +1127,9 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             string table = queue.Dequeue();
             queued.Remove(table);
             visits[table] = visits.TryGetValue(table, out int seen) ? seen + 1 : 1;
-            await _journal.SetPhaseAsync(SessionOf(connection), runId, $"following links to delete: {table}, {total:N0} row(s) marked, {queue.Count:N0} table(s) queued", cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, $"following links to delete: {table}, {total:N0} row(s) marked, {queue.Count:N0} table(s) queued", cancellationToken);
 
-            long promoted = await _sets.PromoteAsync(SessionOf(connection), table, CleanupSetKind.Staging, CleanupSetKind.Frontier, CleanupSetKind.Pending, cancellationToken);
+            long promoted = await _sets.PromoteAsync(session, table, CleanupSetKind.Staging, CleanupSetKind.Frontier, CleanupSetKind.Pending, cancellationToken);
             if (promoted == 0)
             {
                 continue;
@@ -1176,7 +1144,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             foreach (var step in edges)
             {
                 edgesRun++;
-                long added = await PushEdgeOfStepAsync(connection, step, profile, cancellationToken);
+                long added = await PushEdgeOfStepAsync(session, step, profile, cancellationToken);
                 if (added == 0)
                 {
                     continue;
@@ -1192,8 +1160,8 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
 
         var deepest = visits.OrderByDescending(v => v.Value).FirstOrDefault();
         notes.Add($"the delete set closed on an empty queue, so the order the tables were walked in cannot leave rows behind: {edgesRun:N0} edge(s) executed, {edgesCarrying:N0} carried rows, the longest chain made {deepest.Value} round(s) through {deepest.Key}");
-        await _sets.ReleaseSetAsync(SessionOf(connection), CleanupSetKind.Frontier, string.Empty, cancellationToken);
-        await _sets.ReleaseSetAsync(SessionOf(connection), CleanupSetKind.Pending, string.Empty, cancellationToken);
+        await _sets.ReleaseSetAsync(session, CleanupSetKind.Frontier, string.Empty, cancellationToken);
+        await _sets.ReleaseSetAsync(session, CleanupSetKind.Pending, string.Empty, cancellationToken);
         return total;
     }
 
@@ -1202,7 +1170,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
 
 
     private async Task<long> PushEdgeOfStepAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         CleanupPlanStep step,
         CleanupProfile profile,
         CancellationToken cancellationToken)
@@ -1223,7 +1191,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             keptParents,
             step.FilterColumn,
             step.FilterValue);
-        return await _sets.PushEdgeAsync(SessionOf(connection), request, cancellationToken);
+        return await _sets.PushEdgeAsync(session, request, cancellationToken);
     }
 
     private static List<string> KeptRowIds(CleanupProfile profile, string table)
@@ -1321,7 +1289,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<IReadOnlyList<string>> HoldBackContentTriggersAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         string table,
         IReadOnlyCollection<string> triggers,
@@ -1332,11 +1300,11 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             return new List<string>();
         }
 
-        var held = await _schema.SuspendNamedTriggersAsync(SessionOf(connection), null, table, triggers, cancellationToken);
+        var held = await _schema.SuspendNamedTriggersAsync(session, null, table, triggers, cancellationToken);
         foreach (string name in held)
         {
             await _journal.RecordSchemaChangeAsync(
-                SessionOf(connection),
+                session,
                 runId,
                 table + "." + name,
                 TriggerHoldChangeKind,
@@ -1348,7 +1316,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task ReleaseContentTriggersAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         string table,
         IReadOnlyCollection<string> triggers,
@@ -1359,21 +1327,21 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             return;
         }
 
-        await _schema.ResumeTriggersAsync(SessionOf(connection), null, table, triggers, cancellationToken);
+        await _schema.ResumeTriggersAsync(session, null, table, triggers, cancellationToken);
         var names = new HashSet<string>(triggers.Select(name => table + "." + name), StringComparer.OrdinalIgnoreCase);
-        var pending = await _journal.ReadPendingSchemaChangesAsync(SessionOf(connection), runId, cancellationToken);
+        var pending = await _journal.ReadPendingSchemaChangesAsync(session, runId, IndexChangeKinds, cancellationToken);
         foreach (var change in pending)
         {
             if (string.Equals(change.ChangeKind, TriggerHoldChangeKind, StringComparison.OrdinalIgnoreCase)
                 && names.Contains(change.ObjectName))
             {
-                await _journal.MarkSchemaChangeRevertedAsync(SessionOf(connection), change.Id, cancellationToken);
+                await _journal.MarkSchemaChangeRevertedAsync(session, change.Id, cancellationToken);
             }
         }
     }
 
     private async Task<long> RunStepAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         SchemaIntrospectionResult introspection,
         Guid runId,
         CleanupPlanStep step,
@@ -1388,7 +1356,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     {
         long affected = 0;
 
-        string heldBack = await _schema.HasRowsAsync(SessionOf(connection), KeepPrefix + step.Table, cancellationToken)
+        string heldBack = await _schema.HasRowsAsync(session, KeepPrefix + step.Table, cancellationToken)
             ? $"NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = t.Id)"
             : string.Empty;
         if (step.Action == CleanupAction.DeleteAllRows && !step.UsesStaging)
@@ -1403,7 +1371,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             bool plainExcludeKeep = heldBack.Length > 0;
             while (true)
             {
-                var plainSession = SessionOf(connection);
+                var plainSession = session;
                 await using var plainTransaction = await plainSession.BeginTransactionAsync(cancellationToken);
                 long plainBatch = await _data.DeleteBatchAsync(plainSession, plainTransaction, step.Table, plainScope, plainExcludeKeep, BatchSizeFor(introspection, step.Table), cancellationToken);
                 affected += plainBatch;
@@ -1443,12 +1411,12 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 keptParents.Count > 0 ? step.Column : null,
                 keptParents,
                 batchSize);
-            var heldTriggers = await HoldBackContentTriggersAsync(connection, runId, step.Table, holdBackTriggers, cancellationToken);
+            var heldTriggers = await HoldBackContentTriggersAsync(session, runId, step.Table, holdBackTriggers, cancellationToken);
             try
             {
                 while (true)
                 {
-                    var setSession = SessionOf(connection);
+                    var setSession = session;
                     await using var transaction = await setSession.BeginTransactionAsync(cancellationToken);
                     long batch = await _data.DeleteBatchBySetAsync(setSession, transaction, request, cancellationToken);
                     affected += batch;
@@ -1462,7 +1430,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             }
             finally
             {
-                await ReleaseContentTriggersAsync(connection, runId, step.Table, heldTriggers, cancellationToken);
+                await ReleaseContentTriggersAsync(session, runId, step.Table, heldTriggers, cancellationToken);
             }
 
             return affected;
@@ -1478,7 +1446,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             Guid? author = step.Action == CleanupAction.RepointOrphanAuthor
                 ? RepointTarget(profile, step.ParentTable) ?? supervisor
                 : null;
-            var clearSession = SessionOf(connection);
+            var clearSession = session;
             await using var clearTransaction = await clearSession.BeginTransactionAsync(cancellationToken);
             var clearSuspended = suspendTriggers && step.Action == CleanupAction.RepointOrphanAuthor
                 ? await _schema.SuspendUpdateTriggersAsync(clearSession, clearTransaction, step.Table, cancellationToken)
@@ -1495,9 +1463,9 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             string ownedSetTable = step.Action == CleanupAction.CollectOwnedRows
                 ? ReverseStagingPrefix + step.Table
                 : ReverseStagingPrefix + (step.ParentTable ?? string.Empty);
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), ownedSetTable, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, ownedSetTable, cancellationToken))
             {
-                await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "skipped", planned, 0, "the set of owned rows is gone", cancellationToken);
+                await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", planned, 0, "the set of owned rows is gone", cancellationToken);
                 return 0;
             }
 
@@ -1512,7 +1480,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                     .ToList()
                 : new List<CleanupColumnRef>();
             string ownedJoinColumn = step.Action == CleanupAction.CollectOwnedRows ? "Id" : step.Column!;
-            var ownedSession = SessionOf(connection);
+            var ownedSession = session;
             await using var ownedTransaction = await ownedSession.BeginTransactionAsync(cancellationToken);
             affected += await _data.DeleteJoinedWithSetAsync(ownedSession, ownedTransaction, step.Table, ownedSetTable, ownedJoinColumn, holders, cancellationToken);
             await _journal.MarkStepAsync(ownedSession, ownedTransaction, runId, step.Order, "done", planned, affected, null, cancellationToken);
@@ -1529,7 +1497,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 .Select(g => g.First())
                 .Select(fk => new CleanupColumnRef(fk.ParentTable, fk.ParentColumn))
                 .ToList();
-            var reverseSession = SessionOf(connection);
+            var reverseSession = session;
             await using var transaction = await reverseSession.BeginTransactionAsync(cancellationToken);
             affected = await _data.DeleteUnreferencedFromSetAsync(reverseSession, transaction, step.Table, ReverseStagingPrefix + step.Table, referencedBy, cancellationToken);
             await _journal.MarkStepAsync(reverseSession, transaction, runId, step.Order, "done", planned, affected, null, cancellationToken);
@@ -1542,16 +1510,16 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             string filter = UnusedBlobFilter(introspection, step.Table, profile.UnusedBlobMinBytes);
             while (true)
             {
-                long batch = await _data.DeleteBatchMatchingFilterAsync(SessionOf(connection), step.Table, filter, BatchSize, cancellationToken);
+                long batch = await _data.DeleteBatchMatchingFilterAsync(session, step.Table, filter, BatchSize, cancellationToken);
                 affected += batch;
-                await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "running", planned, affected, null, cancellationToken);
+                await _journal.MarkStepAsync(session, null, runId, step.Order, "running", planned, affected, null, cancellationToken);
                 if (batch < BatchSize)
                 {
                     break;
                 }
             }
 
-            await _journal.MarkStepAsync(SessionOf(connection), null, runId, step.Order, "done", planned, affected, null, cancellationToken);
+            await _journal.MarkStepAsync(session, null, runId, step.Order, "done", planned, affected, null, cancellationToken);
             return affected;
         }
 
@@ -1563,7 +1531,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             }
 
             string parentStaging = StagingPrefix + step.ParentTable;
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), parentStaging, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, parentStaging, cancellationToken))
             {
                 return 0;
             }
@@ -1589,7 +1557,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 }
             }
 
-            var setSession = SessionOf(connection);
+            var setSession = session;
             await using var transaction = await setSession.BeginTransactionAsync(cancellationToken);
             var suspended = suspendTriggers && step.Action == CleanupAction.RepointToSupervisor
                 ? await _schema.SuspendUpdateTriggersAsync(setSession, transaction, step.Table, cancellationToken)
@@ -1617,7 +1585,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     }
 
     private async Task<long> CountStagingAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         SchemaIntrospectionResult introspection,
         CleanupProfile profile,
         CleanupPlanStep step,
@@ -1625,12 +1593,12 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
     {
         if (step.Action == CleanupAction.CollectUnusedBlobs)
         {
-            return await _data.CountRowsMatchingBlobFilterAsync(SessionOf(connection), step.Table, UnusedBlobFilter(introspection, step.Table, profile.UnusedBlobMinBytes), cancellationToken);
+            return await _data.CountRowsMatchingBlobFilterAsync(session, step.Table, UnusedBlobFilter(introspection, step.Table, profile.UnusedBlobMinBytes), cancellationToken);
         }
 
         if (step.Action == CleanupAction.DeleteAllRows && !step.UsesStaging)
         {
-            return await _data.CountRowsAsync(SessionOf(connection), step.Table, cancellationToken);
+            return await _data.CountRowsAsync(session, step.Table, cancellationToken);
         }
 
         if (!step.UsesStaging && step.Action is CleanupAction.DeleteLinkedRows or CleanupAction.DeleteAllRows)
@@ -1640,11 +1608,11 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
                 return 0;
             }
             string parentSet = StagingPrefix + step.ParentTable;
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), parentSet, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, parentSet, cancellationToken))
             {
                 return 0;
             }
-            return await _data.CountRowsJoinedWithSetAsync(SessionOf(connection), step.Table, step.Column, CleanupSetKind.Staging, step.ParentTable, step.FilterColumn, step.FilterValue, cancellationToken);
+            return await _data.CountRowsJoinedWithSetAsync(session, step.Table, step.Column, CleanupSetKind.Staging, step.ParentTable, step.FilterColumn, step.FilterValue, cancellationToken);
         }
 
         string staging = step.Action switch
@@ -1655,7 +1623,7 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             _ => StagingPrefix + (step.ParentTable ?? string.Empty)
         };
 
-        if (string.IsNullOrEmpty(staging) || !await _schema.ObjectExistsAsync(SessionOf(connection), staging, cancellationToken))
+        if (string.IsNullOrEmpty(staging) || !await _schema.ObjectExistsAsync(session, staging, cancellationToken))
         {
             return 0;
         }
@@ -1666,14 +1634,14 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
             {
                 return 0;
             }
-            return await _data.CountRowsJoinedWithSetNameAsync(SessionOf(connection), step.Table, step.Column, staging, cancellationToken);
+            return await _data.CountRowsJoinedWithSetNameAsync(session, step.Table, step.Column, staging, cancellationToken);
         }
 
-        return await _data.CountSetRowsAsync(SessionOf(connection), staging, cancellationToken);
+        return await _data.CountSetRowsAsync(session, staging, cancellationToken);
     }
 
     private async Task<List<CleanupInvariantResult>> VerifyAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         CleanupPlan plan,
         CleanupSnapshot before,
         CleanupSnapshot after,
@@ -1709,14 +1677,16 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         foreach (var table in tables)
         {
             string staging = StagingPrefix + table;
-            if (!await _schema.ObjectExistsAsync(SessionOf(connection), staging, cancellationToken))
+            if (!await _schema.ObjectExistsAsync(session, staging, cancellationToken))
             {
                 continue;
             }
-            string spared = CascadeOnlyExclusion(profile, table, "t");
-            string sql = $"SELECT COUNT_BIG(*) FROM {Quote(table)} t JOIN {Quote(staging)} d ON d.Id = t.Id"
-                + (spared.Length > 0 ? " WHERE" + spared.Substring(" AND".Length) : string.Empty);
-            leftovers += Convert.ToInt64(await ScalarAsync(connection, sql, cancellationToken));
+            leftovers += await _data.CountStagedRowsLeftAsync(
+                session,
+                table,
+                staging,
+                CascadeOnlyExclusion(profile, table, "t"),
+                cancellationToken);
         }
 
         results.Add(dryRun
@@ -1800,21 +1770,17 @@ ORDER BY CASE WHEN r.FinishedOn IS NULL THEN 0 ELSE 1 END, r.StartedOn DESC";
         return probes.Values.ToList();
     }
 
-    private async Task<CleanupSnapshot> SnapshotAsync(SqlConnection connection, string connectionString, List<CleanupOrphanProbe> probes, int lanes, Guid runId, string what, CancellationToken cancellationToken)
+    private async Task<CleanupSnapshot> SnapshotAsync(ICleanupDbSession session, string connectionString, List<CleanupOrphanProbe> probes, int lanes, Guid runId, string what, CancellationToken cancellationToken)
     {
-        string fingerprint = await _schema.ReadFingerprintAsync(SessionOf(connection), cancellationToken);
+        string fingerprint = await _schema.ReadFingerprintAsync(session, cancellationToken);
         long processRows = 0;
-        if (await _schema.ObjectExistsAsync(SessionOf(connection), "SysProcessData", cancellationToken))
+        if (await _schema.ObjectExistsAsync(session, "SysProcessData", cancellationToken))
         {
-            processRows = Convert.ToInt64(await ScalarAsync(connection, "SELECT COUNT_BIG(*) FROM SysProcessData", cancellationToken));
+            processRows = await _data.CountRowsAsync(session, "SysProcessData", cancellationToken);
         }
 
         long orphans = await CountOrphansAsync(connectionString, probes, lanes, runId, what, cancellationToken);
-        long totalRows = Convert.ToInt64(await ScalarAsync(connection, @"
-SELECT ISNULL(SUM(p.row_count), 0)
-FROM sys.dm_db_partition_stats p
-JOIN sys.tables t ON t.object_id = p.object_id
-WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken));
+        long totalRows = await _data.CountMeasuredRowsAsync(session, cancellationToken);
         return new CleanupSnapshot(fingerprint, processRows, orphans, totalRows);
     }
 
@@ -1840,9 +1806,7 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         {
             workers.Add(Task.Run(async () =>
             {
-                await using var laneConnection = new SqlConnection(connectionString);
-                await laneConnection.OpenAsync(cancellationToken);
-                await ApplySessionOptionsAsync(laneConnection, cancellationToken);
+                await using var laneSession = await _sessions.OpenAsync(connectionString, cancellationToken);
                 while (true)
                 {
                     int index = Interlocked.Increment(ref next);
@@ -1850,13 +1814,13 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
                     {
                         break;
                     }
-                    long counted = await _data.CountOrphansAsync(SessionOf(laneConnection), batches[index], cancellationToken);
+                    long counted = await _data.CountOrphansAsync(laneSession, batches[index], cancellationToken);
                     Interlocked.Add(ref total, counted);
                     int finished = Interlocked.Increment(ref done);
                     if (runId != Guid.Empty)
                     {
                         await _journal.SetPhaseAsync(
-                            SessionOf(laneConnection),
+                            laneSession,
                             runId,
                             $"{what}: {finished:N0} of {batches.Count:N0} check(s) done",
                             cancellationToken);
@@ -1943,7 +1907,7 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
 
 
     private async Task SuspendHeavyCascadesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         SchemaIntrospectionResult introspection,
         Guid runId,
         CleanupPlan plan,
@@ -2033,16 +1997,16 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             await _journal.SetPhaseAsync(
-                SessionOf(connection),
+                session,
                 runId,
                 $"suspending cascade {suspended + failures.Count + 1} of {suspendable.Count}: {key.ParentTable}.{key.Name}",
                 cancellationToken);
             try
             {
-                await ExecuteAsync(connection, $"ALTER TABLE {Quote(key.ParentTable)} NOCHECK CONSTRAINT {Quote(key.Name)}", cancellationToken);
+                await _schema.SuspendForeignKeyAsync(session, key.ParentTable, key.Name, cancellationToken);
                 suspended++;
                 await _journal.RecordSchemaChangeAsync(
-                    SessionOf(connection),
+                    session,
                     runId,
                     key.ParentTable + "." + key.Name,
                     CascadeSuspendChangeKind,
@@ -2051,13 +2015,13 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
                         : $"ALTER TABLE {Quote(key.ParentTable)} WITH CHECK CHECK CONSTRAINT {Quote(key.Name)};",
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{key.ParentTable}.{key.Name}: {ex.Message}");
             }
         }
         watch.Stop();
-        await _journal.SetPhaseAsync(SessionOf(connection), runId, string.Empty, cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
 
         notes.Add($"the cleanup suspended {suspended} referential key(s) whose rows the plan clears with its own steps, in {watch.Elapsed.TotalMinutes:F1} minute(s). Left in place, the server either expands each of them into the delete of the parent row or reads the child table to prove nothing points at it, which turns one statement into a plan over hundreds of tables. They are switched back on when this run finishes or is closed, each to the trusted state it was found in");
         if (uncovered.Count > 0)
@@ -2072,7 +2036,7 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
     }
 
     private async Task RestoreDisabledIndexesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         CleanupPlan plan,
         HashSet<int> alreadyDone,
@@ -2086,7 +2050,7 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         }
 
         var candidates = new List<(string Table, string Index, long Rows)>();
-        foreach (var disabled in await _schema.ReadDisabledIndexesAsync(SessionOf(connection), cancellationToken))
+        foreach (var disabled in await _schema.ReadDisabledIndexesAsync(session, cancellationToken))
         {
             if (wanted.TryGetValue((disabled.Table, disabled.Column), out long rows))
             {
@@ -2107,29 +2071,29 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             await _journal.SetPhaseAsync(
-                SessionOf(connection),
+                session,
                 runId,
                 $"restoring disabled index {rebuilt + failures.Count + 1} of {candidates.Count}: {candidate.Table}.{candidate.Index}",
                 cancellationToken);
             try
             {
-                await _schema.EnableIndexAsync(SessionOf(connection), candidate.Table, candidate.Index, cancellationToken);
+                await _schema.EnableIndexAsync(session, candidate.Table, candidate.Index, cancellationToken);
                 rebuilt++;
                 await _journal.RecordSchemaChangeAsync(
-                    SessionOf(connection),
+                    session,
                     runId,
                     candidate.Table + "." + candidate.Index,
                     IndexRestoreChangeKind,
                     $"ALTER INDEX {Quote(candidate.Index)} ON {Quote(candidate.Table)} DISABLE;",
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{candidate.Table}.{candidate.Index}: {ex.Message}");
             }
         }
         watch.Stop();
-        await _journal.SetPhaseAsync(SessionOf(connection), runId, string.Empty, cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
 
         notes.Add($"the cleanup rebuilt {rebuilt} disabled index(es) that the remaining steps search by, in {watch.Elapsed.TotalMinutes:F1} minute(s). A step that filters by a column whose index is disabled scans the whole table instead of seeking");
         if (failures.Count > 0)
@@ -2139,7 +2103,7 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
     }
 
     private async Task RebuildEmptyFilteredIndexesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         CleanupPlan plan,
         HashSet<int> alreadyDone,
@@ -2153,13 +2117,13 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         }
 
         var notNullColumns = new HashSet<(string Table, string Column)>(IndexKeyComparer.Instance);
-        foreach (var column in await _schema.ReadNotNullColumnsOfFilteredTablesAsync(SessionOf(connection), cancellationToken))
+        foreach (var column in await _schema.ReadNotNullColumnsOfFilteredTablesAsync(session, cancellationToken))
         {
             notNullColumns.Add((column.Table, column.Column));
         }
 
         var candidates = new List<(string Table, string Index, string Filter, long Rows)>();
-        foreach (var filtered in await _schema.ReadFilteredIndexesAsync(SessionOf(connection), cancellationToken))
+        foreach (var filtered in await _schema.ReadFilteredIndexesAsync(session, cancellationToken))
         {
             if (filtered.Filter.Length == 0 || !IsUnsatisfiableFilter(filtered.Filter, notNullColumns, filtered.Table))
             {
@@ -2185,35 +2149,35 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
             await _journal.SetPhaseAsync(
-                SessionOf(connection),
+                session,
                 runId,
                 $"rebuilding index {rebuilt + failures.Count + 1} of {candidates.Count} without its unsatisfiable filter: {candidate.Table}.{candidate.Index}",
                 cancellationToken);
             try
             {
-                string? script = await _schema.BuildIndexWithoutFilterScriptAsync(SessionOf(connection), candidate.Table, candidate.Index, cancellationToken);
+                string? script = await _schema.BuildIndexWithoutFilterScriptAsync(session, candidate.Table, candidate.Index, cancellationToken);
                 if (script is null)
                 {
                     failures.Add($"{candidate.Table}.{candidate.Index}: its definition could not be read");
                     continue;
                 }
-                await ExecuteAsync(connection, script, cancellationToken);
+                await _schema.RunSchemaScriptAsync(session, script, cancellationToken);
                 rebuilt++;
                 await _journal.RecordSchemaChangeAsync(
-                    SessionOf(connection),
+                    session,
                     runId,
                     candidate.Table + "." + candidate.Index,
                     IndexUnfilterChangeKind,
                     BuildRefilterIndexScript(script, candidate.Filter),
                     cancellationToken);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 failures.Add($"{candidate.Table}.{candidate.Index}: {ex.Message}");
             }
         }
         watch.Stop();
-        await _journal.SetPhaseAsync(SessionOf(connection), runId, string.Empty, cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
 
         notes.Add($"the cleanup rebuilt {rebuilt} index(es) without a filter that no row can satisfy, in {watch.Elapsed.TotalMinutes:F1} minute(s). Such an index counts as enabled and holds nothing, so a step searching by its column reads the whole table");
         if (failures.Count > 0)
@@ -2272,35 +2236,15 @@ WHERE p.index_id IN (0, 1) AND t.name NOT LIKE '[_]ch[_]%'", cancellationToken))
     }
 
     private async Task RevertClosedRunIndexChangesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         List<string> notes,
         CancellationToken cancellationToken)
     {
-        if (!await _schema.ObjectExistsAsync(SessionOf(connection), "_ch_cleanup_schema_change", cancellationToken))
-        {
-            return;
-        }
-
-        const string sql = @"
-SELECT c.RunId
-FROM _ch_cleanup_schema_change c
-JOIN _ch_cleanup_run r ON r.Id = c.RunId
-WHERE c.RevertedOn IS NULL AND r.FinishedOn IS NOT NULL AND c.ChangeKind IN ('" + IndexRestoreChangeKind + "', '" + IndexUnfilterChangeKind + @"')
-GROUP BY c.RunId";
-        var stale = new List<Guid>();
-        await using (var command = new SqlCommand(sql, connection) { CommandTimeout = 0 })
-        {
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                stale.Add(reader.GetGuid(0));
-            }
-        }
-
+        var stale = await _journal.ReadRunsWithPendingSchemaChangesAsync(session, true, cancellationToken);
         foreach (var runId in stale)
         {
             notes.Add($"run {runId} ended without returning the indexes it had borrowed, so they are returned now before this run starts");
-            await RevertIndexChangesAsync(connection, runId, notes, cancellationToken);
+            await RevertIndexChangesAsync(session, runId, notes, cancellationToken);
         }
     }
 
@@ -2311,7 +2255,7 @@ GROUP BY c.RunId";
             return "the database holds no run to continue";
         }
 
-        await using var session = await _sessions.OpenAsync(MsSqlConnectionStrings.Normalize(connectionString), cancellationToken);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
         var carried = await _journal.ReadResumeStateAsync(session, runId, cancellationToken);
         if (carried is null)
         {
@@ -2329,20 +2273,19 @@ GROUP BY c.RunId";
 
     public async Task<string?> DescribeTransactionLogRiskAsync(string connectionString, CancellationToken cancellationToken)
     {
-        await using var session = await _sessions.OpenAsync(MsSqlConnectionStrings.Normalize(connectionString), cancellationToken);
-        return await DescribeTransactionLogRiskAsync(MsSqlCleanupSession.ConnectionOf(session), cancellationToken);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        return await DescribeTransactionLogRiskAsync(session, cancellationToken);
     }
 
-    private static async Task<string?> DescribeTransactionLogRiskAsync(SqlConnection connection, CancellationToken cancellationToken)
+    private async Task<string?> DescribeTransactionLogRiskAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
-        await using var command = new SqlCommand("SELECT CONVERT(nvarchar(20), DATABASEPROPERTYEX(DB_NAME(), 'Recovery'))", connection) { CommandTimeout = 30 };
-        object? found = await command.ExecuteScalarAsync(cancellationToken);
-        if (found is not string model || string.Equals(model, "SIMPLE", StringComparison.OrdinalIgnoreCase))
+        string? model = await _schema.ReadRecoveryModelAsync(session, cancellationToken);
+        if (model is null || string.Equals(model, "SIMPLE", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        return $"{connection.Database} keeps its transaction log in {model.ToUpperInvariant()} recovery: every row this cleanup deletes stays in the log until a log backup takes it out. A cleanup of this size fills the log and stops halfway unless log backups run for the whole time it runs. In SIMPLE recovery the log reuses its own space and this cannot happen";
+        return $"{session.Database} keeps its transaction log in {model.ToUpperInvariant()} recovery: every row this cleanup deletes stays in the log until a log backup takes it out. A cleanup of this size fills the log and stops halfway unless log backups run for the whole time it runs. In SIMPLE recovery the log reuses its own space and this cannot happen";
     }
 
     public async Task<string?> DescribeBorrowedSchemaAsync(string connectionString, Guid runId, CancellationToken cancellationToken)
@@ -2352,29 +2295,13 @@ GROUP BY c.RunId";
             return null;
         }
 
-        await using var session = await _sessions.OpenAsync(MsSqlConnectionStrings.Normalize(connectionString), cancellationToken);
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
         if (!await _schema.ObjectExistsAsync(session, "_ch_cleanup_schema_change", cancellationToken))
         {
             return null;
         }
 
-        const string sql = @"
-SELECT ChangeKind, COUNT_BIG(*)
-FROM _ch_cleanup_schema_change
-WHERE RunId = @run AND RevertedOn IS NULL
-GROUP BY ChangeKind";
-        var counted = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        await using (var command = new SqlCommand(sql, connection) { CommandTimeout = 0 })
-        {
-            command.Parameters.AddWithValue("@run", runId);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                counted[reader.GetString(0)] = reader.GetInt64(1);
-            }
-        }
-
+        var counted = await _journal.CountPendingSchemaChangesByKindAsync(session, runId, cancellationToken);
         if (counted.Count == 0)
         {
             return null;
@@ -2402,33 +2329,22 @@ GROUP BY ChangeKind";
         return parts.Count == 0 ? null : string.Join("; ", parts);
     }
 
-    private static long Total(Dictionary<string, long> counted, string kind)
+    private static long Total(IReadOnlyDictionary<string, long> counted, string kind)
     {
         return counted.TryGetValue(kind, out long found) ? found : 0;
     }
 
     private async Task RevertIndexChangesAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         List<string> notes,
         CancellationToken cancellationToken)
     {
-        var pending = new List<(Guid Id, string Object, string Script)>();
-        const string sql = @"
-SELECT Id, ObjectName, RevertScript
-FROM _ch_cleanup_schema_change
-WHERE RunId = @run AND RevertedOn IS NULL AND ChangeKind IN ('" + IndexRestoreChangeKind + "', '" + IndexUnfilterChangeKind + "', '" + CascadeSuspendChangeKind + "', '" + TriggerHoldChangeKind + @"')
-ORDER BY AppliedOn DESC";
-        await using (var command = new SqlCommand(sql, connection) { CommandTimeout = 0 })
-        {
-            command.Parameters.AddWithValue("@run", runId);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                pending.Add((reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
-            }
-        }
-
+        var pending = await _journal.ReadPendingSchemaChangesAsync(
+            session,
+            runId,
+            RevertableChangeKinds,
+            cancellationToken);
         if (pending.Count == 0)
         {
             return;
@@ -2440,23 +2356,23 @@ ORDER BY AppliedOn DESC";
         foreach (var change in pending)
         {
             await _journal.SetPhaseAsync(
-                SessionOf(connection),
+                session,
                 runId,
-                $"returning index {reverted + failures.Count + 1} of {pending.Count} to the state it was found in: {change.Object}",
+                $"returning index {reverted + failures.Count + 1} of {pending.Count} to the state it was found in: {change.ObjectName}",
                 cancellationToken);
             try
             {
-                await ExecuteAsync(connection, change.Script, cancellationToken);
-                await ExecuteAsync(connection, "UPDATE _ch_cleanup_schema_change SET RevertedOn = SYSDATETIME() WHERE Id = '" + change.Id + "'", cancellationToken);
+                await _schema.RunSchemaScriptAsync(session, change.RevertScript, cancellationToken);
+                await _journal.MarkSchemaChangeRevertedAsync(session, change.Id, cancellationToken);
                 reverted++;
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
-                failures.Add($"{change.Object}: {ex.Message}");
+                failures.Add($"{change.ObjectName}: {ex.Message}");
             }
         }
         watch.Stop();
-        await _journal.SetPhaseAsync(SessionOf(connection), runId, string.Empty, cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
 
         notes.Add($"the cleanup returned {reverted} index(es) to the state it found them in, in {watch.Elapsed.TotalMinutes:F1} minute(s): a run changes an index only while it searches by it and leaves the database configured as its owner configured it");
         if (failures.Count > 0)
@@ -2528,25 +2444,15 @@ ORDER BY AppliedOn DESC";
 
     private const int TransientRetries = 5;
 
-    private static bool IsTransient(SqlException error)
-    {
-        return error.Number is 1205 or 1222 or -2;
-    }
-
     private const int ReferenceConflictReleases = 8;
 
-    private static bool IsSetOptionsConflict(SqlException error)
-    {
-        return error.Number == 1934;
-    }
-
     private async Task<string?> DropFiltersReachedByTriggersAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         Guid runId,
         string table,
         CancellationToken cancellationToken)
     {
-        var reached = await _schema.ReadFilteredIndexesReachedByTriggersAsync(SessionOf(connection), table, cancellationToken);
+        var reached = await _schema.ReadFilteredIndexesReachedByTriggersAsync(session, table, cancellationToken);
         if (reached.Count == 0)
         {
             return null;
@@ -2555,20 +2461,20 @@ ORDER BY AppliedOn DESC";
         var dropped = new List<string>();
         foreach (var index in reached)
         {
-            string? script = await _schema.BuildIndexWithoutFilterScriptAsync(SessionOf(connection), index.Table, index.Index, cancellationToken);
+            string? script = await _schema.BuildIndexWithoutFilterScriptAsync(session, index.Table, index.Index, cancellationToken);
             if (script is null)
             {
                 continue;
             }
 
             await _journal.RecordSchemaChangeAsync(
-                SessionOf(connection),
+                session,
                 runId,
                 index.Table + "." + index.Index,
                 IndexUnfilterChangeKind,
                 BuildRefilterIndexScript(script, index.Filter),
                 cancellationToken);
-            await _schema.RunSchemaScriptAsync(SessionOf(connection), script, cancellationToken);
+            await _schema.RunSchemaScriptAsync(session, script, cancellationToken);
             dropped.Add(index.Table + "." + index.Index);
         }
 
@@ -2580,35 +2486,13 @@ ORDER BY AppliedOn DESC";
         return string.Join(", ", dropped);
     }
 
-    private static bool IsReferenceConflict(SqlException error)
-    {
-        return error.Number == 547 && error.Message.Contains("REFERENCE constraint", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string? ReadConflictingConstraint(SqlException error)
-    {
-        const string marker = "REFERENCE constraint \"";
-        int start = error.Message.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-        if (start < 0)
-        {
-            return null;
-        }
-        start += marker.Length;
-        int end = error.Message.IndexOf('"', start);
-        if (end < 0)
-        {
-            return null;
-        }
-        return error.Message[start..end];
-    }
-
     private async Task<string?> ReleaseConflictingReferenceAsync(
-        SqlConnection connection,
+        ICleanupDbSession session,
         CleanupPlanStep step,
         string constraint,
         CancellationToken cancellationToken)
     {
-        var end = await _schema.ReadForeignKeyEndAsync(SessionOf(connection), constraint, cancellationToken);
+        var end = await _schema.ReadForeignKeyEndAsync(session, constraint, cancellationToken);
         if (end is null || end.ColumnCount != 1)
         {
             return null;
@@ -2624,13 +2508,13 @@ ORDER BY AppliedOn DESC";
             return null;
         }
 
-        if (!await _sets.SetExistsAsync(SessionOf(connection), CleanupSetKind.Staging, step.Table, cancellationToken))
+        if (!await _sets.SetExistsAsync(session, CleanupSetKind.Staging, step.Table, cancellationToken))
         {
             return null;
         }
 
-        bool excludeKeep = await _sets.SetExistsAsync(SessionOf(connection), CleanupSetKind.Keep, end.ChildTable, cancellationToken);
-        long released = await _sets.DeleteRowsHoldingParentAsync(SessionOf(connection), end.ChildTable, end.ChildColumn, step.Table, excludeKeep, cancellationToken);
+        bool excludeKeep = await _sets.SetExistsAsync(session, CleanupSetKind.Keep, end.ChildTable, cancellationToken);
+        long released = await _sets.DeleteRowsHoldingParentAsync(session, end.ChildTable, end.ChildColumn, step.Table, excludeKeep, cancellationToken);
         if (released == 0)
         {
             return null;
@@ -2639,36 +2523,7 @@ ORDER BY AppliedOn DESC";
         return $"{released:N0} row(s) of {end.ChildTable} that pointed at it through {end.ChildColumn}";
     }
 
-    private static string DescribeTransient(SqlException error)
-    {
-        return error.Number switch
-        {
-            1205 => "the server chose this statement as a deadlock victim",
-            1222 => "the statement timed out waiting for a lock",
-            _ => "the statement timed out"
-        };
-    }
 
-
-
-    private async Task<long> ExecuteAsync(SqlConnection connection, string sql, CancellationToken cancellationToken, SqlTransaction? transaction = null)
-    {
-        await using var command = new SqlCommand(sql, connection, transaction) { CommandTimeout = 0 };
-        return await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private async Task<object?> ScalarAsync(SqlConnection connection, string sql, CancellationToken cancellationToken)
-    {
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        return await command.ExecuteScalarAsync(cancellationToken);
-    }
-
-    private const string SessionOptions = "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON; SET NUMERIC_ROUNDABORT OFF;";
-
-    private Task ApplySessionOptionsAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        return ExecuteAsync(connection, SessionOptions, cancellationToken);
-    }
 
     private static string StructuralKeepPredicate(string table, string alias)
     {
@@ -2680,14 +2535,14 @@ ORDER BY AppliedOn DESC";
         return string.Empty;
     }
 
-    private async Task<Guid?> ReadOwnCompanyAsync(SqlConnection connection, CleanupProfile profile, CancellationToken cancellationToken)
+    private async Task<Guid?> ReadOwnCompanyAsync(ICleanupDbSession session, CleanupProfile profile, CancellationToken cancellationToken)
     {
-        if (!await _schema.ObjectExistsAsync(SessionOf(connection), AccountTable, cancellationToken))
+        if (!await _schema.ObjectExistsAsync(session, AccountTable, cancellationToken))
         {
             return null;
         }
 
-        return await _data.ReadOwnCompanyAccountAsync(SessionOf(connection), KeptRowIds(profile, AccountTable), cancellationToken);
+        return await _data.ReadOwnCompanyAccountAsync(session, KeptRowIds(profile, AccountTable), cancellationToken);
     }
 
     private static CleanupKeepScope CascadeOnlyScope(CleanupProfile profile, string table)
@@ -2714,11 +2569,6 @@ ORDER BY AppliedOn DESC";
         return new CleanupKeepScope(ids, types);
     }
 
-    private static ICleanupDbSession SessionOf(SqlConnection connection)
-    {
-        return MsSqlCleanupSession.Wrap(connection, connection.ConnectionString);
-    }
-
     private static string Quote(string identifier)
     {
         return "[" + identifier.Replace("]", "]]") + "]";
@@ -2731,16 +2581,18 @@ ORDER BY AppliedOn DESC";
         private readonly CancellationTokenSource _stop = new();
         private readonly ICleanupSessionFactory _sessions;
         private readonly ICleanupJournalRepository _journal;
+        private readonly ICleanupDbErrors _errors;
         private readonly string _connectionString;
         private readonly Guid _runId;
         private readonly Task _loop;
         private string? _failure;
         private CleanupCurrentStep? _step;
 
-        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, string connectionString, Guid runId)
+        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, ICleanupDbErrors errors, string connectionString, Guid runId)
         {
             _sessions = sessions;
             _journal = journal;
+            _errors = errors;
             _connectionString = connectionString;
             _runId = runId;
             _loop = BeatAsync(connectionString, runId);
@@ -2775,7 +2627,7 @@ ORDER BY AppliedOn DESC";
                 {
                     return;
                 }
-                catch (SqlException ex)
+                catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
                 {
                     _failure = ex.Message;
                 }
@@ -2799,7 +2651,7 @@ ORDER BY AppliedOn DESC";
                 await using var session = await _sessions.OpenAsync(_connectionString, CancellationToken.None);
                 await _journal.ClearHeartbeatAsync(session, _runId, CancellationToken.None);
             }
-            catch (SqlException ex)
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
             {
                 _failure ??= "the run stays marked as alive in the journal, and another cleanup has to wait for that mark to go stale: " + ex.Message;
             }
@@ -2808,3 +2660,9 @@ ORDER BY AppliedOn DESC";
         }
     }
 }
+
+
+
+
+
+
