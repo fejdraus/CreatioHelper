@@ -3590,7 +3590,9 @@ public sealed partial class CleanupViewModel : ObservableObject
                 StopLiveRunWatch();
             }
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
-            OpenRunIsStuck = await _executor.WhyRunCannotContinueAsync(connectionString, progress.RunId, CancellationToken.None);
+            OpenRunIsStuck = progress.RunIsAlive
+                ? null
+                : await _executor.WhyRunCannotContinueAsync(connectionString, progress.RunId, CancellationToken.None);
             string lastSeen = DescribeLastSeen(progress);
             string tail = OpenRunIsStuck is { } stuck
                 ? "; it cannot be continued because " + stuck + ". Close it with Cancel cleanup before building a new plan"

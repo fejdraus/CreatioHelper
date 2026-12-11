@@ -42,11 +42,11 @@ public class AppSettings
         set => _orphanProbeLanes = value < 1 ? 1 : value > 16 ? 16 : value;
     }
 
-    public bool SuspendUpdateTriggersOnRepoint { get; set; }
+    public bool SuspendUpdateTriggersOnRepoint { get; set; } = true;
 
-    public bool RestoreDisabledIndexes { get; set; }
+    public bool RestoreDisabledIndexes { get; set; } = true;
 
-    public bool RebuildEmptyFilteredIndexes { get; set; }
+    public bool RebuildEmptyFilteredIndexes { get; set; } = true;
 
     public bool EnableFileCopySynchronization { get; set; } = true;
 
