@@ -6,7 +6,7 @@
         <ImplicitUsings>enable</ImplicitUsings>
         <AssemblyName>creatio-helper-cli</AssemblyName>
         <RootNamespace>CreatioHelper.Cli</RootNamespace>
-        <Version>1.2.1</Version>
+        <Version>1.3.0</Version>
         <LangVersion>default</LangVersion>
         <IsAotCompatible>true</IsAotCompatible>
     </PropertyGroup>

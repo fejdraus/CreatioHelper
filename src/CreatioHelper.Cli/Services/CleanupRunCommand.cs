@@ -92,13 +92,13 @@ public static class CleanupRunCommand
             var resolvedKeeps = await keepResolver.ResolveAsync(resolved, introspection, classes, cancellationToken);
             var decided = stored.KeptRecords.ToDictionary(entry => entry.Table + "|" + entry.Id, entry => entry, StringComparer.OrdinalIgnoreCase);
             var released = stored.ReleasedRecords.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            keepEntries = resolvedKeeps
+            var candidates = resolvedKeeps
                 .Select(known => decided.TryGetValue(known.Table + "|" + known.Id, out var mine)
                     ? known with { KeepLinkedData = mine.KeepLinkedData, RepointTarget = mine.RepointTarget }
                     : known)
                 .Concat(stored.KeptRecords.Where(mine => !resolvedKeeps.Any(known => known.Id == mine.Id && string.Equals(known.Table, mine.Table, StringComparison.OrdinalIgnoreCase))))
-                .Where(entry => !released.Contains(entry.Table + "|" + entry.Id))
                 .ToList();
+            keepEntries = CleanupKeepSurvival.Keep(candidates, released);
         }
 
         if (!string.IsNullOrWhiteSpace(keepOut))
@@ -178,6 +178,15 @@ public static class CleanupRunCommand
         foreach (var warning in plan.Warnings)
         {
             output.WriteLine($"  warning: {warning}");
+        }
+
+        if (execute)
+        {
+            string? logRisk = await executor.DescribeTransactionLogRiskAsync(resolved, cancellationToken);
+            if (logRisk is not null)
+            {
+                output.WriteLine($"[WARN] {logRisk}.");
+            }
         }
 
         output.WriteLine(execute

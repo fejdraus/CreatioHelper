@@ -14,6 +14,8 @@ public interface ICleanupJournalRepository
 
     Task TouchHeartbeatAsync(ICleanupDbSession session, Guid runId, CleanupCurrentStep? step, CancellationToken cancellationToken = default);
 
+    Task ClearHeartbeatAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
     Task<bool> JournalExistsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task InsertRunAsync(ICleanupDbSession session, Guid runId, CleanupPlan plan, CleanupProfile profile, bool dryRun, CancellationToken cancellationToken = default);

@@ -37,4 +37,10 @@ public interface ICleanupExecutor
     Task<IReadOnlyList<string>> ReadOtherSessionsAsync(string connectionString, CancellationToken cancellationToken);
 
     Task<string> DisconnectOtherSessionsAsync(string connectionString, CancellationToken cancellationToken);
+
+    Task<string?> DescribeBorrowedSchemaAsync(string connectionString, Guid runId, CancellationToken cancellationToken);
+
+    Task<string?> DescribeTransactionLogRiskAsync(string connectionString, CancellationToken cancellationToken);
+
+    Task<string?> WhyRunCannotContinueAsync(string connectionString, Guid runId, CancellationToken cancellationToken);
 }

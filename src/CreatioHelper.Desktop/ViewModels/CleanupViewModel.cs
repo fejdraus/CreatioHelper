@@ -159,7 +159,14 @@ public sealed partial class CleanupViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanResetRun))]
     [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanBuildPlan))]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     private bool _hasOpenRun;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
+    private string? _openRunIsStuck;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
@@ -594,7 +601,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public bool IsIdle => !IsBusy;
 
-    public bool CanBuildPlan => !IsBusy && !HasLiveRunElsewhere && FilterProblem is null;
+    public bool CanBuildPlan => !IsBusy && !HasLiveRunElsewhere && !HasOpenRun && FilterProblem is null;
 
     public string? FilterProblem
     {
@@ -619,11 +626,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
     }
 
-    public bool CanResetRun => HasOpenRun && !IsRunning && !IsBusy && !HasLiveRunElsewhere;
+    public bool CanResetRun => HasOpenRun && !IsRunning && !IsBusy;
 
-    public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere;
+    public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere && OpenRunIsStuck is null;
 
-    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere && FilterProblem is null;
+    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere && OpenRunIsStuck is null && FilterProblem is null;
 
     public ObservableCollection<CleanupSectionRow> VisibleSectionRows => _visibleSections;
 
@@ -958,19 +965,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private static bool HeldByConfiguration(CleanupKeepRow row)
     {
-        return HeldByConfiguration(row.Reason);
-    }
-
-    private static bool HeldByConfiguration(string? reason)
-    {
-        return reason is not null
-            && (reason.Contains("system setting", StringComparison.OrdinalIgnoreCase)
-                || reason.Contains("configuration table", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static bool StaysWhateverTheJournalSays(CleanupKeepEntry entry)
-    {
-        return entry.Mandatory || entry.RepointTarget || HeldByConfiguration(entry.Reason);
+        return CleanupKeepSurvival.HeldByConfiguration(row.Reason);
     }
 
     private bool Removable(CleanupKeepRow row)
@@ -1147,7 +1142,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private const string ChosenProfileOption = "ChosenProfile";
 
     private Guid _appliedProfileId;
-    private string? _appliedProfileBody;
+    private CleanupSettingsProfile? _appliedProfile;
     private bool _leavingNothingBehind;
 
     private IReadOnlyDictionary<string, string>? _rememberedOptions;
@@ -1157,6 +1152,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     private Guid _activeRunId;
 
     private string? _activeRunConnection;
+
+    private string _lastRunStateReported = string.Empty;
 
     private readonly SemaphoreSlim _runLogGate = new(1, 1);
 
@@ -1248,7 +1245,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         if (active is not null && _appliedProfileId == Guid.Empty)
         {
             _appliedProfileId = active.Id;
-            _appliedProfileBody = BodyOf(active);
+            _appliedProfile = active;
         }
     }
 
@@ -1367,7 +1364,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         _appliedProfileId = profile.Id;
-        _appliedProfileBody = BodyOf(profile);
+        _appliedProfile = profile;
         await WriteChosenProfileAsync(profile.Id);
 
         MarkDecisionsChanged();
@@ -1686,20 +1683,57 @@ public sealed partial class CleanupViewModel : ObservableObject
         return string.Join("\n", parts);
     }
 
+    private static string RecordKeyOf(string table, string? record)
+    {
+        return table + "/" + (record ?? string.Empty);
+    }
+
+    private bool SettingsStillMatch(CleanupSettingsProfile profile)
+    {
+        var refused = new HashSet<string>(
+            KeepRows.Where(row => row.Mandatory || row.IsRepointTarget || IsLastAccount(row) || HeldByConfiguration(row))
+                .Select(row => RecordKeyOf(row.Table, row.Name)),
+            StringComparer.OrdinalIgnoreCase);
+        var namedKeeps = new HashSet<string>(
+            profile.KeptRecords.Select(entry => RecordKeyOf(entry.Table, entry.Record)),
+            StringComparer.OrdinalIgnoreCase);
+        var namedReleases = new HashSet<string>(
+            profile.ReleasedRecords.Select(entry => RecordKeyOf(entry.Table, entry.Record)),
+            StringComparer.OrdinalIgnoreCase);
+
+        var asked = profile with
+        {
+            ReleasedRecords = profile.ReleasedRecords
+                .Where(entry => !refused.Contains(RecordKeyOf(entry.Table, entry.Record)))
+                .ToList()
+        };
+        var screen = BuildSettingsProfile(profile.Name);
+        var held = screen with
+        {
+            KeptRecords = screen.KeptRecords
+                .Where(entry => namedKeeps.Contains(RecordKeyOf(entry.Table, entry.Record)))
+                .ToList(),
+            ReleasedRecords = screen.ReleasedRecords
+                .Where(entry => namedReleases.Contains(RecordKeyOf(entry.Table, entry.Record)))
+                .ToList()
+        };
+        return string.Equals(BodyOf(asked), BodyOf(held), StringComparison.Ordinal);
+    }
+
     private async Task DropProfileWhenSettingsDifferAsync()
     {
-        if (_appliedProfileId == Guid.Empty || _appliedProfileBody is null)
+        if (_appliedProfileId == Guid.Empty || _appliedProfile is null)
         {
             return;
         }
 
-        if (string.Equals(BodyOf(BuildSettingsProfile(string.Empty)), _appliedProfileBody, StringComparison.Ordinal))
+        if (SettingsStillMatch(_appliedProfile))
         {
             return;
         }
 
         _appliedProfileId = Guid.Empty;
-        _appliedProfileBody = null;
+        _appliedProfile = null;
         _applyingStoredState = true;
         try
         {
@@ -2527,20 +2561,21 @@ public sealed partial class CleanupViewModel : ObservableObject
                 entry => entry.Table + "|" + entry.Id,
                 entry => entry,
                 StringComparer.OrdinalIgnoreCase);
-            var keepEntries = resolved
+            var candidates = resolved
                 .Select(known => decided.TryGetValue(known.Table + "|" + known.Id, out var mine)
                     ? known with { KeepLinkedData = mine.KeepLinkedData }
                     : known)
                 .Concat(_manualKeeps.Where(manual => !resolved.Any(known =>
                     known.Id == manual.Id && string.Equals(known.Table, manual.Table, StringComparison.OrdinalIgnoreCase))))
-                .Where(entry => StaysWhateverTheJournalSays(entry) || !_droppedKeeps.Contains(entry.Table + "|" + entry.Id))
-                .Select(entry => _keepDataChoice.TryGetValue(KeepKey(entry.Table, entry.Id), out bool keepsData)
-                    ? entry with { KeepLinkedData = keepsData }
-                    : entry)
                 .Select(entry => entry with
                 {
                     RepointTarget = _repointTargets.TryGetValue(entry.Table, out var marked) && marked == entry.Id
                 })
+                .ToList();
+            var keepEntries = CleanupKeepSurvival.Keep(candidates, _droppedKeeps)
+                .Select(entry => _keepDataChoice.TryGetValue(KeepKey(entry.Table, entry.Id), out bool keepsData)
+                    ? entry with { KeepLinkedData = keepsData }
+                    : entry)
                 .ToList();
 
             var classes = _classes;
@@ -2734,11 +2769,16 @@ public sealed partial class CleanupViewModel : ObservableObject
         finally
         {
             IsBuilding = false;
-            IsBusy = false;
         }
 
-        if (planBuilt)
+        bool planKept = false;
+        try
         {
+            if (!planBuilt)
+            {
+                return;
+            }
+
             if (!string.Equals(_resolveSitePath(), sitePath, StringComparison.OrdinalIgnoreCase))
             {
                 Report("the plan stays on screen only: the site changed while it was being built, and these decisions and this plan belong to the database they were built from, not to the one picked now. Build the plan again for this site");
@@ -2747,6 +2787,15 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             await PersistDecisionsAsync();
             await StoreBuiltPlanAsync();
+            planKept = true;
+        }
+        finally
+        {
+            IsBusy = false;
+        }
+
+        if (planKept)
+        {
             await ShowStoredPlanAsync();
         }
     }
@@ -2871,6 +2920,12 @@ public sealed partial class CleanupViewModel : ObservableObject
                 return;
             }
 
+            if (IsRunning && progress.RunId != Guid.Empty)
+            {
+                _activeRunId = progress.RunId;
+                _activeRunConnection = connectionString;
+            }
+
             IsPreparing = progress.Phase.Length > 0;
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
             RunStateText = Describe(progress, IsRunning ? "running" : "stopped");
@@ -2950,6 +3005,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private void ClearRunState()
     {
+        _lastRunStateReported = string.Empty;
         RunStateText = string.Empty;
         RunStateLabel = string.Empty;
         RunStepsText = string.Empty;
@@ -2957,6 +3013,18 @@ public sealed partial class CleanupViewModel : ObservableObject
         RunElapsedText = string.Empty;
         RunCurrentText = string.Empty;
         RunNoteText = string.Empty;
+    }
+
+    private static string DescribeLastSeen(CleanupRunProgress progress)
+    {
+        if (progress.HeartbeatAgeSeconds < 0)
+        {
+            return ", and nothing has reported itself on it since it was opened";
+        }
+
+        return progress.HeartbeatAgeSeconds < 60
+            ? $", last reported {progress.HeartbeatAgeSeconds:N0} second(s) ago"
+            : $", last reported {progress.HeartbeatAgeSeconds / 60:N0} minute(s) ago";
     }
 
     private static string DescribeBorrowed(CleanupRunProgress progress)
@@ -3388,9 +3456,10 @@ public sealed partial class CleanupViewModel : ObservableObject
             return;
         }
 
-        if (!await _dialogs.ConfirmAsync(
-            "Release the open run",
-            "Mark the run that the database still holds as cancelled, so a new run can start from the beginning? The rows already deleted stay deleted, and the next run rebuilds its working sets."))
+        string question = HasLiveRunElsewhere
+            ? "This run reported itself alive less than 3 minutes ago, so a cleanup may still be executing it: another copy of this application, or one on another machine. Cancelling it here only marks it closed in the journal; it does not stop whatever is executing it, and the two would then write over each other. Cancel it anyway? Close every other copy first, or wait three minutes and read the state again."
+            : "Mark the run that the database still holds as cancelled, so a new run can start from the beginning? The rows already deleted stay deleted, and the next run rebuilds its working sets.";
+        if (!await _dialogs.ConfirmAsync("Release the open run", question))
         {
             return;
         }
@@ -3401,6 +3470,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             string outcome = await _executor.CancelOpenRunAsync(connectionString, CancellationToken.None);
             Report(outcome);
             HasOpenRun = false;
+            OpenRunIsStuck = null;
             IsPreparing = false;
             RunProgress = 0;
             ClearRunState();
@@ -3493,6 +3563,8 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             if (!progress.RunInProgress || progress.StepsTotal == 0)
             {
+                OpenRunIsStuck = null;
+                HasOpenRun = false;
                 if (HasLiveRunElsewhere)
                 {
                     HasLiveRunElsewhere = false;
@@ -3506,8 +3578,10 @@ public sealed partial class CleanupViewModel : ObservableObject
             IsRunning = false;
             HasOpenRun = true;
             IsPreparing = false;
-            HasLiveRunElsewhere = progress.RunIsAlive;
-            if (progress.RunIsAlive)
+            bool ourOwnRun = progress.RunId != Guid.Empty && progress.RunId == _activeRunId;
+            bool heldByAnother = progress.RunIsAlive && !ourOwnRun;
+            HasLiveRunElsewhere = heldByAnother;
+            if (heldByAnother)
             {
                 StartLiveRunWatch();
             }
@@ -3516,14 +3590,40 @@ public sealed partial class CleanupViewModel : ObservableObject
                 StopLiveRunWatch();
             }
             RunProgress = Math.Min(100, progress.StepsFinished * 100.0 / progress.StepsTotal);
-            RunStateText = progress.RunIsAlive
-                ? Describe(progress, "a cleanup of this database is running elsewhere") + "; wait for it to finish"
-                : Describe(progress, "an unfinished run waits here") + "; Run cleanup continues it";
+            OpenRunIsStuck = await _executor.WhyRunCannotContinueAsync(connectionString, progress.RunId, CancellationToken.None);
+            string lastSeen = DescribeLastSeen(progress);
+            string tail = OpenRunIsStuck is { } stuck
+                ? "; it cannot be continued because " + stuck + ". Close it with Cancel cleanup before building a new plan"
+                : heldByAnother
+                    ? "; wait for it to finish"
+                    : progress.RunIsAlive
+                        ? "; Cancel cleanup closes it, Run cleanup continues it"
+                        : "; Run cleanup continues it";
+            RunStateText = heldByAnother
+                ? Describe(progress, "a cleanup of this database is running elsewhere") + lastSeen + tail
+                : progress.RunIsAlive
+                    ? Describe(progress, "a run this window started is still marked as running") + lastSeen + tail
+                    : Describe(progress, "an unfinished run waits here") + lastSeen + tail;
             ApplyRunState(
                 progress,
-                progress.RunIsAlive ? "running elsewhere" : "unfinished run",
-                progress.RunIsAlive ? "wait for it to finish" : "Run cleanup continues it");
-            Report(RunStateText);
+                heldByAnother ? "running elsewhere" : "unfinished run",
+                OpenRunIsStuck is { } blocked
+                    ? "it cannot be continued because " + blocked + ". Close it with Cancel cleanup before building a new plan"
+                    : heldByAnother ? "wait for it to finish" : "Run cleanup continues it");
+            if (!string.Equals(RunStateText, _lastRunStateReported, StringComparison.Ordinal))
+            {
+                _lastRunStateReported = RunStateText;
+                Report(RunStateText);
+                if (!progress.RunIsAlive)
+                {
+                    string? borrowed = await _executor.DescribeBorrowedSchemaAsync(connectionString, progress.RunId, CancellationToken.None);
+                    if (borrowed is not null)
+                    {
+                        Report("this run borrowed from the schema and did not give it back: " + borrowed
+                            + ". Do not start the site until the run is continued or closed with Cancel cleanup, which puts them back");
+                    }
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -3777,7 +3877,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         _siteGeneration++;
         _touchedOptions.Clear();
         _appliedProfileId = Guid.Empty;
-        _appliedProfileBody = null;
+        _appliedProfile = null;
         _introspection = null;
         _classes = Array.Empty<CleanupTableClassification>();
         _plan = null;
@@ -3818,6 +3918,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         ExecutionLog.Clear();
         HasStoredPlan = false;
         HasOpenRun = false;
+        OpenRunIsStuck = null;
         HasLiveRunElsewhere = false;
         StopLiveRunWatch();
         ClearRunState();
@@ -3942,6 +4043,21 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 Report(unsupported);
                 return;
+            }
+
+            string? logRisk = await _executor.DescribeTransactionLogRiskAsync(connectionString, cancellationToken);
+            if (logRisk is not null)
+            {
+                Report(logRisk);
+                bool carryOn = await _dialogs.ConfirmAsync(
+                    "The transaction log can fill up",
+                    logRisk + ". Start the cleanup anyway? Switch the database to SIMPLE recovery, or make sure log backups run while the cleanup runs, and start it again.");
+                if (!carryOn)
+                {
+                    Report("the cleanup did not start: switch the database to SIMPLE recovery, or keep log backups running, then run it again");
+                    ConfirmExecute = false;
+                    return;
+                }
             }
 
             if (!await StopSiteAsync())

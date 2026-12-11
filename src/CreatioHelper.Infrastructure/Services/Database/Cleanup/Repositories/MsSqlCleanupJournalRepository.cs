@@ -792,6 +792,20 @@ WHERE Id = @id";
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public async Task ClearHeartbeatAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        if (!await ObjectExistsAsync(connection, "_ch_cleanup_run", cancellationToken))
+        {
+            return;
+        }
+
+        const string sql = "UPDATE _ch_cleanup_run SET HeartbeatOn = NULL WHERE Id = @id AND Status = 'running'";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 30 };
+        command.Parameters.AddWithValue("@id", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task<bool> JournalExistsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
@@ -894,7 +908,7 @@ IF @run IS NULL
     SELECT CONVERT(bit, 0) AS Running, CONVERT(bigint, 0) AS Finished, CONVERT(bigint, 0) AS Total,
            CONVERT(bigint, 0) AS Touched, CONVERT(bigint, 0) AS Deleted,
            CONVERT(sysname, '') AS TableName, CONVERT(nvarchar(40), '') AS ActionName,
-           CONVERT(nvarchar(200), '') AS Phase, CONVERT(bit, 0) AS Alive,
+           CONVERT(nvarchar(200), '') AS Phase, CONVERT(bit, 0) AS Alive, CONVERT(int, -1) AS HeartbeatAge,
            CONVERT(int, 0) AS CurrentStep, CONVERT(float, 0) AS CurrentStepSeconds, CONVERT(bigint, 0) AS Borrowed,
            CONVERT(uniqueidentifier, '00000000-0000-0000-0000-000000000000') AS RunId;
 ELSE
@@ -918,6 +932,8 @@ BEGIN
         ISNULL((SELECT TOP 1 Phase FROM _ch_cleanup_run WHERE Id = @run), '') AS Phase,
         ISNULL((SELECT TOP 1 CASE WHEN HeartbeatOn IS NOT NULL AND DATEDIFF(second, HeartbeatOn, SYSDATETIME()) <= {CleanupJournalConstants.HeartbeatStaleSeconds} THEN CONVERT(bit, 1) ELSE CONVERT(bit, 0) END
                   FROM _ch_cleanup_run WHERE Id = @run), CONVERT(bit, 0)) AS Alive,
+        ISNULL((SELECT TOP 1 CASE WHEN HeartbeatOn IS NULL THEN -1 ELSE DATEDIFF(second, HeartbeatOn, SYSDATETIME()) END
+                  FROM _ch_cleanup_run WHERE Id = @run), -1) AS HeartbeatAge,
         CASE WHEN @onStep = 1 THEN @beat ELSE @closed END AS CurrentStep,
         CASE WHEN @onStep = 1
              THEN ISNULL((SELECT TOP 1 DATEDIFF(second, CurrentStepOn, SYSDATETIME()) FROM _ch_cleanup_run WHERE Id = @run), 0)
@@ -928,6 +944,7 @@ END;";
 
         bool running;
         bool alive;
+        long heartbeatAge;
         long finished, total, touched, deleted, borrowed;
         int currentStep;
         double currentStepSeconds;
@@ -950,6 +967,7 @@ END;";
             action = ReadText(reader, "ActionName");
             phase = ReadText(reader, "Phase");
             alive = ReadBool(reader, "Alive");
+            heartbeatAge = ReadLong(reader, "HeartbeatAge");
             currentStep = (int)ReadLong(reader, "CurrentStep");
             runId = ReadGuid(reader, "RunId");
             currentStepSeconds = ReadDouble(reader, "CurrentStepSeconds");
@@ -985,7 +1003,7 @@ ORDER BY StepNumber";
             }
         }
 
-        return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted, runId);
+        return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted, runId, heartbeatAge);
     }
 
     private static CleanupRowFilter? ReadStepFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal)

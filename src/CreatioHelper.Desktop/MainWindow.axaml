@@ -481,7 +481,7 @@
                         <Button Content="Build plan" Command="{Binding BuildPlanCommand}" IsEnabled="{Binding CanBuildPlan}"/>
                         <Button Content="Run cleanup" Command="{Binding RunCleanupCommand}" IsEnabled="{Binding CanRunCleanup}" IsVisible="{Binding !IsRunning}"/>
                         <Button Content="Stop cleanup" Command="{Binding RunCleanupCancelCommand}" IsVisible="{Binding IsRunning}"
-                                ToolTip.Tip="Stop the run after the step that is executing right now; the rows already deleted stay deleted"/>
+                                ToolTip.Tip="Ask the run to stop. It stops between steps, so a statement already running in the database finishes first, and on a table of tens of millions of rows that can take a long time. The rows already deleted stay deleted"/>
                         <Button Content="Load plan" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
                                 ToolTip.Tip="Take the plan the last run was executed with from the journal of this database, instead of walking the schema again. An unfinished run carries on from the step it stopped at; a finished one starts over"/>
                         <Button Content="Cancel cleanup" Command="{Binding ResetRunStateCommand}" IsVisible="{Binding CanResetRun}"

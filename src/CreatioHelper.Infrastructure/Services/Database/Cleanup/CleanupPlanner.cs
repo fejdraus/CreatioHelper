@@ -1059,29 +1059,23 @@ public sealed class CleanupPlanner : ICleanupPlanner
             }
 
             bool hasColumn = tableByName.TryGetValue(step.Table, out var info) && info.HasCreatedOnColumn;
-            result.Add(filter is null ? step : step with { RowFilter = filter, HasCreatedOnColumn = hasColumn });
+            var stepFilter = filter;
+            if (stepFilter is not null
+                && stepFilter.HasLimit
+                && !(step.Action == CleanupAction.DeleteAllRows && limitCarriers.Contains(step.Table)))
+            {
+                var cascade = stepFilter with { MaxRows = null };
+                stepFilter = cascade.IsSet ? cascade : null;
+            }
+
+            result.Add(stepFilter is null ? step : step with { RowFilter = stepFilter, HasCreatedOnColumn = hasColumn });
         }
 
-        var reachedThroughLinks = new HashSet<string>(
-            steps.Where(step => step.Action == CleanupAction.DeleteLinkedRows).Select(step => step.Table),
-            StringComparer.OrdinalIgnoreCase);
-        var unboundable = new SortedSet<string>(
-            effective
-                .Where(pair => pair.Value is not null && pair.Value.HasLimit && reachedThroughLinks.Contains(pair.Key))
-                .Select(pair => pair.Key),
-            StringComparer.OrdinalIgnoreCase);
         if (beyondTheCondition.Count > 0)
         {
             throw new InvalidOperationException(
                 $"the plan cannot be built with this row condition: {beyondTheCondition.Count} table(s) also lose rows the plan picks by its own rules, such as files no record holds and rows owned by deleted records, and those rules cannot tell the dates apart, so rows outside the condition would go. Take the condition off these tables, or keep them out of the plan by deciding them as kept: "
                 + string.Join(", ", beyondTheCondition.Take(10)));
-        }
-
-        if (unboundable.Count > 0)
-        {
-            throw new InvalidOperationException(
-                $"the plan cannot be built with this row limit: {unboundable.Count} table(s) also lose rows that point at records deleted elsewhere, and those rows must go whatever the limit says, so the limit could not be kept. Take the limit off these tables, or keep them out of the plan by deciding them as kept: "
-                + string.Join(", ", unboundable.Take(10)));
         }
 
         if (withoutColumn.Count > 0)

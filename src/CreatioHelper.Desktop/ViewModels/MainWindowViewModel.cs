@@ -1238,12 +1238,19 @@ public partial class MainWindowViewModel : ObservableObject
         _ = CleanupVm.ShowStoredPlanAsync();
     }
 
+    private string _cleanupSiteKey = string.Empty;
+
     partial void OnSelectedIisSiteChanged(IisSiteInfo? value)
     {
-        CleanupVm.ForgetSite();
-        _ = CleanupVm.ShowStoredDecisionsAsync(quiet: true);
-        _ = CleanupVm.ShowOpenRunAsync();
-        _ = CleanupVm.ShowStoredPlanAsync(quiet: true);
+        if (value is not null && !string.Equals(value.Name, _cleanupSiteKey, StringComparison.OrdinalIgnoreCase))
+        {
+            _cleanupSiteKey = value.Name;
+            CleanupVm.ForgetSite();
+            _ = CleanupVm.ShowStoredDecisionsAsync(quiet: true);
+            _ = CleanupVm.ShowOpenRunAsync();
+            _ = CleanupVm.ShowStoredPlanAsync(quiet: true);
+        }
+
         OnPropertyChanged(nameof(SelectedIisSiteVersion));
         OnPropertyChanged(nameof(SupportsFastCompile));
         OnPropertyChanged(nameof(CanRestartLocalIis));

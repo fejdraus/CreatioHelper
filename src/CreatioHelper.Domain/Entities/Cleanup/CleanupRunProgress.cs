@@ -17,7 +17,8 @@ public sealed record CleanupRunProgress(
     double CurrentStepSeconds = 0,
     long BorrowedIndexes = 0,
     long RowsDeleted = 0,
-    Guid RunId = default);
+    Guid RunId = default,
+    long HeartbeatAgeSeconds = -1);
 
 public sealed record CleanupStepTrace(
     int StepNumber,
