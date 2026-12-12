@@ -22,7 +22,8 @@ public sealed class MsSqlCleanupWorkingSetRepository : ICleanupWorkingSetReposit
         string sql = $@"
 IF OBJECT_ID(N'{name.Replace("'", "''")}') IS NULL
 CREATE TABLE {Quote(name)} (Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED);
-DELETE FROM {Quote(name)};";
+ELSE
+TRUNCATE TABLE {Quote(name)};";
         await ExecuteAsync(session, sql, cancellationToken);
     }
 
@@ -129,14 +130,19 @@ WHERE ({survives})
             return 0;
         }
 
-        string sql = $@"
-INSERT INTO {Quote(NameOf(CleanupSetKind.Keep, table))} (Id)
+        string keep = Quote(NameOf(CleanupSetKind.Keep, table));
+        long newest = await ExecuteAsync(session, $@"
+INSERT INTO {keep} (Id)
+SELECT n.Id
+FROM (SELECT TOP ({count}) Id FROM {Quote(table)} WHERE CreatedOn IS NOT NULL ORDER BY CreatedOn DESC, Id DESC) n
+WHERE NOT EXISTS (SELECT 1 FROM {keep} d WHERE d.Id = n.Id)", cancellationToken);
+        long undated = await ExecuteAsync(session, $@"
+INSERT INTO {keep} (Id)
 SELECT t.Id
 FROM {Quote(table)} t
-WHERE (t.CreatedOn IS NULL
-       OR t.Id IN (SELECT TOP ({count}) n.Id FROM {Quote(table)} n WHERE n.CreatedOn IS NOT NULL ORDER BY n.CreatedOn DESC, n.Id DESC))
-  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} d WHERE d.Id = t.Id)";
-        return await ExecuteAsync(session, sql, cancellationToken);
+WHERE t.CreatedOn IS NULL
+  AND NOT EXISTS (SELECT 1 FROM {keep} d WHERE d.Id = t.Id)", cancellationToken);
+        return newest + undated;
     }
 
     private static string SurvivesTheDate(CleanupRowFilter filter, string alias)

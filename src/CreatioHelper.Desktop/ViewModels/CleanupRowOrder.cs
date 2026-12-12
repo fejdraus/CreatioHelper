@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 
 namespace CreatioHelper.ViewModels;
 
@@ -35,8 +36,14 @@ public sealed partial class CleanupTableRow
         nameof(FilterOperator) => (a, b) => string.Compare(a.FilterOperator, b.FilterOperator, StringComparison.OrdinalIgnoreCase),
         nameof(FilterDate) => (a, b) => Nullable.Compare(a.FilterDate, b.FilterDate),
         nameof(FilterMaxRows) => (a, b) => string.Compare(a.FilterMaxRows, b.FilterMaxRows, StringComparison.OrdinalIgnoreCase),
+        nameof(FilterKeepNewest) => (a, b) => AsCount(a.FilterKeepNewest).CompareTo(AsCount(b.FilterKeepNewest)),
         _ => null
     };
+
+    private static long AsCount(string? value)
+    {
+        return long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) ? parsed : -1;
+    }
 }
 
 public sealed partial class CleanupKeepRow

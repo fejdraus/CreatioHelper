@@ -653,9 +653,10 @@ public sealed class CleanupExecutor : ICleanupExecutor
         long total = 0;
         var keepDone = await ResumedTablesAsync(session, runId, KeepStage, resumed, cancellationToken);
         var deleteDone = await ResumedTablesAsync(session, runId, DeleteStage, resumed, cancellationToken);
-        await _journal.SetPhaseAsync(session, runId, $"preparing the working sets: {staged.Count:N0} table(s), {deleteDone.Count:N0} already marked", cancellationToken);
+        int prepared = 0;
         foreach (string table in staged.Keys)
         {
+            await _journal.SetPhaseAsync(session, runId, $"preparing the working sets: {++prepared:N0} of {staged.Count:N0} table(s) done, {deleteDone.Count:N0} already marked, now {table}", cancellationToken);
             if (deleteDone.Contains(table))
             {
                 await _sets.EnsureSetAsync(session, CleanupSetKind.Staging, table, cancellationToken);
@@ -666,7 +667,14 @@ public sealed class CleanupExecutor : ICleanupExecutor
             }
 
             await _sets.CreateSetAsync(session, CleanupSetKind.Frontier, table, cancellationToken);
-            await _sets.CreateSetAsync(session, CleanupSetKind.Pending, table, cancellationToken);
+            if (resumed)
+            {
+                await _sets.EnsureSetAsync(session, CleanupSetKind.Pending, table, cancellationToken);
+            }
+            else
+            {
+                await _sets.CreateSetAsync(session, CleanupSetKind.Pending, table, cancellationToken);
+            }
         }
 
         if (resumed)
@@ -750,7 +758,14 @@ public sealed class CleanupExecutor : ICleanupExecutor
             }
 
             await _sets.CreateSetAsync(session, CleanupSetKind.KeepFrontier, table, cancellationToken);
-            await _sets.CreateSetAsync(session, CleanupSetKind.KeepPending, table, cancellationToken);
+            if (resumed)
+            {
+                await _sets.EnsureSetAsync(session, CleanupSetKind.KeepPending, table, cancellationToken);
+            }
+            else
+            {
+                await _sets.CreateSetAsync(session, CleanupSetKind.KeepPending, table, cancellationToken);
+            }
         }
 
         var queue = new Queue<string>();
@@ -807,6 +822,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 continue;
             }
 
+            await _journal.SetPhaseAsync(session, runId, $"holding back the newest rows: {pair.Key}, {heldAsNewest:N0} held so far", cancellationToken);
             heldAsNewest += await _sets.SeedKeptNewestRowsAsync(session, pair.Key, newest.KeepNewest!.Value, cancellationToken);
             await _journal.MarkTableMaterializedAsync(session, runId, KeepStage, pair.Key, cancellationToken);
         }

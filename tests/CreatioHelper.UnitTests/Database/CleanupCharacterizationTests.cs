@@ -80,6 +80,23 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
+    public async Task CreatingAWorkingSetEmptiesAnExistingOneWithoutLoggingEveryRow()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(20003);
+        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Keep, db.Child, db.Token);
+        await db.SqlAsync($"INSERT INTO [_ch_keep_{db.Child}] SELECT Id FROM [{db.Child}]");
+        Assert.Equal(20006, await db.NumberAsync($"SELECT COUNT(*) FROM [_ch_keep_{db.Child}]"));
+        long before = await db.NumberAsync("SELECT COUNT_BIG(*) FROM sys.fn_dblog(NULL, NULL)");
+
+        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Keep, db.Child, db.Token);
+
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [_ch_keep_{db.Child}]"));
+        Assert.True(await db.NumberAsync("SELECT COUNT_BIG(*) FROM sys.fn_dblog(NULL, NULL)") - before < 20006,
+            "emptying a working set wrote a log record for every row it held");
+    }
+
+    [SkippableFact]
     public async Task ExecutorKeepsTheNewestRowsItWasAskedForAndDeletesTheRest()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
@@ -137,6 +154,41 @@ public sealed class CleanupCharacterizationTests
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
         Assert.Contains(result.Notes, note => note.Contains($"carries on inside the preparation of run {stopped}", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task AResumedRunDeletesTheRowsTheStoppedOneHadMarkedButNotYetMoved()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Pending, db.Child, db.Token);
+        await db.SqlAsync($"INSERT INTO [{db.Audit}] (Changed, RunStatus) VALUES (0, 'trip');");
+        await db.SqlAsync($"""
+            CREATE TRIGGER [{db.Trigger}] ON [_ch_pnd_{db.Child}] AFTER INSERT AS
+            BEGIN
+                IF EXISTS (SELECT 1 FROM [{db.Audit}] WHERE RunStatus = 'trip')
+                BEGIN
+                    THROW 51000, 'preparation stopped on purpose', 1;
+                END
+            END
+            """);
+        var budget = new CleanupRowFilter(CleanupDateOperator.None, null, 1);
+        var plan = await db.PlanAsync(
+            db.Step(1, db.Child, CleanupAction.DeleteLinkedRows),
+            db.Step(2, db.Parent) with { RowFilter = budget, HasCreatedOnColumn = true });
+
+        await Assert.ThrowsAnyAsync<Exception>(() => db.ExecuteAsync(plan));
+
+        await db.SqlAsync($"""
+            UPDATE [{db.Audit}] SET RunStatus = 'pass';
+            INSERT INTO [_ch_pnd_{db.Parent}] (Id) SELECT Id FROM [{db.Parent}] WHERE Number = 2
+            AND NOT EXISTS (SELECT 1 FROM [_ch_pnd_{db.Parent}] q WHERE q.Id = [{db.Parent}].Id)
+            AND NOT EXISTS (SELECT 1 FROM [_ch_del_{db.Parent}] d WHERE d.Id = [{db.Parent}].Id);
+            """);
+        var result = await db.ExecuteAsync(plan);
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}] WHERE Number = 2"));
     }
 
     [SkippableFact]
