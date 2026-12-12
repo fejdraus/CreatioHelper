@@ -42,6 +42,18 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
+    public async Task SessionIdMatchesTheLiveConnectionAndNoRollbackIsReportedWhileItWorksNormally()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+
+        int sessionId = await db.Schema.ReadSessionIdAsync(db.Session, db.Token);
+
+        Assert.Equal(await db.NumberAsync("SELECT @@SPID"), sessionId);
+        Assert.Null(await db.Schema.ReadRollbackProgressAsync(db.Session, sessionId, db.Token));
+        Assert.Null(await db.Schema.ReadRollbackProgressAsync(db.Session, 0, db.Token));
+    }
+
+    [SkippableFact]
     public async Task ExecutorReleasesEveryDateKeptLinkAcrossBatchesBeforeDeletingParents()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();

@@ -194,6 +194,32 @@ WHERE t.name = @table AND i.name = @index";
         return found as string;
     }
 
+    public async Task<int> ReadSessionIdAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand("SELECT @@SPID", connection) { CommandTimeout = 30 };
+        object? found = await command.ExecuteScalarAsync(cancellationToken);
+        return found is null || found == DBNull.Value ? 0 : Convert.ToInt32(found);
+    }
+
+    public async Task<double?> ReadRollbackProgressAsync(ICleanupDbSession session, int databaseSessionId, CancellationToken cancellationToken = default)
+    {
+        if (databaseSessionId <= 0)
+        {
+            return null;
+        }
+
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT TOP (1) r.percent_complete
+FROM sys.dm_exec_requests r
+WHERE r.session_id = @id AND r.percent_complete > 0";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 30 };
+        command.Parameters.AddWithValue("@id", databaseSessionId);
+        object? found = await command.ExecuteScalarAsync(cancellationToken);
+        return found is null || found == DBNull.Value ? null : Convert.ToDouble(found);
+    }
+
     public async Task RunSchemaScriptAsync(ICleanupDbSession session, string script, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);

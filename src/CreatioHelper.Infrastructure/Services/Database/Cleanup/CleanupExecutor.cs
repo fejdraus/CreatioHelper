@@ -31,6 +31,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
         [IndexRestoreChangeKind, IndexUnfilterChangeKind, CascadeSuspendChangeKind, TriggerHoldChangeKind];
 
     private const int HeartbeatSeconds = 30;
+
+    private const int CancellingHeartbeatSeconds = 5;
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(10);
 
     private const int HeartbeatStaleSeconds = 180;
@@ -211,7 +213,9 @@ public sealed class CleanupExecutor : ICleanupExecutor
             await _journal.AppendRunLogAsync(session, runId, new List<string> { logRisk }, cancellationToken);
         }
 
-        await using var heartbeat = new RunHeartbeat(_sessions, _journal, _errors, session.ConnectionString, runId);
+        int databaseSessionId = await _schema.ReadSessionIdAsync(session, cancellationToken);
+        await using var heartbeat = new RunHeartbeat(_sessions, _journal, _schema, _errors, session.ConnectionString, runId, databaseSessionId);
+        using var stopNotice = cancellationToken.Register(heartbeat.OnCancelling);
 
         if (carried is not null)
         {
@@ -768,6 +772,13 @@ public sealed class CleanupExecutor : ICleanupExecutor
         {
             notes.Add($"{total:N0} row(s) are held back because they belong to a record kept with its data: they stay out of the delete set and their links to deleted records are released");
         }
+    }
+
+    private static string CancellingPhase(double? progress)
+    {
+        return progress is null
+            ? "stopping: the database is undoing the statement that was running, the run cannot end before it finishes"
+            : $"stopping: the database is undoing the statement that was running, {progress.Value:F1}% done";
     }
 
     private static string ReleasingPhase(int pass, long released, string? edge)
@@ -2581,20 +2592,25 @@ public sealed class CleanupExecutor : ICleanupExecutor
         private readonly CancellationTokenSource _stop = new();
         private readonly ICleanupSessionFactory _sessions;
         private readonly ICleanupJournalRepository _journal;
+        private readonly ICleanupSchemaRepository _schema;
         private readonly ICleanupDbErrors _errors;
         private readonly string _connectionString;
         private readonly Guid _runId;
+        private readonly int _databaseSessionId;
         private readonly Task _loop;
         private string? _failure;
         private CleanupCurrentStep? _step;
+        private volatile bool _cancelling;
 
-        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, ICleanupDbErrors errors, string connectionString, Guid runId)
+        public RunHeartbeat(ICleanupSessionFactory sessions, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupDbErrors errors, string connectionString, Guid runId, int databaseSessionId)
         {
             _sessions = sessions;
             _journal = journal;
+            _schema = schema;
             _errors = errors;
             _connectionString = connectionString;
             _runId = runId;
+            _databaseSessionId = databaseSessionId;
             _loop = BeatAsync(connectionString, runId);
         }
 
@@ -2605,13 +2621,18 @@ public sealed class CleanupExecutor : ICleanupExecutor
             _step = new CleanupCurrentStep(step.Order, step.Table, step.Action.ToString());
         }
 
+        public void OnCancelling()
+        {
+            _cancelling = true;
+        }
+
         private async Task BeatAsync(string connectionString, Guid runId)
         {
             while (!_stop.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(HeartbeatSeconds), _stop.Token);
+                    await Task.Delay(TimeSpan.FromSeconds(_cancelling ? CancellingHeartbeatSeconds : HeartbeatSeconds), _stop.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -2621,6 +2642,13 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 try
                 {
                     await using var session = await _sessions.OpenAsync(connectionString, _stop.Token);
+                    if (_cancelling)
+                    {
+                        double? progress = await _schema.ReadRollbackProgressAsync(session, _databaseSessionId, _stop.Token);
+                        await _journal.SetPhaseAsync(session, runId, CancellingPhase(progress), _stop.Token);
+                        continue;
+                    }
+
                     await _journal.TouchHeartbeatAsync(session, runId, _step, _stop.Token);
                 }
                 catch (OperationCanceledException)
