@@ -9,7 +9,8 @@ public sealed record CleanupRowFilter(
     CleanupDateOperator DateOperator = CleanupDateOperator.None,
     DateTime? Date = null,
     long? MaxRows = null,
-    bool Unrestricted = false)
+    bool Unrestricted = false,
+    long? KeepNewest = null)
 {
     public const string OperatorOption = "RowFilterOperator";
 
@@ -17,13 +18,19 @@ public sealed record CleanupRowFilter(
 
     public const string MaxRowsOption = "RowFilterMaxRows";
 
+    public const string KeepNewestOption = "RowFilterKeepNewest";
+
     public const string UnrestrictedMarker = "Unrestricted";
 
     public bool HasDate => DateOperator != CleanupDateOperator.None && Date is not null;
 
     public bool HasLimit => MaxRows is > 0;
 
-    public bool IsEmpty => !HasDate && !HasLimit;
+    public bool HasKeepNewest => KeepNewest is > 0;
+
+    public bool HoldsRowsBack => HasDate || HasKeepNewest;
+
+    public bool IsEmpty => !HasDate && !HasLimit && !HasKeepNewest;
 
     public bool IsSet => !IsEmpty || Unrestricted;
 
@@ -46,13 +53,17 @@ public sealed record CleanupRowFilter(
             date = parsedDate.Date;
         }
 
-        long? maxRows = options.TryGetValue(MaxRowsOption, out var rawMaxRows)
-            && long.TryParse(rawMaxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedMaxRows)
-            && parsedMaxRows > 0
-                ? parsedMaxRows
-                : null;
-        var filter = new CleanupRowFilter(dateOperator, date, maxRows);
+        var filter = new CleanupRowFilter(dateOperator, date, ReadCount(options, MaxRowsOption), false, ReadCount(options, KeepNewestOption));
         return filter.IsSet ? filter : null;
+    }
+
+    private static long? ReadCount(IReadOnlyDictionary<string, string> options, string key)
+    {
+        return options.TryGetValue(key, out var raw)
+            && long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+            && parsed > 0
+                ? parsed
+                : null;
     }
 
     public string Describe()
@@ -77,6 +88,11 @@ public sealed record CleanupRowFilter(
                 _ => "CreatedOn on ",
             };
             parts.Add(op + Date!.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        }
+
+        if (HasKeepNewest)
+        {
+            parts.Add($"the newest {KeepNewest!.Value:N0} row(s) stay");
         }
 
         if (HasLimit)

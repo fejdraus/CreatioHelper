@@ -122,6 +122,23 @@ WHERE ({survives})
         return await ExecuteAsync(session, sql, cancellationToken);
     }
 
+    public async Task<long> SeedKeptNewestRowsAsync(ICleanupDbSession session, string table, long count, CancellationToken cancellationToken = default)
+    {
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        string sql = $@"
+INSERT INTO {Quote(NameOf(CleanupSetKind.Keep, table))} (Id)
+SELECT t.Id
+FROM {Quote(table)} t
+WHERE (t.CreatedOn IS NULL
+       OR t.Id IN (SELECT TOP ({count}) n.Id FROM {Quote(table)} n WHERE n.CreatedOn IS NOT NULL ORDER BY n.CreatedOn DESC, n.Id DESC))
+  AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} d WHERE d.Id = t.Id)";
+        return await ExecuteAsync(session, sql, cancellationToken);
+    }
+
     private static string SurvivesTheDate(CleanupRowFilter filter, string alias)
     {
         string day = filter.Date!.Value.Date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
@@ -134,9 +151,30 @@ WHERE ({survives})
         };
     }
 
+    private static string IsAmongTheNewest(CleanupRowFilter filter, string alias, string table)
+    {
+        return $"{alias}.CreatedOn IS NULL OR {alias}.Id IN (SELECT TOP ({filter.KeepNewest!.Value}) n.Id FROM {Quote(table)} n WHERE n.CreatedOn IS NOT NULL ORDER BY n.CreatedOn DESC, n.Id DESC)";
+    }
+
+    private static string Survives(CleanupRowFilter filter, string alias, string table)
+    {
+        var reasons = new List<string>();
+        if (filter.HasDate)
+        {
+            reasons.Add(SurvivesTheDate(filter, alias));
+        }
+
+        if (filter.HasKeepNewest)
+        {
+            reasons.Add(IsAmongTheNewest(filter, alias, table));
+        }
+
+        return string.Join(" OR ", reasons);
+    }
+
     public async Task<long> CountDateHeldGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, CleanupRowFilter filter, CancellationToken cancellationToken = default)
     {
-        if (!filter.HasDate)
+        if (!filter.HoldsRowsBack)
         {
             return 0;
         }
@@ -147,7 +185,7 @@ WHERE ({survives})
             return 0;
         }
 
-        string survives = SurvivesTheDate(filter, "c");
+        string survives = Survives(filter, "c", table);
         string sql = $@"
 SELECT COUNT_BIG(DISTINCT c.Id)
 FROM {Quote(table)} c

@@ -77,6 +77,7 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
                         ? string.Empty
                         : filter.Date!.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     filter is null || !filter.HasLimit ? 0 : filter.MaxRows!.Value,
+                    filter is null || !filter.HasKeepNewest ? 0 : filter.KeepNewest!.Value,
                     filter is null || !filter.IsSet
                         ? string.Empty
                         : "a build older than this one reads Action from this row but not the condition next to it, so it would delete every row this action reaches instead of the ones the condition names");
@@ -184,7 +185,13 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
             return null;
         }
 
-        var filter = new CleanupRowFilter(dateOperator, date, record.MaxRows > 0 ? record.MaxRows : null);
+        if (record.KeepNewest < 0)
+        {
+            problem = $"{record.Table}: the number of newest rows to keep, {record.KeepNewest}, is below zero";
+            return null;
+        }
+
+        var filter = new CleanupRowFilter(dateOperator, date, record.MaxRows > 0 ? record.MaxRows : null, false, record.KeepNewest > 0 ? record.KeepNewest : null);
         return filter.IsSet ? filter : null;
     }
 
@@ -206,5 +213,6 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
         string DateCondition = "",
         string Date = "",
         long MaxRows = 0,
+        long KeepNewest = 0,
         string OlderBuildsIgnoreTheCondition = "");
 }

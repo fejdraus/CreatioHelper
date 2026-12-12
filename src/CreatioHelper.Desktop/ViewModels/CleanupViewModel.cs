@@ -123,6 +123,9 @@ public sealed partial class CleanupViewModel : ObservableObject
     private string _rowFilterMaxRows = string.Empty;
 
     [ObservableProperty]
+    private string _rowFilterKeepNewest = string.Empty;
+
+    [ObservableProperty]
     private int _emptiedTables;
 
     [ObservableProperty]
@@ -607,7 +610,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         get
         {
-            string? global = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+            string? global = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
             if (global is not null)
             {
                 return "the condition set for every table is not finished: " + global;
@@ -615,7 +618,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
             foreach (var row in TableRows)
             {
-                string? problem = CleanupRowFilterText.DescribeProblem(row.FilterOperator, row.FilterDate, row.FilterMaxRows);
+                string? problem = CleanupRowFilterText.DescribeProblem(row.FilterOperator, row.FilterDate, row.FilterMaxRows, row.FilterKeepNewest);
                 if (problem is not null)
                 {
                     return $"the condition of {row.Table} is not finished: {problem}";
@@ -832,7 +835,8 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         if (args.PropertyName is nameof(CleanupTableRow.FilterOperator)
             or nameof(CleanupTableRow.FilterDate)
-            or nameof(CleanupTableRow.FilterMaxRows))
+            or nameof(CleanupTableRow.FilterMaxRows)
+            or nameof(CleanupTableRow.FilterKeepNewest))
         {
             if (sender is CleanupTableRow edited)
             {
@@ -844,7 +848,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                     return;
                 }
 
-                string? problem = CleanupRowFilterText.DescribeProblem(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows);
+                string? problem = CleanupRowFilterText.DescribeProblem(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows, edited.FilterKeepNewest);
                 if (problem is not null)
                 {
                     Report($"{edited.Table}: {problem}, so the row condition it already has stays as it is");
@@ -852,7 +856,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                     return;
                 }
 
-                var filter = CleanupRowFilterText.Build(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows);
+                var filter = CleanupRowFilterText.Build(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows, edited.FilterKeepNewest);
                 if (filter is null)
                 {
                     if (_savedFilters.Remove(edited.Table))
@@ -1499,13 +1503,15 @@ public sealed partial class CleanupViewModel : ObservableObject
             TableRows
                 .Where(row => !string.Equals(row.Decision, "auto", StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(row.FilterOperator, CleanupRowFilterText.None, StringComparison.Ordinal)
-                    || !string.IsNullOrWhiteSpace(row.FilterMaxRows))
+                    || !string.IsNullOrWhiteSpace(row.FilterMaxRows)
+                    || !string.IsNullOrWhiteSpace(row.FilterKeepNewest))
                 .Select(row => new CleanupSettingsTableDecision(
                     row.Table,
                     row.Decision,
                     row.FilterOperator,
                     row.FilterDate is null ? string.Empty : row.FilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    long.TryParse(row.FilterMaxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit > 0 ? limit : 0))
+                    long.TryParse(row.FilterMaxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit > 0 ? limit : 0,
+                    long.TryParse(row.FilterKeepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var newest) && newest > 0 ? newest : 0))
                 .ToList(),
             KeepRows.Select(row => new CleanupSettingsKeepRecord(row.Table, row.Name, row.Decision, row.IsRepointTarget)).ToList(),
             released);
@@ -1568,6 +1574,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 row.FilterOperator = CleanupRowFilterText.None;
                 row.FilterDate = null;
                 row.FilterMaxRows = string.Empty;
+                row.FilterKeepNewest = string.Empty;
                 continue;
             }
 
@@ -1577,7 +1584,8 @@ public sealed partial class CleanupViewModel : ObservableObject
                 ? AsDay(savedDate)
                 : null;
             row.FilterMaxRows = saved.MaxRows > 0 ? saved.MaxRows.ToString(CultureInfo.InvariantCulture) : string.Empty;
-            var rebuilt = CleanupRowFilterText.Build(row.FilterOperator, row.FilterDate, row.FilterMaxRows);
+            row.FilterKeepNewest = saved.KeepNewest > 0 ? saved.KeepNewest.ToString(CultureInfo.InvariantCulture) : string.Empty;
+            var rebuilt = CleanupRowFilterText.Build(row.FilterOperator, row.FilterDate, row.FilterMaxRows, row.FilterKeepNewest);
             if (rebuilt is not null)
             {
                 _savedFilters[row.Table] = rebuilt;
@@ -1670,7 +1678,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 .Select(pair => pair.Key + "=" + pair.Value)),
             "tables:" + string.Join(",", profile.TableDecisions
                 .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
-                .Select(entry => entry.Table + "=" + entry.Decision + "|" + entry.DateCondition + "|" + entry.Date + "|" + entry.MaxRows)),
+                .Select(entry => entry.Table + "=" + entry.Decision + "|" + entry.DateCondition + "|" + entry.Date + "|" + entry.MaxRows + "|" + entry.KeepNewest)),
             "kept:" + string.Join(",", profile.KeptRecords
                 .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(entry => entry.Record, StringComparer.OrdinalIgnoreCase)
@@ -1955,6 +1963,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 RowFilterOperator = CleanupRowFilterText.WriteFilter(stored);
                 RowFilterDate = stored.Date is null ? null : AsDay(stored.Date.Value);
                 RowFilterMaxRows = stored.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
+        RowFilterKeepNewest = stored.KeepNewest is null ? string.Empty : stored.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
                 Report($"the condition this database was last worked with is used for the plan: {stored.Describe()}");
             }
         }
@@ -2218,15 +2227,16 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     private void WriteRowFilterOptions(Dictionary<string, string> options)
     {
-        if (CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows) is null)
+        if (CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest) is null)
         {
             options[CleanupRowFilter.OperatorOption] = CleanupRowFilterText.Read(RowFilterOperator).ToString();
             options[CleanupRowFilter.DateOption] = RowFilterDate is null ? string.Empty : RowFilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             options[CleanupRowFilter.MaxRowsOption] = RowFilterMaxRows ?? string.Empty;
+                options[CleanupRowFilter.KeepNewestOption] = RowFilterKeepNewest ?? string.Empty;
             return;
         }
 
-        foreach (string key in new[] { CleanupRowFilter.OperatorOption, CleanupRowFilter.DateOption, CleanupRowFilter.MaxRowsOption })
+        foreach (string key in new[] { CleanupRowFilter.OperatorOption, CleanupRowFilter.DateOption, CleanupRowFilter.MaxRowsOption, CleanupRowFilter.KeepNewestOption })
         {
             options[key] = _rememberedOptions is not null && _rememberedOptions.TryGetValue(key, out var kept)
                 ? kept
@@ -2260,6 +2270,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         RowFilterOperator = CleanupRowFilterText.Write(stored?.DateOperator ?? CleanupDateOperator.None);
         RowFilterDate = stored?.Date is null ? null : AsDay(stored.Date.Value);
         RowFilterMaxRows = stored?.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
+        RowFilterKeepNewest = stored?.KeepNewest is null ? string.Empty : stored.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
     }
 
     private static string Signature(CleanupDecisions decisions)
@@ -2360,7 +2371,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         MarkOptionTouched(RowFilterOption);
         RefreshFilterProblem();
 
-        string? problem = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+        string? problem = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
         if (problem is not null)
         {
             Report($"the condition of the run: {problem}, so the one it already has stays as it is");
@@ -2394,7 +2405,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     public IReadOnlyList<string> TableDateConditions => CleanupRowFilterText.TableOperators;
 
     public CleanupRowFilter? GlobalRowFilter =>
-        CleanupRowFilterText.Build(RowFilterOperator, RowFilterDate, RowFilterMaxRows);
+        CleanupRowFilterText.Build(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
 
     partial void OnShowOnlySectionsWithRowsChanged(bool value)
     {
@@ -2685,7 +2696,8 @@ public sealed partial class CleanupViewModel : ObservableObject
                     RowsDeleted = rowsSelected.Contains(table.Name),
                     FilterOperator = CleanupRowFilterText.WriteFilter(savedFilter),
                     FilterDate = savedFilter?.Date is null ? null : AsDay(savedFilter.Date.Value),
-                    FilterMaxRows = savedFilter?.MaxRows is null ? string.Empty : savedFilter.MaxRows.Value.ToString(CultureInfo.InvariantCulture)
+                    FilterMaxRows = savedFilter?.MaxRows is null ? string.Empty : savedFilter.MaxRows.Value.ToString(CultureInfo.InvariantCulture),
+            FilterKeepNewest = savedFilter?.KeepNewest is null ? string.Empty : savedFilter.KeepNewest.Value.ToString(CultureInfo.InvariantCulture)
                 };
                 tableRow.PropertyChanged += OnTableRowChanged;
                 TableRows.Add(tableRow);
@@ -3319,6 +3331,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             RowFilterOperator = CleanupRowFilterText.WriteFilter(global);
             RowFilterDate = global?.Date is null ? null : AsDay(global.Date.Value);
             RowFilterMaxRows = global?.MaxRows is null ? string.Empty : global.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
+        RowFilterKeepNewest = global?.KeepNewest is null ? string.Empty : global.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
             _declaredLogs.Clear();
             foreach (var table in profile.DeclaredLogTables ?? new List<string>())
             {
@@ -3938,6 +3951,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         RowFilterOperator = CleanupRowFilterText.None;
         RowFilterDate = null;
         RowFilterMaxRows = string.Empty;
+        RowFilterKeepNewest = string.Empty;
         SelectedSettingsProfile = null;
         SettingsProfiles.Clear();
         if (!_leavingNothingBehind)
@@ -4516,7 +4530,8 @@ public sealed partial class CleanupViewModel : ObservableObject
         return options is not null
             && (options.ContainsKey(CleanupRowFilter.OperatorOption)
                 || options.ContainsKey(CleanupRowFilter.DateOption)
-                || options.ContainsKey(CleanupRowFilter.MaxRowsOption));
+                || options.ContainsKey(CleanupRowFilter.MaxRowsOption)
+                || options.ContainsKey(CleanupRowFilter.KeepNewestOption));
     }
 
     private static bool SameFilter(CleanupRowFilter? left, CleanupRowFilter? right)
@@ -4531,6 +4546,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         return first.DateOperator == second.DateOperator
             && first.Date == second.Date
             && first.MaxRows == second.MaxRows
+            && first.KeepNewest == second.KeepNewest
             && first.Unrestricted == second.Unrestricted;
     }
 
@@ -4775,6 +4791,9 @@ public sealed partial class CleanupTableRow : ObservableObject
 
     [ObservableProperty]
     private string _filterMaxRows = string.Empty;
+
+    [ObservableProperty]
+    private string _filterKeepNewest = string.Empty;
 
     [ObservableProperty]
     private bool _keepAtRisk;

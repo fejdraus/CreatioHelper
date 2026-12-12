@@ -1,4 +1,4 @@
-﻿<Window xmlns="https://github.com/avaloniaui"
+<Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:vm="clr-namespace:CreatioHelper.ViewModels"
         xmlns:domain="clr-namespace:CreatioHelper.Domain.Entities;assembly=CreatioHelper.Domain"
@@ -758,6 +758,10 @@
                                          Text="{Binding RowFilterMaxRows, Mode=TwoWay}"
                                          IsEnabled="{Binding IsIdle}"
                                          ToolTip.Tip="Delete at most this many rows per table the plan empties whole, oldest first. Rows the cascade brings along are not counted against it, and a table whose rows the plan only reaches through links is not limited at all"/>
+                                <TextBox Width="110" Margin="0,0,6,4" PlaceholderText="keep newest"
+                                         Text="{Binding RowFilterKeepNewest, Mode=TwoWay}"
+                                         IsEnabled="{Binding IsIdle}"
+                                         ToolTip.Tip="Keep this many newest rows of every table by their CreatedOn value and delete the rest. The rows that stay keep their place but not their data: the records that belong to them go unless something else holds them back. Rows with no CreatedOn value stay on top of this number"/>
                             </WrapPanel>
                             <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
                                 <DataGrid x:Name="AdvancedTablesGrid" ItemsSource="{Binding VisibleTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True"
@@ -837,6 +841,14 @@
                                 <TextBox Text="{Binding FilterMaxRows, Mode=TwoWay}" HorizontalAlignment="Stretch"
                                 IsEnabled="{Binding CanSetRowLimit}"
                                 ToolTip.Tip="{Binding RowLimitHint}"/>
+                                </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                                </DataGridTemplateColumn>
+                                <DataGridTemplateColumn Header="Keep newest" Width="Auto" MinWidth="100" SortMemberPath="FilterKeepNewest">
+                                <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                <TextBox Text="{Binding FilterKeepNewest, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                                ToolTip.Tip="Keep this many newest rows of this table by their CreatedOn value and delete the rest. The rows that stay keep their place but not their data"/>
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>

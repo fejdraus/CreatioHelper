@@ -21,7 +21,8 @@ public sealed record CleanupSettingsTableDecision(
     string Decision,
     string DateCondition = "",
     string Date = "",
-    long MaxRows = 0);
+    long MaxRows = 0,
+    long KeepNewest = 0);
 
 public sealed record CleanupSettingsKeepRecord(string Table, string Record, string Decision, bool IsRepointTarget);
 

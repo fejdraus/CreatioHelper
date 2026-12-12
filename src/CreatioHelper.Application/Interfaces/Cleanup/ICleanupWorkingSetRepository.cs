@@ -27,6 +27,8 @@ public interface ICleanupWorkingSetRepository
 
     Task<long> SeedKeptRowsByDateAsync(ICleanupDbSession session, string table, CleanupRowFilter filter, CancellationToken cancellationToken = default);
 
+    Task<long> SeedKeptNewestRowsAsync(ICleanupDbSession session, string table, long count, CancellationToken cancellationToken = default);
+
     Task<long> PushKeptEdgeAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default);
 
     Task<long> ReleaseKeptLinkAsync(ICleanupDbSession session, string table, string column, string parentTable, string? replacement, int batchSize, CancellationToken cancellationToken = default);

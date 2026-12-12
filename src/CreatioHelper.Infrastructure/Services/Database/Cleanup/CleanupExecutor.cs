@@ -773,7 +773,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         long heldByDate = 0;
         foreach (var pair in staged)
         {
-            var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HasDate);
+            var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HoldsRowsBack);
             if (filter is null || done.Contains(pair.Key))
             {
                 continue;
@@ -796,6 +796,24 @@ public sealed class CleanupExecutor : ICleanupExecutor
         if (heldByDate > 0)
         {
             notes.Add($"{heldByDate:N0} row(s) are held back by the date condition of the run: rows the condition does not select, and rows with no CreatedOn value, stay");
+        }
+
+        long heldAsNewest = 0;
+        foreach (var pair in staged)
+        {
+            var newest = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HasKeepNewest);
+            if (newest is null || done.Contains(pair.Key))
+            {
+                continue;
+            }
+
+            heldAsNewest += await _sets.SeedKeptNewestRowsAsync(session, pair.Key, newest.KeepNewest!.Value, cancellationToken);
+            await _journal.MarkTableMaterializedAsync(session, runId, KeepStage, pair.Key, cancellationToken);
+        }
+
+        if (heldAsNewest > 0)
+        {
+            notes.Add($"{heldAsNewest:N0} row(s) stay because the run was asked to keep the newest of their table: they keep their place but not their data, so the records that belong to them go unless something else holds them back");
         }
 
         var refilled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1030,7 +1048,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                         continue;
                     }
 
-                    if (step.RowFilter is { HasDate: true } dateFilter)
+                    if (step.RowFilter is { HoldsRowsBack: true } dateFilter)
                     {
                         long held = await _sets.CountDateHeldGiveUpsAsync(session, step.Table, step.Column, step.ParentTable, dateFilter, cancellationToken);
                         if (held > 0)
@@ -1109,7 +1127,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         foreach (var pair in staged)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HasDate);
+            var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HoldsRowsBack);
             if (filter is null)
             {
                 continue;
@@ -1147,7 +1165,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     continue;
                 }
 
-                if (step.RowFilter is not { HasDate: true } dateFilter)
+                if (step.RowFilter is not { HoldsRowsBack: true } dateFilter)
                 {
                     continue;
                 }

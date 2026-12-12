@@ -80,6 +80,29 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
+    public async Task ExecutorKeepsTheNewestRowsItWasAskedForAndDeletesTheRest()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        await db.SqlAsync($"""
+            UPDATE [{db.Child}] SET CreatedOn = DATEADD(day, Number, '20200101') WHERE Number > 0;
+            UPDATE [{db.Child}] SET CreatedOn = '20190101' WHERE Number < 0;
+            """);
+        var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows)
+            with { RowFilter = new CleanupRowFilter(CleanupDateOperator.None, null, null, false, 3), HasCreatedOnColumn = true };
+        var parent = db.Step(2, db.Parent);
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(child, parent));
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal("5,6,7", (string?)await db.ScalarAsync($"SELECT STRING_AGG(CONVERT(nvarchar(10), Number), ',') WITHIN GROUP (ORDER BY Number) FROM [{db.Child}]"));
+        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] WHERE ParentId IS NULL"));
+        Assert.Contains(result.Notes, note => note.Contains("they keep their place but not their data", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
     public async Task ExecutorCarriesOnInsideThePreparationAndDoesNotMarkTheSameTableTwice()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();

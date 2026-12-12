@@ -104,6 +104,7 @@ IF COL_LENGTH('_ch_cleanup_run', 'PlanNotesJson') IS NULL ALTER TABLE _ch_cleanu
 IF COL_LENGTH('_ch_cleanup_step', 'FilterOperator') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterOperator nvarchar(20) NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'FilterDate') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterDate datetime2 NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'FilterMaxRows') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterMaxRows bigint NULL;
+IF COL_LENGTH('_ch_cleanup_step', 'FilterKeepNewest') IS NULL ALTER TABLE _ch_cleanup_step ADD FilterKeepNewest bigint NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'HasCreatedOnColumn') IS NULL ALTER TABLE _ch_cleanup_step ADD HasCreatedOnColumn bit NULL;
 IF COL_LENGTH('_ch_cleanup_step', 'TriggerName') IS NULL ALTER TABLE _ch_cleanup_step ADD TriggerName sysname NULL;
 IF OBJECT_ID('_ch_cleanup_run_log') IS NULL
@@ -278,6 +279,7 @@ VALUES (@id, @profile, SYSDATETIME(), SYSDATETIME(), 'planned', @fingerprint, 1,
         table.Columns.Add("FilterOperator", typeof(string));
         table.Columns.Add("FilterDate", typeof(DateTime));
         table.Columns.Add("FilterMaxRows", typeof(long));
+        table.Columns.Add("FilterKeepNewest", typeof(long));
         table.Columns.Add("HasCreatedOnColumn", typeof(bool));
         table.Columns.Add("TriggerName", typeof(string));
 
@@ -313,6 +315,7 @@ VALUES (@id, @profile, SYSDATETIME(), SYSDATETIME(), 'planned', @fingerprint, 1,
                         : (object)DBNull.Value;
             row["FilterDate"] = filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value;
             row["FilterMaxRows"] = filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value;
+            row["FilterKeepNewest"] = filter is null || !filter.HasKeepNewest ? DBNull.Value : filter.KeepNewest!.Value;
             row["HasCreatedOnColumn"] = step.HasCreatedOnColumn;
             row["TriggerName"] = step.Trigger ?? (object)DBNull.Value;
             table.Rows.Add(row);
@@ -576,7 +579,7 @@ FROM _ch_cleanup_run WHERE Id = '{runId}'";
         string stepSql = $@"
 SELECT StepNumber, TableName, ActionName, Strategy, ColumnName, ParentTable, Status,
        UsesStaging, FilterColumn, FilterValue, SelfReferenceColumn, TableClass,
-       FilterOperator, FilterDate, FilterMaxRows, HasCreatedOnColumn, TriggerName
+       FilterOperator, FilterDate, FilterMaxRows, HasCreatedOnColumn, TriggerName, FilterKeepNewest
 FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
         await using (var command = new SqlCommand(stepSql, connection) { CommandTimeout = 0 })
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -615,7 +618,7 @@ FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
                     reader.IsDBNull(10) ? null : reader.GetString(10),
                     "restored from the journal of the run this one continues",
                     reader.IsDBNull(16) ? null : reader.GetString(16),
-                    ReadStepFilter(reader, 12, 13, 14),
+                    ReadStepFilter(reader, 12, 13, 14, 17),
                     !reader.IsDBNull(15) && reader.GetBoolean(15)));
             }
         }
@@ -1114,7 +1117,7 @@ ORDER BY StepNumber";
         return new CleanupRunProgress(true, alive, finished, total, touched, table, action, phase, recent, currentStep, currentStepSeconds, borrowed, deleted, runId, heartbeatAge);
     }
 
-    private static CleanupRowFilter? ReadStepFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal)
+    private static CleanupRowFilter? ReadStepFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal, int keepNewestOrdinal)
     {
         if (!reader.IsDBNull(operatorOrdinal)
             && string.Equals(reader.GetString(operatorOrdinal), CleanupRowFilter.UnrestrictedMarker, StringComparison.OrdinalIgnoreCase))
@@ -1132,7 +1135,8 @@ ORDER BY StepNumber";
         }
 
         long? maxRows = reader.IsDBNull(maxRowsOrdinal) ? null : reader.GetInt64(maxRowsOrdinal);
-        var filter = new CleanupRowFilter(dateOperator, date, maxRows);
+        long? keepNewest = keepNewestOrdinal < 0 || reader.IsDBNull(keepNewestOrdinal) ? null : reader.GetInt64(keepNewestOrdinal);
+        var filter = new CleanupRowFilter(dateOperator, date, maxRows, false, keepNewest);
         return filter.IsSet ? filter : null;
     }
 

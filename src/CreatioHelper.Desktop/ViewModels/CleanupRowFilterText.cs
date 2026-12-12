@@ -44,7 +44,7 @@ public static class CleanupRowFilterText
         };
     }
 
-    public static CleanupRowFilter? Build(string? dateOperator, DateTimeOffset? date, string? maxRows)
+    public static CleanupRowFilter? Build(string? dateOperator, DateTimeOffset? date, string? maxRows, string? keepNewest = null)
     {
         if (string.Equals(dateOperator, Everything, StringComparison.Ordinal))
         {
@@ -56,11 +56,14 @@ public static class CleanupRowFilterText
         long? limit = long.TryParse(maxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) && parsed > 0
             ? parsed
             : null;
-        var filter = new CleanupRowFilter(day is null ? CleanupDateOperator.None : parsedOperator, day, limit);
+        long? newest = long.TryParse(keepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNewest) && parsedNewest > 0
+            ? parsedNewest
+            : null;
+        var filter = new CleanupRowFilter(day is null ? CleanupDateOperator.None : parsedOperator, day, limit, false, newest);
         return filter.IsSet ? filter : null;
     }
 
-    public static string? DescribeProblem(string? dateOperator, DateTimeOffset? date, string? maxRows)
+    public static string? DescribeProblem(string? dateOperator, DateTimeOffset? date, string? maxRows, string? keepNewest = null)
     {
         if (string.Equals(dateOperator, Everything, StringComparison.Ordinal))
         {
@@ -76,6 +79,12 @@ public static class CleanupRowFilterText
             && (!long.TryParse(maxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed) || parsed <= 0))
         {
             return $"the row limit \"{maxRows}\" is not a whole number above zero";
+        }
+
+        if (!string.IsNullOrWhiteSpace(keepNewest)
+            && (!long.TryParse(keepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNewest) || parsedNewest <= 0))
+        {
+            return $"the number of newest rows to keep, \"{keepNewest}\", is not a whole number above zero";
         }
 
         return null;

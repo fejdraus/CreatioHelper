@@ -1032,12 +1032,12 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
             if (DeletesRows(step.Action) && RequestedRowFilter(step.Table, global, decisions) is { } asked)
             {
-                if (!dateCarriers.Contains(step.Table) && (asked.HasDate || asked.HasLimit))
+                if (!dateCarriers.Contains(step.Table) && (asked.HoldsRowsBack || asked.HasLimit))
                 {
                     unfilterable.Add(step.Table);
                 }
 
-                if (asked.HasDate && !(tableByName.TryGetValue(step.Table, out var reach) && reach.HasCreatedOnColumn))
+                if (asked.HoldsRowsBack && !(tableByName.TryGetValue(step.Table, out var reach) && reach.HasCreatedOnColumn))
                 {
                     withoutColumn.Add(step.Table);
                 }
@@ -1138,7 +1138,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
         }
 
         bool hasColumn = tableByName.TryGetValue(table, out var info) && info.HasCreatedOnColumn;
-        if (chosen.HasDate && !hasColumn)
+        if (chosen.HoldsRowsBack && !hasColumn)
         {
             withoutColumn.Add(table);
             var withoutDate = chosen with { DateOperator = CleanupDateOperator.None, Date = null };
