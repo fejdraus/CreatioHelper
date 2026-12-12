@@ -26,7 +26,9 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
     }
 
     public string ConnectionString { get; }
-    public string Parent => "_ch_it_parent_" + _suffix;
+    private string? _parentName;
+
+    public string Parent => _parentName ?? "_ch_it_parent_" + _suffix;
     public string Child => "_ch_it_child_" + _suffix;
     public string Audit => "_ch_it_audit_" + _suffix;
     public string Phases => "_ch_it_phases_" + _suffix;
@@ -34,13 +36,14 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
     public string PhaseTrigger => "_ch_it_phasetrigger_" + _suffix;
     public string Index => "_ch_it_index_" + _suffix;
     public CancellationToken Token => _deadline.Token;
+    public Guid? OwnCompany { get; set; }
     public MsSqlCleanupSession Session { get; private set; } = null!;
     public MsSqlCleanupJournalRepository Journal { get; } = new();
     public MsSqlCleanupWorkingSetRepository Sets { get; } = new();
     public MsSqlCleanupDataRepository Data { get; } = new();
     public MsSqlCleanupSchemaRepository Schema { get; } = new();
 
-    public static async Task<CleanupIntegrationDatabase> CreateAsync(bool nullable = true)
+    public static async Task<CleanupIntegrationDatabase> CreateAsync(bool nullable = true, string? parentName = null)
     {
         string? value = Environment.GetEnvironmentVariable("CH_CLEANUP_TEST_CONNECTION");
         Skip.If(string.IsNullOrWhiteSpace(value), "CH_CLEANUP_TEST_CONNECTION is unset.");
@@ -57,7 +60,7 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
         Assert.False(string.IsNullOrWhiteSpace(builder.InitialCatalog), "An explicit throwaway database is required.");
         Assert.DoesNotContain(builder.InitialCatalog.ToLowerInvariant(), new[] { "master", "model", "msdb", "tempdb" });
 
-        var db = new CleanupIntegrationDatabase(value!);
+        var db = new CleanupIntegrationDatabase(value!) { _parentName = parentName };
         try
         {
             db.Session = await MsSqlCleanupSession.OpenAsync(value!, db.Token);
@@ -146,10 +149,10 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
             20003, 1, 0, staged, null, null, null, "synthetic cleanup characterization");
     }
 
-    public CleanupProfile Profile(IReadOnlyDictionary<string, IReadOnlyList<string>>? keep = null)
+    public CleanupProfile Profile(IReadOnlyDictionary<string, IReadOnlyList<string>>? keep = null, IReadOnlyDictionary<string, IReadOnlyList<string>>? dropData = null)
     {
         return new CleanupProfile("characterization", [Parent], keep ?? new Dictionary<string, IReadOnlyList<string>>(),
-            new Dictionary<string, IReadOnlyList<string>>(), new Dictionary<string, CleanupTableOverride>(), false, false, false, 0, 0, 0);
+            dropData ?? new Dictionary<string, IReadOnlyList<string>>(), new Dictionary<string, CleanupTableOverride>(), false, false, false, 0, 0, 0);
     }
 
     public SchemaIntrospectionResult Introspection(bool nullable = true)
@@ -165,12 +168,12 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
         var settings = new Mock<IAppSettingsManager>();
         settings.Setup(x => x.Load()).Returns(new AppSettings { OrphanProbeLanes = 1 });
         return new CleanupExecutor(settings.Object, Journal, Schema, new MsSqlCleanupSessionFactory(), Sets,
-            new CleanupSyntheticDataRepository(), new MsSqlCleanupDbErrors());
+            new CleanupSyntheticDataRepository { OwnCompany = OwnCompany }, new MsSqlCleanupDbErrors());
     }
 
-    public Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null)
+    public Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null, bool nullable = true)
     {
-        return Executor().ExecuteAsync(ConnectionString, Introspection(), plan, profile ?? Profile(), false, false, false, Token);
+        return Executor().ExecuteAsync(ConnectionString, Introspection(nullable), plan, profile ?? Profile(), false, false, false, Token);
     }
 
     public async Task SqlAsync(string sql)
@@ -203,7 +206,7 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
                     names.Add(prefix + Child);
                 }
 
-                names.AddRange([Child, Parent, Audit, "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_schema_change", "_ch_cleanup_run", Phases]);
+                names.AddRange([Child, Parent, Audit, "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_schema_change", "_ch_cleanup_run", Phases]);
                 await using var command = new SqlCommand(string.Join(Environment.NewLine, names.Select(n => $"DROP TABLE IF EXISTS [{n}];")), Session.Connection)
                 {
                     CommandTimeout = 30

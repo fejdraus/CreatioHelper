@@ -4164,7 +4164,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             await FlushRunLogAsync(true);
-            HasOpenRun = result.Status is not ("done" or "dry-run" or "failed");
+            HasOpenRun = result.Status is not ("done" or "dry-run" or "failed" or "keep-conflict");
             ConfirmExecute = false;
 
             long deleted = result.RowsBefore - result.RowsAfter;

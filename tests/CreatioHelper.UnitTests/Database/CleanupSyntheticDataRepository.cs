@@ -9,6 +9,8 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
 {
     private readonly MsSqlCleanupDataRepository _inner = new();
 
+    public Guid? OwnCompany { get; set; }
+
     public Task<Guid?> ReadSupervisorContactAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
     {
         return Task.FromResult<Guid?>(null);
@@ -21,7 +23,9 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
 
     public Task<Guid?> ReadOwnCompanyAccountAsync(ICleanupDbSession session, IReadOnlyCollection<string> keptAccountIds, CancellationToken cancellationToken = default)
     {
-        return _inner.ReadOwnCompanyAccountAsync(session, keptAccountIds, cancellationToken);
+        return OwnCompany is null
+            ? _inner.ReadOwnCompanyAccountAsync(session, keptAccountIds, cancellationToken)
+            : Task.FromResult(OwnCompany);
     }
 
     public Task<long> CountOrphansAsync(ICleanupDbSession session, IReadOnlyList<CleanupOrphanProbe> probes, CancellationToken cancellationToken = default)

@@ -20,6 +20,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private const int HeavyCascadeBatchSize = 500;
     private const int HeavyCascadeThreshold = 20;
     private const int OrphanPassLimit = 6;
+    private const long KeepShareRefusalFactor = 1000;
+    private const long KeepShareRefusalFloor = 50000;
     private const int OrphanProbeBatch = 25;
     private const string IndexRestoreChangeKind = "index-restored";
     private const string IndexUnfilterChangeKind = "index-unfiltered";
@@ -44,6 +46,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private const string StagingPrefix = "_ch_del_";
     private const string ReverseStagingPrefix = "_ch_rgc_";
     private const string KeepPrefix = "_ch_keep_";
+    private const string KeepStage = "keep";
+    private const string DeleteStage = "delete";
 
     private static readonly JsonSerializerOptions ResumeJson = new();
 
@@ -188,12 +192,17 @@ public sealed class CleanupExecutor : ICleanupExecutor
         long materialized;
         var alreadyDone = new HashSet<int>();
 
-        var carried = unfinished is null ? null : await _journal.ReadResumeStateAsync(session, unfinished.Value, cancellationToken);
+        var carried = unfinished is null ? null : await _journal.ReadPlanOfRunAsync(session, unfinished.Value, cancellationToken);
+        if (carried is not null && carried.Before.Fingerprint.Length == 0)
+        {
+            carried = null;
+        }
+
         if (unfinished is not null
             && (carried is null
                 || !string.Equals(carried.Fingerprint, liveFingerprint, StringComparison.OrdinalIgnoreCase)))
         {
-            notes.Add($"run {unfinished.Value} cannot be continued: its journal holds no finished preparation, no decisions of its own or a different schema, so it is closed and the cleanup starts a new one");
+            notes.Add($"run {unfinished.Value} cannot be continued: its journal holds no measurement of its own, no decisions of its own or a different schema, so it is closed and the cleanup starts a new one");
             await RevertIndexChangesAsync(session, unfinished.Value, notes, cancellationToken);
             await _journal.CloseRunAsync(session, unfinished.Value, "cancelled", cancellationToken);
             carried = null;
@@ -224,7 +233,9 @@ public sealed class CleanupExecutor : ICleanupExecutor
             materialized = carried.Materialized;
             plan = carried.Plan;
             profile = carried.Profile;
-            notes.Add($"the cleanup carries on from what the database records: the plan and the decisions are restored from the journal of run {runId}, {alreadyDone.Count} of {plan.Steps.Count} step(s) are already marked done, the working sets are reused as they are");
+            notes.Add(carried.MaterializationFinished
+                ? $"the cleanup carries on from what the database records: the plan and the decisions are restored from the journal of run {runId}, {alreadyDone.Count} of {plan.Steps.Count} step(s) are already marked done, the working sets are reused as they are"
+                : $"the cleanup carries on inside the preparation of run {runId}: the measurement and the step list are restored from the journal, the tables whose rows were already marked are not read again, and the rest of the preparation continues from there");
             await _journal.ResumeRunAsync(session, runId, cancellationToken);
         }
         else
@@ -234,9 +245,29 @@ public sealed class CleanupExecutor : ICleanupExecutor
             await _journal.SaveBeforeAsync(session, runId, before, cancellationToken);
             await _journal.SetPhaseAsync(session, runId, $"writing the step list: {plan.Steps.Count:N0} step(s)", cancellationToken);
             await _journal.InsertStepsAsync(session, runId, plan, cancellationToken);
-            materialized = await MaterializeAsync(session, runId, introspection, plan, profile, dryRun, notes, cancellationToken);
+            materialized = 0;
+        }
+
+        var staged = await StagedTablesAsync(session, DeleteTablesOf(plan), notes, cancellationToken);
+        var outgoing = BuildOutgoing(staged, notes);
+        if (carried is null || !carried.MaterializationFinished)
+        {
+            materialized += await MaterializeAsync(session, runId, introspection, plan, profile, staged, outgoing, carried is not null, dryRun, notes, cancellationToken);
             await _journal.SaveMaterializedAsync(session, runId, materialized, cancellationToken);
             await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
+        }
+
+        string? keepConflict = await WhyTheKeptRecordsConflictAsync(session, staged, profile, cancellationToken);
+        if (keepConflict is not null)
+        {
+            notes.Add(keepConflict);
+            await _journal.AppendRunLogAsync(session, runId, new List<string> { keepConflict }, cancellationToken);
+            if (!dryRun)
+            {
+                await _journal.CloseRunAsync(session, runId, "keep-conflict", cancellationToken);
+                return new CleanupRunResult(runId, session.Database, plan.ProfileName, false, started, DateTimeOffset.Now,
+                    "keep-conflict", materialized, 0, before.TotalRows, before.TotalRows, stepResults, invariants, notes);
+            }
         }
 
         long affectedTotal = 0;
@@ -266,6 +297,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
             var supervisor = await _data.ReadSupervisorContactAsync(session, cancellationToken);
             var supervisorUnit = await _data.ReadSupervisorUnitAsync(session, cancellationToken);
             var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
+            var carrying = await CarryingKeptRowsAsync(session, outgoing, cancellationToken);
+            var releasedFor = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var step in plan.Steps)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -294,6 +327,16 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "nothing to do"));
                     await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "nothing to do", cancellationToken);
                     continue;
+                }
+
+                if (outgoing.TryGetValue(step.Table, out var inbound) && releasedFor.Add(step.Table))
+                {
+                    long releasedHere = await ReleaseKeptLinksOfAsync(session, runId, introspection, inbound, carrying, ownCompany, cancellationToken);
+                    if (releasedHere > 0)
+                    {
+                        notes.Add($"{releasedHere:N0} link(s) of held back rows were released before {step.Table} was deleted: the column was emptied or moved to the replacement so the row it points at can go");
+                        await _journal.SetPhaseAsync(session, runId, string.Empty, cancellationToken);
+                    }
                 }
 
                 try
@@ -600,35 +643,40 @@ public sealed class CleanupExecutor : ICleanupExecutor
         SchemaIntrospectionResult introspection,
         CleanupPlan plan,
         CleanupProfile profile,
+        Dictionary<string, List<CleanupPlanStep>> staged,
+        Dictionary<string, List<CleanupPlanStep>> outgoing,
+        bool resumed,
         bool dryRun,
         List<string> notes,
         CancellationToken cancellationToken)
     {
         long total = 0;
-        var deleteSteps = plan.Steps
-            .Where(s => s.Action is CleanupAction.DeleteLinkedRows or CleanupAction.DeleteAllRows or CleanupAction.DeleteOrphans)
-            .ToList();
-        var tables = deleteSteps
-            .GroupBy(s => s.Table, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(g => g.Min(s => s.Order))
-            .ToList();
-
-        await _journal.SetPhaseAsync(session, runId, $"preparing the working sets: {tables.Count:N0} table(s)", cancellationToken);
-        foreach (var group in tables.Where(g => g.Any(s => s.UsesStaging)))
+        var keepDone = await ResumedTablesAsync(session, runId, KeepStage, resumed, cancellationToken);
+        var deleteDone = await ResumedTablesAsync(session, runId, DeleteStage, resumed, cancellationToken);
+        await _journal.SetPhaseAsync(session, runId, $"preparing the working sets: {staged.Count:N0} table(s), {deleteDone.Count:N0} already marked", cancellationToken);
+        foreach (string table in staged.Keys)
         {
-            if (await _schema.ObjectExistsAsync(session, group.Key, cancellationToken))
+            if (deleteDone.Contains(table))
             {
-                await _sets.CreateSetAsync(session, CleanupSetKind.Staging, group.Key, cancellationToken);
-                await _sets.CreateSetAsync(session, CleanupSetKind.Frontier, group.Key, cancellationToken);
-                await _sets.CreateSetAsync(session, CleanupSetKind.Pending, group.Key, cancellationToken);
+                await _sets.EnsureSetAsync(session, CleanupSetKind.Staging, table, cancellationToken);
             }
+            else
+            {
+                await _sets.CreateSetAsync(session, CleanupSetKind.Staging, table, cancellationToken);
+            }
+
+            await _sets.CreateSetAsync(session, CleanupSetKind.Frontier, table, cancellationToken);
+            await _sets.CreateSetAsync(session, CleanupSetKind.Pending, table, cancellationToken);
         }
 
-        var staged = await StagedTablesAsync(session, tables, notes, cancellationToken);
-        var outgoing = BuildOutgoing(staged, notes);
-        await ProtectAsync(session, runId, staged, outgoing, profile, notes, cancellationToken);
-        total += await CollectAsync(session, runId, staged, outgoing, profile, notes, cancellationToken);
-        await ReleaseKeptLinksAsync(session, runId, introspection, outgoing, profile, dryRun, notes, cancellationToken);
+        if (resumed)
+        {
+            notes.Add($"the rows a stopped run had already marked are kept: {keepDone.Count:N0} table(s) of held back records and {deleteDone.Count:N0} table(s) of records to delete are not read again, and the preparation carries on with the rest");
+        }
+
+        await ProtectAsync(session, runId, staged, outgoing, profile, keepDone, resumed, notes, cancellationToken);
+        total += await CollectAsync(session, runId, staged, outgoing, profile, deleteDone, resumed, notes, cancellationToken);
+        await ResolveKeptLinkConflictsAsync(session, runId, introspection, outgoing, profile, dryRun, notes, cancellationToken);
 
         var seededSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var step in plan.Steps.Where(s => s.Action is CleanupAction.ReverseGarbageCollect or CleanupAction.CollectOwnedRows))
@@ -656,6 +704,13 @@ public sealed class CleanupExecutor : ICleanupExecutor
         return total;
     }
 
+    private async Task<HashSet<string>> ResumedTablesAsync(ICleanupDbSession session, Guid runId, string stage, bool resumed, CancellationToken cancellationToken)
+    {
+        return resumed
+            ? new HashSet<string>(await _journal.ReadMaterializedTablesAsync(session, runId, stage, cancellationToken), StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
     private static List<string> KeptWithDataIds(CleanupProfile profile, string table)
     {
         if (!profile.KeepIds.TryGetValue(table, out var ids) || ids.Count == 0)
@@ -678,12 +733,22 @@ public sealed class CleanupExecutor : ICleanupExecutor
         Dictionary<string, List<CleanupPlanStep>> staged,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
         CleanupProfile profile,
+        HashSet<string> done,
+        bool resumed,
         List<string> notes,
         CancellationToken cancellationToken)
     {
         foreach (string table in staged.Keys)
         {
-            await _sets.CreateSetAsync(session, CleanupSetKind.Keep, table, cancellationToken);
+            if (resumed)
+            {
+                await _sets.EnsureSetAsync(session, CleanupSetKind.Keep, table, cancellationToken);
+            }
+            else
+            {
+                await _sets.CreateSetAsync(session, CleanupSetKind.Keep, table, cancellationToken);
+            }
+
             await _sets.CreateSetAsync(session, CleanupSetKind.KeepFrontier, table, cancellationToken);
             await _sets.CreateSetAsync(session, CleanupSetKind.KeepPending, table, cancellationToken);
         }
@@ -694,7 +759,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         foreach (string table in staged.Keys)
         {
             var ids = KeptWithDataIds(profile, table);
-            if (ids.Count == 0)
+            if (ids.Count == 0 || done.Contains(table))
             {
                 continue;
             }
@@ -709,12 +774,13 @@ public sealed class CleanupExecutor : ICleanupExecutor
         foreach (var pair in staged)
         {
             var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HasDate);
-            if (filter is null)
+            if (filter is null || done.Contains(pair.Key))
             {
                 continue;
             }
 
             long held = await _sets.SeedKeptRowsByDateAsync(session, pair.Key, filter, cancellationToken);
+            await _journal.MarkTableMaterializedAsync(session, runId, KeepStage, pair.Key, cancellationToken);
             if (held == 0)
             {
                 continue;
@@ -732,6 +798,18 @@ public sealed class CleanupExecutor : ICleanupExecutor
             notes.Add($"{heldByDate:N0} row(s) are held back by the date condition of the run: rows the condition does not select, and rows with no CreatedOn value, stay");
         }
 
+        var refilled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (resumed)
+        {
+            foreach (string table in staged.Keys)
+            {
+                if (queued.Add(table))
+                {
+                    queue.Enqueue(table);
+                }
+            }
+        }
+
         int walked = 0;
         while (queue.Count > 0)
         {
@@ -740,13 +818,25 @@ public sealed class CleanupExecutor : ICleanupExecutor
             queued.Remove(table);
             walked++;
             await _journal.SetPhaseAsync(session, runId, $"protecting kept records: {walked:N0} table(s) done, {queue.Count:N0} queued, now {table} ({total:N0} row(s) held)", cancellationToken);
-            long promoted = await _sets.PromoteAsync(session, table, CleanupSetKind.Keep, CleanupSetKind.KeepFrontier, CleanupSetKind.KeepPending, cancellationToken);
+            bool refill = resumed && refilled.Add(table);
+            long promoted = refill
+                ? await _sets.RefillFrontierAsync(session, table, CleanupSetKind.Keep, CleanupSetKind.KeepFrontier, cancellationToken)
+                : await _sets.PromoteAsync(session, table, CleanupSetKind.Keep, CleanupSetKind.KeepFrontier, CleanupSetKind.KeepPending, cancellationToken);
+            if (refill && queued.Add(table))
+            {
+                queue.Enqueue(table);
+            }
+
             if (promoted == 0)
             {
                 continue;
             }
 
-            total += promoted;
+            if (!refill)
+            {
+                total += promoted;
+            }
+
             if (!outgoing.TryGetValue(table, out var edges))
             {
                 continue;
@@ -781,18 +871,22 @@ public sealed class CleanupExecutor : ICleanupExecutor
             : $"stopping: the database is undoing the statement that was running, {progress.Value:F1}% done";
     }
 
-    private static string ReleasingPhase(int pass, long released, string? edge)
+    private static string ReleasingPhase(string parentTable, long released, string? edge)
     {
-        string head = $"releasing links of kept rows: pass {pass + 1} of {OrphanPassLimit}";
+        string head = $"releasing links of kept rows before deleting {parentTable}";
         return edge is null
-            ? $"{head}, {released:N0} released so far"
-            : $"{head}, {edge}, {released:N0} released so far";
+            ? $"{head}: {released:N0} released so far"
+            : $"{head}: {edge}, {released:N0} released so far";
+    }
+
+    private static string GivingUpPhase(int pass, long given)
+    {
+        return $"resolving kept rows that cannot let go of a deleted record: pass {pass + 1} of {OrphanPassLimit}, {given:N0} given up so far";
     }
 
     private async Task<long> ReleaseKeptLinkInBatchesAsync(
         ICleanupDbSession session,
         Guid runId,
-        int pass,
         CleanupPlanStep step,
         string? replacement,
         long released,
@@ -809,7 +903,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 return cleared;
             }
 
-            await _journal.SetPhaseAsync(session, runId, ReleasingPhase(pass, released + cleared, $"{step.Table}.{step.Column}"), cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, ReleasingPhase(step.ParentTable!, released + cleared, $"{step.Table}.{step.Column}"), cancellationToken);
             if (batch < BatchSize)
             {
                 return cleared;
@@ -817,23 +911,27 @@ public sealed class CleanupExecutor : ICleanupExecutor
         }
     }
 
-    private async Task ReleaseKeptLinksAsync(
+    private static List<IGrouping<string, CleanupPlanStep>> DeleteTablesOf(CleanupPlan plan)
+    {
+        return plan.Steps
+            .Where(s => s.Action is CleanupAction.DeleteLinkedRows or CleanupAction.DeleteAllRows or CleanupAction.DeleteOrphans)
+            .GroupBy(s => s.Table, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Min(s => s.Order))
+            .ToList();
+    }
+
+    private async Task<HashSet<string>> CarryingKeptRowsAsync(
         ICleanupDbSession session,
-        Guid runId,
-        SchemaIntrospectionResult introspection,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
-        CleanupProfile profile,
-        bool dryRun,
-        List<string> notes,
         CancellationToken cancellationToken)
     {
-        var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
         var carrying = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var edges in outgoing.Values)
         {
             foreach (var step in edges)
             {
-                if (carrying.Contains(step.Table))
+                if (!seen.Add(step.Table))
                 {
                     continue;
                 }
@@ -844,14 +942,58 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     continue;
                 }
 
-                long rows = await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken);
-                if (rows > 0)
+                if (await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken) > 0)
                 {
                     carrying.Add(step.Table);
                 }
             }
         }
 
+        return carrying;
+    }
+
+    private async Task<long> ReleaseKeptLinksOfAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        SchemaIntrospectionResult introspection,
+        List<CleanupPlanStep> inbound,
+        HashSet<string> carrying,
+        Guid? ownCompany,
+        CancellationToken cancellationToken)
+    {
+        long released = 0;
+        foreach (var step in inbound)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (step.Column is null || step.ParentTable is null || !carrying.Contains(step.Table))
+            {
+                continue;
+            }
+
+            string? replacement = CleanupKeepProtection.ReplacementFor(step.ParentTable, ownCompany);
+            if (!IsNullableColumn(introspection, step.Table, step.Column) && replacement is null)
+            {
+                continue;
+            }
+
+            released += await ReleaseKeptLinkInBatchesAsync(session, runId, step, replacement, released, cancellationToken);
+        }
+
+        return released;
+    }
+
+    private async Task ResolveKeptLinkConflictsAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        SchemaIntrospectionResult introspection,
+        Dictionary<string, List<CleanupPlanStep>> outgoing,
+        CleanupProfile profile,
+        bool dryRun,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
+        var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
+        var carrying = await CarryingKeptRowsAsync(session, outgoing, cancellationToken);
         if (carrying.Count == 0)
         {
             return;
@@ -860,12 +1002,12 @@ public sealed class CleanupExecutor : ICleanupExecutor
         await RefuseDateHeldGiveUpsAsync(session, runId, introspection, outgoing, carrying, ownCompany, cancellationToken);
 
         var dropped = new List<string>();
-        long released = 0;
+        long counted = 0;
         long forced = 0;
         for (int pass = 0; pass < OrphanPassLimit; pass++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await _journal.SetPhaseAsync(session, runId, ReleasingPhase(pass, released, null), cancellationToken);
+            await _journal.SetPhaseAsync(session, runId, GivingUpPhase(pass, forced), cancellationToken);
             long moved = 0;
             foreach (var edges in outgoing.Values)
             {
@@ -880,15 +1022,11 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     bool nullable = IsNullableColumn(introspection, step.Table, step.Column);
                     if (nullable || replacement is not null)
                     {
-                        if (dryRun)
+                        if (dryRun && pass == 0)
                         {
-                            released += await _sets.CountKeptLinksToReleaseAsync(session, step.Table, step.Column, step.ParentTable, cancellationToken);
-                            continue;
+                            counted += await _sets.CountKeptLinksToReleaseAsync(session, step.Table, step.Column, step.ParentTable, cancellationToken);
                         }
 
-                        long cleared = await ReleaseKeptLinkInBatchesAsync(session, runId, pass, step, replacement, released, cancellationToken);
-                        moved += cleared;
-                        released += cleared;
                         continue;
                     }
 
@@ -898,9 +1036,16 @@ public sealed class CleanupExecutor : ICleanupExecutor
                         if (held > 0)
                         {
                             await _journal.CloseRunAsync(session, runId, "failed", cancellationToken);
-                            throw new InvalidOperationException(
-                                $"The run was stopped before anything was deleted: {held:N0} row(s) of {step.Table} that the date condition of the run keeps point at rows of {step.ParentTable} that the plan deletes, through {step.Table}.{step.Column}, which cannot be emptied and has no replacement. Deleting them would go past the date the run was given. This came to light only while the links of held back rows were being released, so {released:N0} link(s) of this run are already emptied or moved to the supervisor: the journal of the run records them. Narrow the plan so {step.ParentTable} stays, or drop the date condition if those rows may go after all.");
+                            throw new InvalidOperationException(DateHeldRefusal(held, step.Table, step.Column, step.ParentTable));
                         }
+                    }
+
+                    var protectedIds = ProtectedIds(profile, step.Table);
+                    long named = await _sets.CountProtectedGiveUpsAsync(session, step.Table, step.Column, step.ParentTable, protectedIds, cancellationToken);
+                    if (named > 0)
+                    {
+                        await _journal.CloseRunAsync(session, runId, "failed", cancellationToken);
+                        throw new InvalidOperationException(ProtectedGiveUpRefusal(named, step.Table, step.Column, step.ParentTable));
                     }
 
                     long given = await _sets.GiveUpKeptRowsAsync(session, step.Table, step.Column, step.ParentTable, cancellationToken);
@@ -921,17 +1066,66 @@ public sealed class CleanupExecutor : ICleanupExecutor
             }
         }
 
-        if (released > 0)
+        if (counted > 0)
         {
-            notes.Add(dryRun
-                ? $"{released:N0} link(s) of held back rows would be released by a real run: the column would be emptied or moved to the supervisor so the parent row can go. A dry run counts them and writes nothing"
-                : $"{released:N0} link(s) of held back rows were released: the column was emptied or moved to the supervisor so the parent row can go");
+            notes.Add($"{counted:N0} link(s) of held back rows would be released by a real run: the column would be emptied or moved to the replacement so the parent row can go. A dry run counts them and writes nothing");
         }
 
         if (forced > 0)
         {
             notes.Add($"{forced:N0} held back row(s) are deleted after all because the column that points at a deleted record cannot be emptied and has no replacement: " + string.Join("; ", dropped.Distinct().Take(5)));
         }
+    }
+
+    private static string ProtectedGiveUpRefusal(long named, string table, string column, string parentTable)
+    {
+        return $"The run was stopped before anything was deleted: {named:N0} record(s) of {table} that are on the keep list point at rows of {parentTable} that the plan deletes, through {table}.{column}, which cannot be emptied and has no replacement. The only way to delete those rows of {parentTable} is to delete the kept record with them, which is the opposite of what the keep list says, so the run refuses to decide this on its own. Take those rows of {parentTable} out of the plan, or take the record out of the keep list if it may go after all.";
+    }
+
+    private async Task<string?> WhyTheKeptRecordsConflictAsync(
+        ICleanupDbSession session,
+        Dictionary<string, List<CleanupPlanStep>> staged,
+        CleanupProfile profile,
+        CancellationToken cancellationToken)
+    {
+        var ownCompany = await ReadOwnCompanyAsync(session, profile, cancellationToken);
+        foreach (var pair in staged)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string? replacement = CleanupKeepProtection.ReplacementFor(pair.Key, ownCompany);
+            if (replacement is null
+                || CascadeOnlyScope(profile, pair.Key).ProtectedIds.Contains(replacement, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var inDeleteSet = await _sets.SelectSetMembersAsync(session, CleanupSetKind.Staging, pair.Key, new List<string> { replacement }, cancellationToken);
+            if (inDeleteSet.Count > 0)
+            {
+                return $"The run was stopped before anything was deleted: the record of {pair.Key} that every released link is moved to, {replacement}, is itself marked for deletion by this plan. Every link the run moves to it would point at a row that is deleted later in the same run, and the delete of that row would then fail or take the links with it. Take that record out of the plan, or name another kept record of {pair.Key} as the target of the repoint, then build the plan again.";
+            }
+        }
+
+        foreach (var pair in staged)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var filter = pair.Value.Select(step => step.RowFilter).FirstOrDefault(f => f is not null && f.HasDate);
+            if (filter is null)
+            {
+                continue;
+            }
+
+            long held = await _sets.CountSetAsync(session, CleanupSetKind.Keep, pair.Key, cancellationToken);
+            long marked = await _sets.CountSetAsync(session, CleanupSetKind.Staging, pair.Key, cancellationToken);
+            if (marked == 0 || held < KeepShareRefusalFloor || held < KeepShareRefusalFactor * marked)
+            {
+                continue;
+            }
+
+            return $"The run was stopped before anything was deleted: the date condition on {pair.Key} holds back {held:N0} row(s) and marks only {marked:N0} for deletion. The links of every held back row to records this run deletes have to be moved or emptied first, so the run would rewrite {held:N0} row(s) to delete {marked:N0}. A date condition that keeps all but a thousandth of a table is almost always the opposite of what was meant: check which date condition the plan carries for {pair.Key} and which day it names, then build the plan again.";
+        }
+
+        return null;
     }
 
     private async Task RefuseDateHeldGiveUpsAsync(
@@ -1058,6 +1252,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
         Dictionary<string, List<CleanupPlanStep>> staged,
         Dictionary<string, List<CleanupPlanStep>> outgoing,
         CleanupProfile profile,
+        HashSet<string> done,
+        bool resumed,
         List<string> notes,
         CancellationToken cancellationToken)
     {
@@ -1071,7 +1267,13 @@ public sealed class CleanupExecutor : ICleanupExecutor
         int seedDone = 0;
         foreach (var pair in staged)
         {
-            await _journal.SetPhaseAsync(session, runId, $"marking rows to delete: {pair.Key}, table {++seedDone:N0} of {staged.Count:N0}", cancellationToken);
+            seedDone++;
+            if (done.Contains(pair.Key))
+            {
+                continue;
+            }
+
+            await _journal.SetPhaseAsync(session, runId, $"marking rows to delete: {pair.Key}, table {seedDone:N0} of {staged.Count:N0}", cancellationToken);
             long seeded = 0;
             long? budget = pair.Value
                 .Select(step => step.RowFilter)
@@ -1127,9 +1329,22 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 }
             }
 
+            await _journal.MarkTableMaterializedAsync(session, runId, DeleteStage, pair.Key, cancellationToken);
             if (seeded > 0 && queued.Add(pair.Key))
             {
                 queue.Enqueue(pair.Key);
+            }
+        }
+
+        var refilled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (resumed)
+        {
+            foreach (string table in staged.Keys)
+            {
+                if (queued.Add(table))
+                {
+                    queue.Enqueue(table);
+                }
             }
         }
 
@@ -1140,13 +1355,25 @@ public sealed class CleanupExecutor : ICleanupExecutor
             visits[table] = visits.TryGetValue(table, out int seen) ? seen + 1 : 1;
             await _journal.SetPhaseAsync(session, runId, $"following links to delete: {table}, {total:N0} row(s) marked, {queue.Count:N0} table(s) queued", cancellationToken);
 
-            long promoted = await _sets.PromoteAsync(session, table, CleanupSetKind.Staging, CleanupSetKind.Frontier, CleanupSetKind.Pending, cancellationToken);
+            bool refill = resumed && refilled.Add(table);
+            long promoted = refill
+                ? await _sets.RefillFrontierAsync(session, table, CleanupSetKind.Staging, CleanupSetKind.Frontier, cancellationToken)
+                : await _sets.PromoteAsync(session, table, CleanupSetKind.Staging, CleanupSetKind.Frontier, CleanupSetKind.Pending, cancellationToken);
+            if (refill && queued.Add(table))
+            {
+                queue.Enqueue(table);
+            }
+
             if (promoted == 0)
             {
                 continue;
             }
 
-            total += promoted;
+            if (!refill)
+            {
+                total += promoted;
+            }
+
             if (!outgoing.TryGetValue(table, out var edges))
             {
                 continue;
@@ -2267,10 +2494,10 @@ public sealed class CleanupExecutor : ICleanupExecutor
         }
 
         await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
-        var carried = await _journal.ReadResumeStateAsync(session, runId, cancellationToken);
-        if (carried is null)
+        var carried = await _journal.ReadPlanOfRunAsync(session, runId, cancellationToken);
+        if (carried is null || carried.Before.Fingerprint.Length == 0)
         {
-            return "its preparation never finished: measuring the database, writing the step list and protecting the kept records are recorded as one whole, and this run stopped inside them";
+            return "it stopped before the database was measured, so it holds nothing to carry on from";
         }
 
         string live = await _schema.ReadFingerprintAsync(session, cancellationToken);

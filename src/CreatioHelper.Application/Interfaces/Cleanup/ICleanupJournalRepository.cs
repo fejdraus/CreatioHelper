@@ -52,6 +52,10 @@ public interface ICleanupJournalRepository
 
     Task<IReadOnlyList<string>> ReadRunLogAsync(ICleanupDbSession session, Guid runId, int limit, CancellationToken cancellationToken = default);
 
+    Task MarkTableMaterializedAsync(ICleanupDbSession session, Guid runId, string stage, string table, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<string>> ReadMaterializedTablesAsync(ICleanupDbSession session, Guid runId, string stage, CancellationToken cancellationToken = default);
+
     Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task<CleanupTableRemoval> RemoveAllOwnTablesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);

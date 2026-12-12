@@ -75,7 +75,120 @@ public sealed class CleanupCharacterizationTests
         Assert.Equal(20003, await db.NumberAsync($"SELECT SUM(Changed) FROM [{db.Audit}]"));
         Assert.Equal(2, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}] WHERE Changed > 0"));
         Assert.Contains(result.Notes, note => note.StartsWith($"{20003:N0} link(s) of held back rows were released", StringComparison.Ordinal));
-        Assert.Equal(2, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'releasing links of kept rows: pass 1 of %, {db.Child}.ParentId, %'"));
+        Assert.Equal(2, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'releasing links of kept rows before deleting {db.Parent}: {db.Child}.ParentId, %'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'releasing%' AND Ordinal < (SELECT MIN(Ordinal) FROM [{db.Phases}] WHERE Phase = '')"));
+    }
+
+    [SkippableFact]
+    public async Task ExecutorCarriesOnInsideThePreparationAndDoesNotMarkTheSameTableTwice()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        await db.CreatePhaseAuditAsync();
+        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Pending, db.Child, db.Token);
+        await db.SqlAsync($"INSERT INTO [{db.Audit}] (Changed, RunStatus) VALUES (0, 'trip');");
+        await db.SqlAsync($"""
+            CREATE TRIGGER [{db.Trigger}] ON [_ch_pnd_{db.Child}] AFTER INSERT AS
+            BEGIN
+                IF EXISTS (SELECT 1 FROM [{db.Audit}] WHERE RunStatus = 'trip')
+                BEGIN
+                    THROW 51000, 'preparation stopped on purpose', 1;
+                END
+            END
+            """);
+        var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
+
+        await Assert.ThrowsAnyAsync<Exception>(() => db.ExecuteAsync(plan));
+
+        Assert.Equal(2, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'delete'"));
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'marking rows to delete: {db.Parent},%'"));
+        Guid stopped = (Guid)(await db.ScalarAsync("SELECT Id FROM _ch_cleanup_run WHERE FinishedOn IS NULL"))!;
+
+        await db.SqlAsync($"UPDATE [{db.Audit}] SET RunStatus = 'pass'; DELETE FROM [{db.Phases}];");
+        var result = await db.ExecuteAsync(plan);
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(stopped, result.RunId);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'marking rows to delete:%'"));
+        Assert.Equal(2, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'delete'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Contains(result.Notes, note => note.Contains($"carries on inside the preparation of run {stopped}", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ExecutorRefusesWhenTheRecordEveryReleasedLinkMovesToIsDeletedByTheSamePlan()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync(parentName: "Account");
+        await db.SeedChildrenAsync(7);
+        db.OwnCompany = (Guid)(await db.ScalarAsync($"SELECT Id FROM [{db.Parent}] WHERE Number = 1"))!;
+        var filter = new CleanupRowFilter(CleanupDateOperator.Before, new DateTime(2024, 1, 1));
+        var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows) with { RowFilter = filter, HasCreatedOnColumn = true };
+        var parent = db.Step(2, db.Parent) with { RowFilter = filter, HasCreatedOnColumn = true };
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(child, parent));
+
+        Assert.Equal("keep-conflict", result.Status);
+        Assert.Equal(0, result.RowsAffected);
+        Assert.Equal(7 + 3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Contains(result.Notes, note => note.Contains(db.OwnCompany.Value.ToString(), StringComparison.OrdinalIgnoreCase)
+            && note.Contains("is itself marked for deletion by this plan", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ExecutorRunsWhenTheRepointTargetIsMarkedButKeptWithItsDataDropped()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync(parentName: "Account");
+        await db.SeedChildrenAsync(7);
+        db.OwnCompany = (Guid)(await db.ScalarAsync($"SELECT Id FROM [{db.Parent}] WHERE Number = 1"))!;
+        var dropData = new Dictionary<string, IReadOnlyList<string>> { [db.Parent] = new[] { db.OwnCompany.Value.ToString() } };
+        var filter = new CleanupRowFilter(CleanupDateOperator.Before, new DateTime(2024, 1, 1));
+        var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows) with { RowFilter = filter, HasCreatedOnColumn = true };
+        var parent = db.Step(2, db.Parent) with { RowFilter = filter, HasCreatedOnColumn = true };
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(child, parent), db.Profile(dropData: dropData));
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}] WHERE Id = '{db.OwnCompany}'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] WHERE Number = -1"));
+        Assert.DoesNotContain(result.Notes, note => note.Contains("is itself marked for deletion by this plan", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ExecutorRefusesWhenTheDateConditionHoldsBackNearlyTheWholeTable()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(60000);
+        var filter = new CleanupRowFilter(CleanupDateOperator.Before, new DateTime(2024, 1, 1));
+        var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows) with { RowFilter = filter, HasCreatedOnColumn = true };
+        var parent = db.Step(2, db.Parent) with { RowFilter = filter, HasCreatedOnColumn = true };
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(child, parent));
+
+        Assert.Equal("keep-conflict", result.Status);
+        Assert.Equal(60000 + 3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(60000, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] WHERE ParentId IS NOT NULL AND Number > 0"));
+        Assert.Contains(result.Notes, note => note.Contains($"the date condition on {db.Child} holds back ", StringComparison.Ordinal) && note.Contains("row(s) and marks only", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ExecutorRefusesToDeleteARecordTheKeepListNamesInsteadOfGivingItUp()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable: false);
+        await db.SeedChildrenAsync(7);
+        string kept = ((Guid)(await db.ScalarAsync($"SELECT TOP (1) Id FROM [{db.Child}] WHERE Number = 1"))!).ToString();
+        var keep = new Dictionary<string, IReadOnlyList<string>> { [db.Child] = new[] { kept } };
+        var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows);
+        var parent = db.Step(2, db.Parent);
+
+        var plan = await db.PlanAsync(child, parent);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => db.ExecuteAsync(plan, db.Profile(keep), nullable: false));
+
+        Assert.Contains("1 record(s) of " + db.Child + " that are on the keep list", error.Message, StringComparison.Ordinal);
+        Assert.Contains("the opposite of what the keep list says", error.Message, StringComparison.Ordinal);
+        Assert.Equal(7 + 3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
     }
 
     [SkippableFact]

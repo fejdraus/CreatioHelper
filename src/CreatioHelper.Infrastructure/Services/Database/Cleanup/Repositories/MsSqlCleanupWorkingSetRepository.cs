@@ -26,6 +26,28 @@ DELETE FROM {Quote(name)};";
         await ExecuteAsync(session, sql, cancellationToken);
     }
 
+    public async Task EnsureSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default)
+    {
+        string name = NameOf(kind, table);
+        string sql = $@"
+IF OBJECT_ID(N'{name.Replace("'", "''")}') IS NULL
+CREATE TABLE {Quote(name)} (Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED);";
+        await ExecuteAsync(session, sql, cancellationToken);
+    }
+
+    public async Task<long> RefillFrontierAsync(ICleanupDbSession session, string table, CleanupSetKind from, CleanupSetKind to, CancellationToken cancellationToken = default)
+    {
+        if (!await SetExistsAsync(session, from, table, cancellationToken))
+        {
+            return 0;
+        }
+
+        await EnsureSetAsync(session, to, table, cancellationToken);
+        string frontier = Quote(NameOf(to, table));
+        await ExecuteAsync(session, $"DELETE FROM {frontier}", cancellationToken);
+        return await ExecuteAsync(session, $"INSERT INTO {frontier} (Id) SELECT Id FROM {Quote(NameOf(from, table))}", cancellationToken);
+    }
+
     public async Task<bool> SetExistsAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
@@ -136,6 +158,56 @@ WHERE ({survives})";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         var value = await command.ExecuteScalarAsync(cancellationToken);
         return Convert.ToInt64(value);
+    }
+
+    public async Task<long> CountProtectedGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default)
+    {
+        if (ids.Count == 0)
+        {
+            return 0;
+        }
+
+        if (!await SetExistsAsync(session, CleanupSetKind.Keep, table, cancellationToken)
+            || !await SetExistsAsync(session, CleanupSetKind.Staging, parentTable, cancellationToken))
+        {
+            return 0;
+        }
+
+        string sql = $@"
+SELECT COUNT_BIG(DISTINCT c.Id)
+FROM {Quote(table)} c
+JOIN {Quote(NameOf(CleanupSetKind.Keep, table))} k ON k.Id = c.Id
+JOIN {Quote(NameOf(CleanupSetKind.Staging, parentTable))} d ON d.Id = c.{Quote(column)}
+WHERE c.Id IN ({IdList(ids)})";
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return Convert.ToInt64(value);
+    }
+
+    public async Task<IReadOnlyList<string>> SelectSetMembersAsync(ICleanupDbSession session, CleanupSetKind kind, string table, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default)
+    {
+        var found = new List<string>();
+        if (ids.Count == 0 || !await SetExistsAsync(session, kind, table, cancellationToken))
+        {
+            return found;
+        }
+
+        string sql = $"SELECT s.Id FROM {Quote(NameOf(kind, table))} s WHERE s.Id IN ({IdList(ids)})";
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            found.Add(reader.GetGuid(0).ToString());
+        }
+
+        return found;
+    }
+
+    private static string IdList(IReadOnlyCollection<string> ids)
+    {
+        return string.Join(", ", ids.Select(id => "'" + id.Replace("'", "''") + "'"));
     }
 
     public async Task<long> SeedOrphansAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, long? maxRows, CancellationToken cancellationToken = default)

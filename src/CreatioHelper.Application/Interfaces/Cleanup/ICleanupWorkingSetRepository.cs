@@ -7,6 +7,10 @@ public interface ICleanupWorkingSetRepository
 {
     Task CreateSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
 
+    Task EnsureSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
+
+    Task<long> RefillFrontierAsync(ICleanupDbSession session, string table, CleanupSetKind from, CleanupSetKind to, CancellationToken cancellationToken = default);
+
     Task<bool> SetExistsAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
 
     Task<bool> SetHasRowsAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
@@ -32,6 +36,10 @@ public interface ICleanupWorkingSetRepository
     Task<long> GiveUpKeptRowsAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default);
 
     Task<long> CountDateHeldGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, CleanupRowFilter filter, CancellationToken cancellationToken = default);
+
+    Task<long> CountProtectedGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<string>> SelectSetMembersAsync(ICleanupDbSession session, CleanupSetKind kind, string table, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
 
     Task<long> SeedOwnedHoldersAsync(ICleanupDbSession session, string setName, string holderTable, string holderColumn, string sourceSetName, CancellationToken cancellationToken = default);
 

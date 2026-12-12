@@ -68,6 +68,13 @@ CREATE TABLE _ch_cleanup_step (
     TriggerName sysname NULL,
     CONSTRAINT PK_ch_cleanup_step PRIMARY KEY (RunId, StepNumber)
 );
+IF OBJECT_ID('_ch_cleanup_materialized') IS NULL
+CREATE TABLE _ch_cleanup_materialized (
+    RunId uniqueidentifier NOT NULL,
+    Stage nvarchar(16) NOT NULL,
+    TableName sysname NOT NULL,
+    CONSTRAINT PK_ch_cleanup_materialized PRIMARY KEY (RunId, Stage, TableName)
+);
 IF OBJECT_ID('_ch_cleanup_schema_change') IS NULL
 CREATE TABLE _ch_cleanup_schema_change (
     Id uniqueidentifier NOT NULL PRIMARY KEY,
@@ -689,10 +696,44 @@ ORDER BY CASE WHEN t.name = '_ch_cleanup_run' THEN 1 ELSE 0 END, t.name";
         return outcome;
     }
 
+    public async Task MarkTableMaterializedAsync(ICleanupDbSession session, Guid runId, string stage, string table, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+IF NOT EXISTS (SELECT 1 FROM _ch_cleanup_materialized WHERE RunId = @run AND Stage = @stage AND TableName = @table)
+INSERT INTO _ch_cleanup_materialized (RunId, Stage, TableName) VALUES (@run, @stage, @table)";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        command.Parameters.AddWithValue("@stage", stage);
+        command.Parameters.AddWithValue("@table", table);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<string>> ReadMaterializedTablesAsync(ICleanupDbSession session, Guid runId, string stage, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var found = new List<string>();
+        if (!await ObjectExistsAsync(connection, "_ch_cleanup_materialized", cancellationToken))
+        {
+            return found;
+        }
+
+        await using var command = new SqlCommand("SELECT TableName FROM _ch_cleanup_materialized WHERE RunId = @run AND Stage = @stage", connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        command.Parameters.AddWithValue("@stage", stage);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            found.Add(reader.GetString(0));
+        }
+
+        return found;
+    }
+
     public async Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        var tables = new List<string> { "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
+        var tables = new List<string> { "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
         var outcome = await DropTablesAsync(
             connection,
             tables,
