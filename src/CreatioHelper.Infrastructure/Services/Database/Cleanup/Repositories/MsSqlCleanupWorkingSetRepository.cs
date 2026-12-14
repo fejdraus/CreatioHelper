@@ -45,7 +45,7 @@ CREATE TABLE {Quote(name)} (Id uniqueidentifier NOT NULL PRIMARY KEY CLUSTERED);
 
         await EnsureSetAsync(session, to, table, cancellationToken);
         string frontier = Quote(NameOf(to, table));
-        await ExecuteAsync(session, $"DELETE FROM {frontier}", cancellationToken);
+        await ExecuteAsync(session, $"TRUNCATE TABLE {frontier}", cancellationToken);
         return await ExecuteAsync(session, $"INSERT INTO {frontier} (Id) SELECT Id FROM {Quote(NameOf(from, table))}", cancellationToken);
     }
 
@@ -417,12 +417,12 @@ WHERE p.{Quote(holderColumn)} IS NOT NULL
         string pending = Quote(NameOf(source, table));
         string main = Quote(NameOf(from, table));
         string move = $@"
-DELETE FROM {frontier};
+TRUNCATE TABLE {frontier};
 INSERT INTO {frontier} (Id)
 SELECT DISTINCT q.Id
 FROM {pending} q
 WHERE NOT EXISTS (SELECT 1 FROM {main} d WHERE d.Id = q.Id);
-DELETE FROM {pending};";
+TRUNCATE TABLE {pending};";
         await ExecuteAsync(session, move, cancellationToken);
         return await ExecuteAsync(session, $"INSERT INTO {main} (Id) SELECT Id FROM {frontier}", cancellationToken);
     }
