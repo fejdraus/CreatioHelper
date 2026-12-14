@@ -34,6 +34,16 @@ public class AppSettings
         set => _rollingRestartBatchSize = value < 1 ? 1 : value;
     }
 
+    public bool CleanupEmptyWholeTables { get; set; }
+
+    private int _cleanupBatchSize = 100000;
+
+    public int CleanupBatchSize
+    {
+        get => _cleanupBatchSize;
+        set => _cleanupBatchSize = value < 100 ? 100 : value > 1000000 ? 1000000 : value;
+    }
+
     private int _orphanProbeLanes = 4;
 
     public int OrphanProbeLanes

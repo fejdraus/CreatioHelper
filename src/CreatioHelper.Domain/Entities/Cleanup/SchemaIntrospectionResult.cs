@@ -20,7 +20,8 @@ public sealed record SchemaIntrospectionResult(
     IReadOnlyList<PersonalDataCarrierInfo> PersonalDataCarriers,
     OrphanSweepEstimate OrphanSweep,
     SysImageBreakdown Images,
-    IReadOnlyList<string> BlobStores);
+    IReadOnlyList<string> BlobStores,
+    CleanupEngineCapabilities? Engine = null);
 
 public sealed record OrphanSweepEstimate(
     int EnabledForeignKeys,

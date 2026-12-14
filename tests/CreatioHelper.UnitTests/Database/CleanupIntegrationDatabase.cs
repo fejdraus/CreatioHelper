@@ -86,6 +86,16 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
         }
     }
 
+    public async Task SeedParentsAsync(int count)
+    {
+        await SqlAsync($"""
+            WITH digit(n) AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d(n)),
+            numbers(n) AS (SELECT 1+a.n+10*b.n+100*c.n+1000*d.n+10000*e.n FROM digit a CROSS JOIN digit b CROSS JOIN digit c CROSS JOIN digit d CROSS JOIN digit e)
+            INSERT INTO [{Parent}] (Id, Number, CreatedOn)
+            SELECT NEWID(), 1000 + n, '20250101' FROM numbers WHERE n <= {count};
+            """);
+    }
+
     public async Task SeedChildrenAsync(int count)
     {
         await SqlAsync($"""
@@ -108,6 +118,11 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
             INSERT INTO [_ch_keep_{Child}] SELECT Id FROM [{Child}] WHERE Number <> -1;
             INSERT INTO [_ch_del_{Parent}] SELECT Id FROM [{Parent}] WHERE Number = 1 {(stageReplacement ? "OR Number = 2" : string.Empty)};
             """);
+    }
+
+    public async Task<string> ForeignKeyNameAsync()
+    {
+        return (string)(await ScalarAsync($"SELECT TOP (1) name FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('{Child}')"))!;
     }
 
     public async Task CreateUpdateAuditAsync()
@@ -155,25 +170,44 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
             dropData ?? new Dictionary<string, IReadOnlyList<string>>(), new Dictionary<string, CleanupTableOverride>(), false, false, false, 0, 0, 0);
     }
 
-    public SchemaIntrospectionResult Introspection(bool nullable = true)
+    public async Task<SchemaIntrospectionResult> IntrospectionAsync(bool nullable = true)
+    {
+        var listed = await ScalarAsync(@"SELECT STRING_AGG(CONCAT(t.name, '|', OBJECT_NAME(t.parent_id), '|', CAST(t.is_disabled AS int), '|', OBJECTPROPERTY(t.object_id, 'ExecIsDeleteTrigger')), ';')
+FROM sys.triggers t WHERE t.parent_class = 1");
+        var triggers = new List<CleanupTriggerInfo>();
+        foreach (var entry in (listed as string ?? string.Empty).Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = entry.Split('|');
+            if (parts.Length == 4)
+            {
+                triggers.Add(new CleanupTriggerInfo(parts[0], parts[1], false, false, false, parts[3] == "1", parts[2] == "1", string.Empty));
+            }
+        }
+
+        return Introspection(nullable, triggers);
+    }
+
+    public SchemaIntrospectionResult Introspection(bool nullable = true, IReadOnlyList<CleanupTriggerInfo>? triggers = null)
     {
         return new SchemaIntrospectionResult(Session.Database, "", DateTimeOffset.UtcNow, "", CreatioProductInfo.Unknown, null,
             new[] { Parent, Child }.Select(t => new CleanupTableInfo(t, 20003, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true)).ToArray(),
             [], [new CleanupForeignKeyInfo("_ch_it_fk", Child, "ParentId", Parent, "Id", "NO_ACTION", false, false, nullable, false)],
-            [], [], [], [], new OrphanSweepEstimate(0, 0, 0, 0), new SysImageBreakdown(0, 0, 0, 0), []);
+            triggers ?? [], [], [], [], new OrphanSweepEstimate(0, 0, 0, 0), new SysImageBreakdown(0, 0, 0, 0), []);
     }
+
+    public int BatchSize { get; set; } = 20000;
 
     public ICleanupExecutor Executor()
     {
         var settings = new Mock<IAppSettingsManager>();
-        settings.Setup(x => x.Load()).Returns(new AppSettings { OrphanProbeLanes = 1 });
+        settings.Setup(x => x.Load()).Returns(new AppSettings { OrphanProbeLanes = 1, CleanupBatchSize = BatchSize });
         return new CleanupExecutor(settings.Object, Journal, Schema, new MsSqlCleanupSessionFactory(), Sets,
             new CleanupSyntheticDataRepository { OwnCompany = OwnCompany }, new MsSqlCleanupDbErrors());
     }
 
-    public Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null, bool nullable = true)
+    public async Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null, bool nullable = true)
     {
-        return Executor().ExecuteAsync(ConnectionString, Introspection(nullable), plan, profile ?? Profile(), false, false, false, Token);
+        return await Executor().ExecuteAsync(ConnectionString, await IntrospectionAsync(nullable), plan, profile ?? Profile(), false, false, false, Token);
     }
 
     public async Task SqlAsync(string sql)
@@ -206,7 +240,7 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
                     names.Add(prefix + Child);
                 }
 
-                names.AddRange([Child, Parent, Audit, "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_schema_change", "_ch_cleanup_run", Phases]);
+                names.AddRange([Child, Parent, Audit, "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_dropped_key", "_ch_cleanup_schema_change", "_ch_cleanup_run", Phases]);
                 await using var command = new SqlCommand(string.Join(Environment.NewLine, names.Select(n => $"DROP TABLE IF EXISTS [{n}];")), Session.Connection)
                 {
                     CommandTimeout = 30

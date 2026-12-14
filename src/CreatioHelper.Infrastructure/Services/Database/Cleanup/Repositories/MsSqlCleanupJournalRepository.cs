@@ -68,6 +68,17 @@ CREATE TABLE _ch_cleanup_step (
     TriggerName sysname NULL,
     CONSTRAINT PK_ch_cleanup_step PRIMARY KEY (RunId, StepNumber)
 );
+IF OBJECT_ID('_ch_cleanup_dropped_key') IS NULL
+CREATE TABLE _ch_cleanup_dropped_key (
+    RunId uniqueidentifier NOT NULL,
+    Name sysname NOT NULL,
+    ParentTable sysname NOT NULL,
+    ReferencedTable sysname NOT NULL,
+    Definition nvarchar(max) NOT NULL,
+    WasTrusted bit NOT NULL,
+    CONSTRAINT PK_ch_cleanup_dropped_key PRIMARY KEY (RunId, Name)
+);
+
 IF OBJECT_ID('_ch_cleanup_materialized') IS NULL
 CREATE TABLE _ch_cleanup_materialized (
     RunId uniqueidentifier NOT NULL,
@@ -699,6 +710,48 @@ ORDER BY CASE WHEN t.name = '_ch_cleanup_run' THEN 1 ELSE 0 END, t.name";
         return outcome;
     }
 
+    public async Task RecordDroppedKeysAsync(ICleanupDbSession session, Guid runId, IReadOnlyList<CleanupDroppedKey> keys, CancellationToken cancellationToken = default)
+    {
+        foreach (var key in keys)
+        {
+            var connection = MsSqlCleanupSession.ConnectionOf(session);
+            await using var command = new SqlCommand(@"
+IF NOT EXISTS (SELECT 1 FROM _ch_cleanup_dropped_key WHERE RunId = @run AND Name = @name)
+INSERT INTO _ch_cleanup_dropped_key (RunId, Name, ParentTable, ReferencedTable, Definition, WasTrusted)
+VALUES (@run, @name, @parent, @referenced, @definition, @trusted)", connection) { CommandTimeout = 0 };
+            command.Parameters.AddWithValue("@run", runId);
+            command.Parameters.AddWithValue("@name", key.Name);
+            command.Parameters.AddWithValue("@parent", key.ParentTable);
+            command.Parameters.AddWithValue("@referenced", key.ReferencedTable);
+            command.Parameters.AddWithValue("@definition", key.Definition);
+            command.Parameters.AddWithValue("@trusted", key.WasTrusted);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
+    public async Task<IReadOnlyList<CleanupDroppedKey>> ReadDroppedKeysAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var keys = new List<CleanupDroppedKey>();
+        await using var command = new SqlCommand("SELECT Name, ParentTable, ReferencedTable, Definition, WasTrusted FROM _ch_cleanup_dropped_key WHERE RunId = @run", connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            keys.Add(new CleanupDroppedKey(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetBoolean(4)));
+        }
+
+        return keys;
+    }
+
+    public async Task ClearDroppedKeysAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        await using var command = new SqlCommand("DELETE FROM _ch_cleanup_dropped_key WHERE RunId = @run", connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task MarkTableMaterializedAsync(ICleanupDbSession session, Guid runId, string stage, string table, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
@@ -736,7 +789,7 @@ INSERT INTO _ch_cleanup_materialized (RunId, Stage, TableName) VALUES (@run, @st
     public async Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        var tables = new List<string> { "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
+        var tables = new List<string> { "_ch_cleanup_run_log", "_ch_cleanup_step", "_ch_cleanup_materialized", "_ch_cleanup_dropped_key", "_ch_cleanup_schema_change", "_ch_cleanup_run" };
         var outcome = await DropTablesAsync(
             connection,
             tables,

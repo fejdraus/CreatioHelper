@@ -7,4 +7,5 @@ public sealed record CleanupPushEdgeRequest(
     CleanupKeepScope Keep,
     IReadOnlyCollection<string> KeptParentIds,
     string? FilterColumn,
-    string? FilterValue);
+    string? FilterValue,
+    bool IdIsUnique);

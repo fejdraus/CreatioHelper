@@ -8,6 +8,7 @@ using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup.Methods;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -16,7 +17,8 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 public sealed class CleanupExecutor : ICleanupExecutor
 {
 
-    private const int BatchSize = 20000;
+    private const int DefaultBatchSize = 100000;
+
     private const int HeavyCascadeBatchSize = 500;
     private const int HeavyCascadeThreshold = 20;
     private const int OrphanPassLimit = 6;
@@ -27,6 +29,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private const string IndexUnfilterChangeKind = "index-unfiltered";
     private const string CascadeSuspendChangeKind = "cascade-suspended";
     private const string TriggerHoldChangeKind = "trigger-held";
+
+    private const string IndexHoldChangeKind = "index-held";
     private static readonly string[] IndexChangeKinds = [IndexRestoreChangeKind, IndexUnfilterChangeKind];
 
     private static readonly string[] RevertableChangeKinds =
@@ -46,6 +50,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private const string StagingPrefix = "_ch_del_";
     private const string ReverseStagingPrefix = "_ch_rgc_";
     private const string KeepPrefix = "_ch_keep_";
+
+    private const string SurvivorPrefix = "_ch_srv_";
     private const string KeepStage = "keep";
     private const string DeleteStage = "delete";
 
@@ -69,6 +75,20 @@ public sealed class CleanupExecutor : ICleanupExecutor
         _sets = sets;
         _data = data;
         _errors = errors;
+    }
+
+    private int BatchSize
+    {
+        get
+        {
+            if (_appSettings is null)
+            {
+                return DefaultBatchSize;
+            }
+
+            int configured = _appSettings.Load().CleanupBatchSize;
+            return configured < 100 ? 100 : configured;
+        }
     }
 
     private int OrphanProbeLanes
@@ -185,7 +205,14 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 new List<string> { $"run {unfinished.Value} of this database is being executed right now by another cleanup: it reported itself alive less than {HeartbeatStaleSeconds / 60} minute(s) ago. Starting a second one would run the same steps twice. Wait for it, or cancel the run if you know the process behind it is gone" });
         }
 
-        var probes = BuildOrphanProbes(introspection);
+        var probes = profile.CountOrphansAroundTheRun
+            ? BuildOrphanProbes(introspection)
+            : new List<CleanupOrphanProbe>();
+        if (!profile.CountOrphansAroundTheRun)
+        {
+            notes.Add("the run does not count the rows left pointing at nothing, before or after: the owner turned that measurement off, so the report cannot say whether their number grew. Nothing else about the run changes");
+        }
+
         int lanes = OrphanProbeLanes;
         Guid runId;
         CleanupSnapshot before;
@@ -270,12 +297,19 @@ public sealed class CleanupExecutor : ICleanupExecutor
             }
         }
 
+        var present = new HashSet<string>(await _schema.ReadObjectNamesAsync(session, cancellationToken), StringComparer.OrdinalIgnoreCase);
+        var holdingBack = new HashSet<string>(await _sets.ReadNonEmptySetsAsync(session, CleanupSetKind.Keep, cancellationToken), StringComparer.OrdinalIgnoreCase);
+        var carriedWhole = new HashSet<string>(await _journal.ReadMaterializedTablesAsync(session, runId, CarriedWholeStage, cancellationToken), StringComparer.OrdinalIgnoreCase);
+        var partitioned = new HashSet<string>(await _schema.ReadPartitionedTablesAsync(session, false, cancellationToken), StringComparer.OrdinalIgnoreCase);
+        var aligned = new HashSet<string>(await _schema.ReadPartitionedTablesAsync(session, true, cancellationToken), StringComparer.OrdinalIgnoreCase);
         long affectedTotal = 0;
         if (dryRun)
         {
             foreach (var step in plan.Steps)
             {
-                long planned = await CountStagingAsync(session, introspection, profile, step, cancellationToken);
+                long planned = carriedWhole.Contains(step.Table)
+                    ? await _data.CountRowsAsync(session, step.Table, cancellationToken) - await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken)
+                    : await CountStagingAsync(session, introspection, profile, step, present, cancellationToken);
                 stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), planned, 0, "dry-run", null));
                 await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", planned, 0, "dry run", cancellationToken);
             }
@@ -307,21 +341,23 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     continue;
                 }
                 heartbeat.OnStep(step);
-                if (!await _schema.ObjectExistsAsync(session, step.Table, cancellationToken))
+                if (!present.Contains(step.Table))
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "the table no longer exists: the schema changed after the plan was built"));
                     await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "table is gone", cancellationToken);
                     continue;
                 }
 
-                if (step.ParentTable is not null && !await _schema.ObjectExistsAsync(session, step.ParentTable, cancellationToken))
+                if (step.ParentTable is not null && !present.Contains(step.ParentTable))
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "the referenced table no longer exists: the schema changed after the plan was built"));
                     await _journal.MarkStepAsync(session, null, runId, step.Order, "skipped", 0, 0, "referenced table is gone", cancellationToken);
                     continue;
                 }
 
-                long planned = await CountStagingAsync(session, introspection, profile, step, cancellationToken);
+                long planned = carriedWhole.Contains(step.Table)
+                    ? await _data.CountRowsAsync(session, step.Table, cancellationToken) - await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken)
+                    : await CountStagingAsync(session, introspection, profile, step, present, cancellationToken);
                 if (planned == 0)
                 {
                     stepResults.Add(new CleanupStepResult(step.Order, step.Table, step.Action.ToString(), step.Strategy.ToString(), 0, 0, "skipped", "nothing to do"));
@@ -349,7 +385,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                     {
                         try
                         {
-                            affected = await RunStepAsync(session, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, SuspendUpdateTriggers, ContentTriggersOf(plan, step.Table), cancellationToken);
+                            affected = await RunStepAsync(session, introspection, runId, step, supervisor, supervisorUnit, ownCompany, planned, profile, SuspendUpdateTriggers, ContentTriggersOf(plan, step.Table), holdingBack, partitioned, aligned, carriedWhole, cancellationToken);
                             break;
                         }
                         catch (Exception transientError) when (_errors.Classify(transientError) == CleanupDbFailure.Transient && attempt < TransientRetries)
@@ -683,7 +719,12 @@ public sealed class CleanupExecutor : ICleanupExecutor
         }
 
         await ProtectAsync(session, runId, staged, outgoing, profile, keepDone, resumed, notes, cancellationToken);
-        total += await CollectAsync(session, runId, staged, outgoing, profile, deleteDone, resumed, notes, cancellationToken);
+        foreach (string table in await DecideCarriedWholeAsync(session, runId, introspection, plan, profile, notes, cancellationToken))
+        {
+            deleteDone.Add(table);
+        }
+
+        total += await CollectAsync(session, runId, staged, outgoing, profile, deleteDone, introspection, resumed, notes, cancellationToken);
         await ResolveKeptLinkConflictsAsync(session, runId, introspection, outgoing, profile, dryRun, notes, cancellationToken);
 
         var seededSets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1287,6 +1328,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         Dictionary<string, List<CleanupPlanStep>> outgoing,
         CleanupProfile profile,
         HashSet<string> done,
+        SchemaIntrospectionResult introspection,
         bool resumed,
         List<string> notes,
         CancellationToken cancellationToken)
@@ -1416,7 +1458,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             foreach (var step in edges)
             {
                 edgesRun++;
-                long added = await PushEdgeOfStepAsync(session, step, profile, cancellationToken);
+                long added = await PushEdgeOfStepAsync(session, step, profile, introspection, cancellationToken);
                 if (added == 0)
                 {
                     continue;
@@ -1445,6 +1487,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         ICleanupDbSession session,
         CleanupPlanStep step,
         CleanupProfile profile,
+        SchemaIntrospectionResult introspection,
         CancellationToken cancellationToken)
     {
         if (step.Column is null || step.ParentTable is null)
@@ -1462,7 +1505,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
             KeepScopeOf(profile, step.Table),
             keptParents,
             step.FilterColumn,
-            step.FilterValue);
+            step.FilterValue,
+            introspection.Tables.Any(t => string.Equals(t.Name, step.Table, StringComparison.OrdinalIgnoreCase) && t.HasUniqueId));
         return await _sets.PushEdgeAsync(session, request, cancellationToken);
     }
 
@@ -1531,14 +1575,202 @@ public sealed class CleanupExecutor : ICleanupExecutor
         return structural + " AND " + alias + ".Id NOT IN (" + string.Join(", ", values) + ")";
     }
 
-    private static int BatchSizeFor(SchemaIntrospectionResult introspection, string table)
+    private const string CarriedWholeStage = "carried-whole";
+
+    private async Task<HashSet<string>> DecideCarriedWholeAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        SchemaIntrospectionResult introspection,
+        CleanupPlan plan,
+        CleanupProfile profile,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
+        if (_appSettings is null || !_appSettings.Load().CleanupEmptyWholeTables)
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        var decided = await _journal.ReadMaterializedTablesAsync(session, runId, CarriedWholeStage, cancellationToken);
+        if (decided.Count > 0)
+        {
+            return new HashSet<string>(decided, StringComparer.OrdinalIgnoreCase);
+        }
+
+        var roots = new HashSet<string>(plan.AcceptedRoots, StringComparer.OrdinalIgnoreCase);
+        var covered = new HashSet<string>(plan.AcceptedRoots, StringComparer.OrdinalIgnoreCase);
+        var carried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var groups = plan.Steps.GroupBy(step => step.Table, StringComparer.OrdinalIgnoreCase).ToList();
+        bool grew = true;
+        while (grew)
+        {
+            grew = false;
+            foreach (var group in groups)
+            {
+                if (carried.Contains(group.Key))
+                {
+                    continue;
+                }
+
+                var deletes = group
+                    .Where(entry => entry.Action is CleanupAction.DeleteAllRows or CleanupAction.DeleteLinkedRows)
+                    .ToList();
+                var step = deletes.FirstOrDefault(entry => entry.Action == CleanupAction.DeleteAllRows) ?? deletes.FirstOrDefault();
+                if (step is null || deletes.Count(entry => entry.Action == CleanupAction.DeleteAllRows) > 1)
+                {
+                    continue;
+                }
+
+                bool wholeTableGoes = roots.Contains(group.Key) && step.Action == CleanupAction.DeleteAllRows;
+                if (!wholeTableGoes
+                    && deletes.Select(entry => entry.ParentTable ?? string.Empty).Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1)
+                {
+                    continue;
+                }
+
+                if (deletes.Any(entry => entry.FilterColumn is not null
+                        || entry.RowFilter is { HasLimit: true }
+                        || entry.RowFilter is { Unrestricted: true }
+                        || entry.SelfReferenceColumn is not null)
+                    || introspection.Engine is { CanTruncate: false }
+                    || introspection.Triggers.Any(trigger => string.Equals(trigger.Table, group.Key, StringComparison.OrdinalIgnoreCase) && trigger.FiresOnDelete && !trigger.IsDisabled)
+                    || await _schema.HasGeneratedColumnsAsync(session, group.Key, cancellationToken))
+                {
+                    continue;
+                }
+
+                bool isRoot = wholeTableGoes;
+                bool childOfCovered = step.Column is not null
+                    && step.ParentTable is not null
+                    && covered.Contains(step.ParentTable);
+                if (!isRoot && !childOfCovered)
+                {
+                    continue;
+                }
+
+                await _sets.EnsureSetAsync(session, CleanupSetKind.Keep, group.Key, cancellationToken);
+                if (!isRoot)
+                {
+                    await _sets.SeedSurvivorsOfCoveredParentAsync(session, group.Key, step.Column!, step.ParentTable!, cancellationToken);
+                }
+
+                carried.Add(group.Key);
+                covered.Add(group.Key);
+                grew = true;
+            }
+        }
+
+        notes.Add($"emptying whole: {carried.Count:N0} table(s) qualify out of {groups.Count:N0} in the plan, roots {string.Join(", ", roots)}");
+        foreach (string table in carried)
+        {
+            await _journal.MarkTableMaterializedAsync(session, runId, CarriedWholeStage, table, cancellationToken);
+        }
+
+        if (carried.Count > 0)
+        {
+            notes.Add($"{carried.Count:N0} table(s) are emptied whole and their survivors carried back, so the rows to delete in them are never listed one by one: {string.Join(", ", carried.Take(5))}");
+        }
+
+        return carried;
+    }
+
+    private static IReadOnlyList<CleanupForeignKeyInfo> KeysPointingAt(SchemaIntrospectionResult introspection, string table)
+    {
+        return introspection.ForeignKeys
+            .Where(key => string.Equals(key.ReferencedTable, table, StringComparison.OrdinalIgnoreCase) && !key.IsSelfReference)
+            .ToList();
+    }
+
+    private static long RowsInChildTablesOf(SchemaIntrospectionResult introspection, string table)
+    {
+        var children = KeysPointingAt(introspection, table)
+            .Select(key => key.ParentTable)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return introspection.Tables.Where(info => children.Contains(info.Name)).Sum(info => info.Rows);
+    }
+
+    private async Task<long> ReloadSurvivorsAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        CleanupPlanStep step,
+        long planned,
+        CleanupMethodChoice choice,
+        bool decidedAtPreparation,
+        CancellationToken cancellationToken)
+    {
+        string survivors = SurvivorPrefix + step.Table;
+        long standing = await _data.CountRowsAsync(session, step.Table, cancellationToken);
+        long marked = await _sets.CountSetAsync(session, CleanupSetKind.Staging, step.Table, cancellationToken);
+        long surviving = await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken);
+        if (!decidedAtPreparation && standing != marked + surviving)
+        {
+            await _journal.AppendRunLogAsync(session, runId, new List<string>
+            {
+                $"step {step.Order} {step.Table}: {choice.Chosen.Method} was refused because the table holds {standing:N0} row(s) while the run marked {marked:N0} and holds back {surviving:N0}, so {standing - marked - surviving:N0} row(s) the plan never reached would be emptied with the rest"
+            }, cancellationToken);
+            return -1;
+        }
+
+        var keys = await _schema.ReadKeysReferencingAsync(session, step.Table, cancellationToken);
+        try
+        {
+            await _journal.RecordDroppedKeysAsync(session, runId, keys, cancellationToken);
+            foreach (var key in keys)
+            {
+                await _schema.RunSchemaScriptAsync(session, $"ALTER TABLE {Quote(key.ParentTable)} DROP CONSTRAINT {Quote(key.Name)};", cancellationToken);
+            }
+
+            await _schema.RunSchemaScriptAsync(session, $@"
+DROP TABLE IF EXISTS {Quote(survivors)};
+SELECT t.* INTO {Quote(survivors)} FROM {Quote(step.Table)} t
+WHERE EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = t.Id);
+TRUNCATE TABLE {Quote(step.Table)};
+INSERT INTO {Quote(step.Table)} WITH (TABLOCK) SELECT * FROM {Quote(survivors)};
+DROP TABLE {Quote(survivors)};", cancellationToken);
+            await RestoreDroppedKeysAsync(session, runId, keys, cancellationToken);
+            long carried = await _data.CountRowsAsync(session, step.Table, cancellationToken);
+            await _journal.MarkStepAsync(session, null, runId, step.Order, "done", planned, standing - carried, choice.Explain(), cancellationToken);
+            return standing - carried;
+        }
+        catch (Exception refused) when (_errors.Classify(refused) != CleanupDbFailure.NotFromDatabase)
+        {
+            await RestoreDroppedKeysAsync(session, runId, keys, cancellationToken);
+            await _journal.AppendRunLogAsync(session, runId, new List<string>
+            {
+                $"step {step.Order} {step.Table}: {choice.Chosen.Method} failed and the rows are deleted in batches instead, the foreign keys were put back: {refused.Message}"
+            }, cancellationToken);
+            return -1;
+        }
+    }
+
+    private async Task RestoreDroppedKeysAsync(ICleanupDbSession session, Guid runId, IReadOnlyList<CleanupDroppedKey> keys, CancellationToken cancellationToken)
+    {
+        foreach (var key in keys)
+        {
+            if (await _schema.ObjectExistsAsync(session, key.Name, cancellationToken))
+            {
+                continue;
+            }
+
+            await _schema.RunSchemaScriptAsync(session, key.Definition + ";", cancellationToken);
+            if (key.WasTrusted)
+            {
+                await _schema.RunSchemaScriptAsync(session, $"ALTER TABLE {Quote(key.ParentTable)} WITH CHECK CHECK CONSTRAINT {Quote(key.Name)};", cancellationToken);
+            }
+        }
+
+        await _journal.ClearDroppedKeysAsync(session, runId, cancellationToken);
+    }
+
+    private static int BatchSizeFor(SchemaIntrospectionResult introspection, string table, int batchSize)
     {
         int cascades = introspection.ForeignKeys.Count(key =>
             string.Equals(key.ReferencedTable, table, StringComparison.OrdinalIgnoreCase)
             && !key.IsSelfReference
             && !key.IsDisabled
             && string.Equals(key.DeleteAction, "CASCADE", StringComparison.OrdinalIgnoreCase));
-        return cascades >= HeavyCascadeThreshold ? HeavyCascadeBatchSize : BatchSize;
+        return cascades >= HeavyCascadeThreshold ? HeavyCascadeBatchSize : batchSize;
     }
 
     private static IReadOnlyCollection<string> ContentTriggersOf(CleanupPlan plan, string table)
@@ -1587,6 +1819,50 @@ public sealed class CleanupExecutor : ICleanupExecutor
         return held;
     }
 
+    private async Task<IReadOnlyList<string>> TakeIndexesOffAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        string table,
+        CancellationToken cancellationToken)
+    {
+        var names = await _schema.ReadNonClusteredIndexNamesAsync(session, table, cancellationToken);
+        var taken = new List<string>();
+        foreach (string name in names)
+        {
+            await _journal.RecordSchemaChangeAsync(
+                session,
+                runId,
+                table + "." + name,
+                IndexHoldChangeKind,
+                $"ALTER INDEX {Quote(name)} ON {Quote(table)} REBUILD;",
+                cancellationToken);
+            await _schema.RunSchemaScriptAsync(session, $"ALTER INDEX {Quote(name)} ON {Quote(table)} DISABLE;", cancellationToken);
+            taken.Add(name);
+        }
+
+        return taken;
+    }
+
+    private async Task PutIndexesBackAsync(
+        ICleanupDbSession session,
+        Guid runId,
+        string table,
+        IReadOnlyList<string> names,
+        CancellationToken cancellationToken)
+    {
+        if (names.Count == 0)
+        {
+            return;
+        }
+
+        var pending = await _journal.ReadPendingSchemaChangesAsync(session, runId, new[] { IndexHoldChangeKind }, cancellationToken);
+        foreach (var change in pending.Where(entry => names.Any(name => string.Equals(entry.ObjectName, table + "." + name, StringComparison.OrdinalIgnoreCase))))
+        {
+            await _schema.RunSchemaScriptAsync(session, change.RevertScript, cancellationToken);
+            await _journal.MarkSchemaChangeRevertedAsync(session, change.Id, cancellationToken);
+        }
+    }
+
     private async Task ReleaseContentTriggersAsync(
         ICleanupDbSession session,
         Guid runId,
@@ -1624,13 +1900,61 @@ public sealed class CleanupExecutor : ICleanupExecutor
         CleanupProfile profile,
         bool suspendTriggers,
         IReadOnlyCollection<string> holdBackTriggers,
+        HashSet<string> holdingBack,
+        HashSet<string> partitioned,
+        HashSet<string> aligned,
+        HashSet<string> carriedWhole,
         CancellationToken cancellationToken)
     {
         long affected = 0;
 
-        string heldBack = await _schema.HasRowsAsync(session, KeepPrefix + step.Table, cancellationToken)
+        string heldBack = holdingBack.Contains(KeepPrefix + step.Table)
             ? $"NOT EXISTS (SELECT 1 FROM {Quote(KeepPrefix + step.Table)} h WHERE h.Id = t.Id)"
             : string.Empty;
+        var choice = CleanupMethodCatalogue.Default.Choose(new CleanupMethodContext(
+            step,
+            profile,
+            introspection,
+            heldBack.Length > 0,
+            ProtectedIds(profile, step.Table).Count > 0 || CascadeOnlyScope(profile, step.Table).ProtectedIds.Count > 0,
+            introspection.Triggers.Any(trigger => string.Equals(trigger.Table, step.Table, StringComparison.OrdinalIgnoreCase) && trigger.FiresOnDelete && !trigger.IsDisabled),
+            heldBack.Length > 0 ? await _sets.CountSetAsync(session, CleanupSetKind.Keep, step.Table, cancellationToken) : 0,
+            KeysPointingAt(introspection, step.Table).Count,
+            RowsInChildTablesOf(introspection, step.Table),
+            !await _schema.HasGeneratedColumnsAsync(session, step.Table, cancellationToken),
+            (await _schema.ReadNonClusteredIndexNamesAsync(session, step.Table, cancellationToken)).Count,
+            partitioned.Contains(step.Table),
+            aligned.Contains(step.Table),
+            planned));
+        var takenOff = choice.Chosen.Strategy == CleanupStrategy.BatchedDeleteWithoutIndexes
+            ? await TakeIndexesOffAsync(session, runId, step.Table, cancellationToken)
+            : new List<string>();
+        if (choice.Chosen.Strategy == CleanupStrategy.ReloadSurvivors)
+        {
+            long carried = await ReloadSurvivorsAsync(session, runId, step, planned, choice, false, cancellationToken);
+            if (carried >= 0)
+            {
+                return carried;
+            }
+        }
+
+        if (choice.Chosen.Strategy == CleanupStrategy.Truncate && !partitioned.Contains(step.Table))
+        {
+            long standing = await _data.CountRowsAsync(session, step.Table, cancellationToken);
+            try
+            {
+                await _schema.RunSchemaScriptAsync(session, $"TRUNCATE TABLE {Quote(step.Table)};", cancellationToken);
+                await _journal.MarkStepAsync(session, null, runId, step.Order, "done", planned, standing, "emptied in one operation", cancellationToken);
+                return standing;
+            }
+            catch (Exception refused) when (_errors.Classify(refused) != CleanupDbFailure.NotFromDatabase)
+            {
+                await _journal.AppendRunLogAsync(session, runId, new List<string>
+                {
+                    $"step {step.Order} {step.Table}: {choice.Chosen.Method} was refused by the server and the rows are deleted in batches instead: {refused.Message}"
+                }, cancellationToken);
+            }
+        }
         if (step.Action == CleanupAction.DeleteAllRows && !step.UsesStaging)
         {
             var plainConditions = new List<string>();
@@ -1645,7 +1969,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             {
                 var plainSession = session;
                 await using var plainTransaction = await plainSession.BeginTransactionAsync(cancellationToken);
-                long plainBatch = await _data.DeleteBatchAsync(plainSession, plainTransaction, step.Table, plainScope, plainExcludeKeep, BatchSizeFor(introspection, step.Table), cancellationToken);
+                long plainBatch = await _data.DeleteBatchAsync(plainSession, plainTransaction, step.Table, plainScope, plainExcludeKeep, BatchSizeFor(introspection, step.Table, BatchSize), cancellationToken);
                 affected += plainBatch;
                 await _journal.MarkStepAsync(plainSession, plainTransaction, runId, step.Order, plainBatch == 0 ? "done" : "running", planned, affected, null, cancellationToken);
                 await plainTransaction.CommitAsync(cancellationToken);
@@ -1671,7 +1995,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             var keptParents = step.Table.StartsWith("Sys", StringComparison.OrdinalIgnoreCase) && step.Column is not null && step.ParentTable is not null
                 ? KeptRowIds(profile, step.ParentTable)
                 : new List<string>();
-            int? batchSize = step.Strategy == CleanupStrategy.SingleStatement && step.SelfReferenceColumn is null ? null : BatchSizeFor(introspection, step.Table);
+            int? batchSize = step.Strategy == CleanupStrategy.SingleStatement && step.SelfReferenceColumn is null ? null : BatchSizeFor(introspection, step.Table, BatchSize);
 
             var request = new CleanupDeleteBySetRequest(
                 step.Table,
@@ -1703,6 +2027,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             finally
             {
                 await ReleaseContentTriggersAsync(session, runId, step.Table, heldTriggers, cancellationToken);
+                await PutIndexesBackAsync(session, runId, step.Table, takenOff, cancellationToken);
             }
 
             return affected;
@@ -1861,6 +2186,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         SchemaIntrospectionResult introspection,
         CleanupProfile profile,
         CleanupPlanStep step,
+        HashSet<string> present,
         CancellationToken cancellationToken)
     {
         if (step.Action == CleanupAction.CollectUnusedBlobs)
@@ -1880,7 +2206,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 return 0;
             }
             string parentSet = StagingPrefix + step.ParentTable;
-            if (!await _schema.ObjectExistsAsync(session, parentSet, cancellationToken))
+            if (!present.Contains(parentSet))
             {
                 return 0;
             }
@@ -1895,7 +2221,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             _ => StagingPrefix + (step.ParentTable ?? string.Empty)
         };
 
-        if (string.IsNullOrEmpty(staging) || !await _schema.ObjectExistsAsync(session, staging, cancellationToken))
+        if (string.IsNullOrEmpty(staging) || !present.Contains(staging))
         {
             return 0;
         }
@@ -1935,8 +2261,10 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 string.Equals(before.Fingerprint, after.Fingerprint, StringComparison.OrdinalIgnoreCase) ? "identical" : "fingerprint differs"),
             new("I3 no new orphans by foreign key",
                 after.Orphans <= before.Orphans,
-                $"orphan rows do not grow, counted across every foreign key including the disabled ones and across references resolved from platform metadata (before {before.Orphans})",
-                $"{after.Orphans} after the run")
+                profile.CountOrphansAroundTheRun
+                    ? $"orphan rows do not grow, counted across every foreign key including the disabled ones and across references resolved from platform metadata (before {before.Orphans})"
+                    : "not checked: counting the rows left pointing at nothing is turned off for this run, so nothing is known about their number",
+                profile.CountOrphansAroundTheRun ? $"{after.Orphans} after the run" : "not counted")
         };
 
         long leftovers = 0;
@@ -2949,7 +3277,6 @@ public sealed class CleanupExecutor : ICleanupExecutor
         }
     }
 }
-
 
 
 

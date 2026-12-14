@@ -16,6 +16,118 @@ public sealed class MsSqlCleanupSchemaRepository : ICleanupSchemaRepository
         return value is not null && value is not DBNull;
     }
 
+    public async Task<IReadOnlyCollection<string>> ReadObjectNamesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var command = new SqlCommand(
+            "SELECT name FROM sys.tables WHERE SCHEMA_NAME(schema_id) = 'dbo' UNION ALL SELECT name FROM sys.views WHERE SCHEMA_NAME(schema_id) = 'dbo'",
+            connection)
+        { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        return names;
+    }
+
+    public async Task<IReadOnlyList<CleanupDroppedKey>> ReadKeysReferencingAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT fk.name,
+       parent_table = OBJECT_NAME(fk.parent_object_id),
+       referenced_table = OBJECT_NAME(fk.referenced_object_id),
+       was_trusted = CASE WHEN fk.is_not_trusted = 0 AND fk.is_disabled = 0 THEN 1 ELSE 0 END,
+       definition = 'ALTER TABLE ' + QUOTENAME(OBJECT_NAME(fk.parent_object_id))
+           + ' WITH NOCHECK ADD CONSTRAINT ' + QUOTENAME(fk.name) + ' FOREIGN KEY ('
+           + (SELECT STRING_AGG(QUOTENAME(pc.name) COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)
+              FROM sys.foreign_key_columns fkc
+              JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
+              WHERE fkc.constraint_object_id = fk.object_id)
+           + ') REFERENCES ' + QUOTENAME(OBJECT_NAME(fk.referenced_object_id)) + ' ('
+           + (SELECT STRING_AGG(QUOTENAME(rc.name) COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)
+              FROM sys.foreign_key_columns fkc
+              JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
+              WHERE fkc.constraint_object_id = fk.object_id)
+           + ')'
+           + CASE WHEN fk.delete_referential_action_desc <> 'NO_ACTION' THEN ' ON DELETE ' + REPLACE(fk.delete_referential_action_desc, '_', ' ') ELSE '' END
+           + CASE WHEN fk.update_referential_action_desc <> 'NO_ACTION' THEN ' ON UPDATE ' + REPLACE(fk.update_referential_action_desc, '_', ' ') ELSE '' END
+FROM sys.foreign_keys fk
+WHERE fk.referenced_object_id = OBJECT_ID(@table) AND fk.parent_object_id <> fk.referenced_object_id";
+        var keys = new List<CleanupDroppedKey>();
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@table", table);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            keys.Add(new CleanupDroppedKey(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(4), reader.GetInt32(3) == 1));
+        }
+
+        return keys;
+    }
+
+    public async Task<IReadOnlyCollection<string>> ReadNonClusteredIndexNamesAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT i.name FROM sys.indexes i
+WHERE i.object_id = OBJECT_ID(@table) AND i.type_desc = 'NONCLUSTERED'
+  AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.is_disabled = 0";
+        var names = new List<string>();
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@table", table);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        return names;
+    }
+
+    public async Task<bool> HasGeneratedColumnsAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        const string sql = @"
+SELECT COUNT(*) FROM sys.columns
+WHERE object_id = OBJECT_ID(@table) AND (is_computed = 1 OR is_identity = 1 OR is_rowguidcol = 1)";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@table", table);
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return value is int count && count > 0;
+    }
+
+    public async Task<IReadOnlyCollection<string>> ReadPartitionedTablesAsync(ICleanupDbSession session, bool onlyWithAlignedIndexes, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        string sql = onlyWithAlignedIndexes
+            ? @"SELECT t.name
+FROM sys.tables t
+JOIN sys.indexes i ON i.object_id = t.object_id AND i.index_id IN (0, 1)
+WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND i.data_space_id IN (SELECT data_space_id FROM sys.partition_schemes)
+GROUP BY t.name, t.object_id
+HAVING NOT EXISTS (
+    SELECT 1 FROM sys.indexes o
+    WHERE o.object_id = t.object_id AND o.index_id > 1
+      AND o.data_space_id NOT IN (SELECT data_space_id FROM sys.partition_schemes))"
+            : @"SELECT t.name
+FROM sys.tables t
+JOIN sys.indexes i ON i.object_id = t.object_id AND i.index_id IN (0, 1)
+WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND i.data_space_id IN (SELECT data_space_id FROM sys.partition_schemes)";
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            names.Add(reader.GetString(0));
+        }
+
+        return names;
+    }
+
     public async Task<bool> HasRowsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default)
     {
         if (!await ObjectExistsAsync(session, name, cancellationToken))

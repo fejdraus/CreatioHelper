@@ -156,7 +156,9 @@ public static class CleanupRunCommand
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             (stored.LogTables ?? new List<string>()).ToList(),
-            CleanupRowFilter.FromOptions(stored.Options));
+            CleanupRowFilter.FromOptions(stored.Options),
+            null,
+            !stored.Options.TryGetValue("CountOrphansAroundTheRun", out var counting) || counting != "0");
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))

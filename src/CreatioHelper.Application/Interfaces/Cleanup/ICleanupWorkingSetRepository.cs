@@ -23,6 +23,8 @@ public interface ICleanupWorkingSetRepository
 
     Task<long> PushEdgeAsync(ICleanupDbSession session, CleanupPushEdgeRequest request, CancellationToken cancellationToken = default);
 
+    Task<long> SeedSurvivorsOfCoveredParentAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default);
+
     Task<long> SeedKeptRowsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
 
     Task<long> SeedKeptRowsByDateAsync(ICleanupDbSession session, string table, CleanupRowFilter filter, CancellationToken cancellationToken = default);
@@ -52,6 +54,8 @@ public interface ICleanupWorkingSetRepository
     Task ReleaseSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
 
     Task<string> ReleaseAllSetsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyCollection<string>> ReadNonEmptySetsAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<string>> ReadSetTablesAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default);
 }

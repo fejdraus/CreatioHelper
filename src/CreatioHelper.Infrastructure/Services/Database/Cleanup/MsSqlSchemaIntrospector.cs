@@ -70,6 +70,7 @@ ORDER BY t.name, i.index_id";
         await ExecuteAsync(connection, "SET ANSI_NULLS ON; SET QUOTED_IDENTIFIER ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; SET CONCAT_NULL_YIELDS_NULL ON; SET ARITHABORT ON; SET NUMERIC_ROUNDABORT OFF;", cancellationToken);
 
         string serverVersion = connection.ServerVersion ?? "unknown";
+        var engine = await ReadEngineAsync(connection, serverVersion, cancellationToken);
         string fingerprint = Convert.ToString(await ScalarAsync(connection, CleanupFingerprint.Sql, cancellationToken)) ?? string.Empty;
         var lookups = await ReadLookupSchemasAsync(connection, cancellationToken);
         progress?.Report(4);
@@ -126,7 +127,27 @@ ORDER BY t.name, i.index_id";
             carriers,
             sweep,
             images,
-            blobStores);
+            blobStores,
+            engine);
+    }
+
+    private static async Task<CleanupEngineCapabilities> ReadEngineAsync(SqlConnection connection, string serverVersion, CancellationToken cancellationToken)
+    {
+        const string sql = @"
+SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')),
+       CONVERT(int, SERVERPROPERTY('EngineEdition')),
+       CONVERT(nvarchar(256), SERVERPROPERTY('Edition'))";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 30 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return CleanupEngineCapabilities.ForMsSql(serverVersion, 0, "unknown");
+        }
+
+        string version = reader.IsDBNull(0) ? serverVersion : reader.GetString(0);
+        int engineEdition = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+        string edition = reader.IsDBNull(2) ? "unknown" : reader.GetString(2);
+        return CleanupEngineCapabilities.ForMsSql(version, engineEdition, edition);
     }
 
     private static async Task<List<CleanupSectionInfo>> ReadSectionsAsync(SqlConnection connection, CancellationToken cancellationToken)

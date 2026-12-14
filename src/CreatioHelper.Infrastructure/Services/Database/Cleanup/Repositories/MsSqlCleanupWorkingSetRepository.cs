@@ -284,14 +284,28 @@ WHERE c.{Quote(column)} IS NOT NULL AND p.Id IS NULL{filter}
             childKeep += $" AND (c.{Quote(request.Column)} IS NULL OR c.{Quote(request.Column)} NOT IN ({stayingIds}))";
         }
 
+        string distinct = request.IdIsUnique ? string.Empty : "DISTINCT ";
         string sql = $@"
 INSERT INTO {Quote(NameOf(CleanupSetKind.Pending, request.Table))} (Id)
-SELECT DISTINCT c.Id
+SELECT {distinct}c.Id
 FROM {Quote(request.Table)} c
 JOIN {Quote(NameOf(CleanupSetKind.Frontier, request.ParentTable))} f ON f.Id = c.{Quote(request.Column)}
 WHERE NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Staging, request.Table))} d WHERE d.Id = c.Id)
   AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Pending, request.Table))} q WHERE q.Id = c.Id)
   AND NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, request.Table))} h WHERE h.Id = c.Id){filter}{childKeep}";
+        return await ExecuteAsync(session, sql, cancellationToken);
+    }
+
+    public async Task<long> SeedSurvivorsOfCoveredParentAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default)
+    {
+        string sql = $@"
+INSERT INTO {Quote(NameOf(CleanupSetKind.Keep, table))} (Id)
+SELECT DISTINCT c.Id
+FROM {Quote(table)} c
+WHERE NOT EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, table))} h WHERE h.Id = c.Id)
+  AND (c.{Quote(column)} IS NULL
+       OR EXISTS (SELECT 1 FROM {Quote(NameOf(CleanupSetKind.Keep, parentTable))} k WHERE k.Id = c.{Quote(column)})
+       OR NOT EXISTS (SELECT 1 FROM {Quote(parentTable)} p WHERE p.Id = c.{Quote(column)}))";
         return await ExecuteAsync(session, sql, cancellationToken);
     }
 
@@ -474,6 +488,31 @@ GROUP BY t.name";
         }
 
         return note;
+    }
+
+    public async Task<IReadOnlyCollection<string>> ReadNonEmptySetsAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        string prefix = PrefixOf(kind);
+        string sql = $@"
+DECLARE @sql nvarchar(max) = N'';
+SELECT @sql = @sql + N'SELECT held = ''' + REPLACE(t.name, '''', '''''') + N''' WHERE EXISTS (SELECT 1 FROM ' + QUOTENAME(t.name) + N') UNION ALL '
+FROM sys.tables t
+WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND t.name LIKE '{prefix}%';
+IF @sql <> N''
+BEGIN
+    SET @sql = LEFT(@sql, LEN(@sql) - 10);
+    EXEC sp_executesql @sql;
+END";
+        var held = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            held.Add(reader.GetString(0));
+        }
+
+        return held;
     }
 
     public async Task<IReadOnlyList<string>> ReadSetTablesAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default)

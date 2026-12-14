@@ -97,6 +97,72 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
+    public async Task TurningOffTheOrphanCountSaysSoInsteadOfClaimingTheCheckPassed()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
+
+        var counted = await db.ExecuteAsync(plan);
+
+        var orphanCheck = counted.Invariants.Single(i => i.Name.StartsWith("I3", StringComparison.Ordinal));
+        Assert.Contains("orphan rows do not grow", orphanCheck.Expectation, StringComparison.Ordinal);
+        Assert.DoesNotContain(counted.Notes, note => note.Contains("does not count the rows left pointing at nothing", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ARunWithTheOrphanCountOffReportsItAsNotCheckedAndDeletesTheSameRows()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
+
+        var result = await db.ExecuteAsync(plan, db.Profile() with { CountOrphansAroundTheRun = false });
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        var orphanCheck = result.Invariants.Single(i => i.Name.StartsWith("I3", StringComparison.Ordinal));
+        Assert.Contains("not checked", orphanCheck.Expectation, StringComparison.Ordinal);
+        Assert.Equal("not counted", orphanCheck.Observed);
+        Assert.Contains(result.Notes, note => note.Contains("does not count the rows left pointing at nothing", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ATableNothingPointsAtIsEmptiedInOneOperationInsteadOfBatches()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(20003);
+        await db.SqlAsync($"ALTER TABLE [{db.Child}] DROP CONSTRAINT [{await db.ForeignKeyNameAsync()}]");
+        await db.CreateUpdateAuditAsync();
+        var plan = await db.PlanAsync(db.Step(1, db.Child) with { Strategy = CleanupStrategy.Truncate });
+
+        var result = await db.ExecuteAsync(plan, nullable: false);
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(20006, result.RowsAffected);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}]"));
+        Assert.Equal("emptied in one operation", (string?)await db.ScalarAsync(
+            $"SELECT TOP (1) Message FROM _ch_cleanup_step WHERE TableName = '{db.Child}' AND Message IS NOT NULL"));
+    }
+
+    [SkippableFact]
+    public async Task ATableSomethingPointsAtIsStillEmptiedInBatches()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(7);
+        var plan = await db.PlanAsync(db.Step(1, db.Parent) with { Strategy = CleanupStrategy.Truncate });
+
+        var result = await db.ExecuteAsync(plan);
+
+        Assert.Equal("done", result.Status);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Null(await db.ScalarAsync(
+            $"SELECT TOP (1) Message FROM _ch_cleanup_step WHERE TableName = '{db.Parent}' AND Message = 'emptied in one operation'"));
+    }
+
+    [SkippableFact]
     public async Task ExecutorKeepsTheNewestRowsItWasAskedForAndDeletesTheRest()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();

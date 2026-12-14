@@ -7,6 +7,16 @@ public interface ICleanupSchemaRepository
 {
     Task<bool> ObjectExistsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyCollection<string>> ReadObjectNamesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CleanupDroppedKey>> ReadKeysReferencingAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyCollection<string>> ReadNonClusteredIndexNamesAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+
+    Task<bool> HasGeneratedColumnsAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyCollection<string>> ReadPartitionedTablesAsync(ICleanupDbSession session, bool onlyWithAlignedIndexes, CancellationToken cancellationToken = default);
+
     Task<bool> HasRowsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default);
 
     Task<string> ReadFingerprintAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);

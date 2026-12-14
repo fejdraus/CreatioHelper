@@ -66,6 +66,14 @@ public static class CleanupIntrospectCommand
         double sizeMb = result.Tables.Sum(t => t.SizeMb);
 
         output.WriteLine($"Database: {result.Database} (server {result.ServerVersion})");
+        if (result.Engine is not null)
+        {
+            output.WriteLine($"Engine: {result.Engine.Describe()}");
+            foreach (string missing in result.Engine.WhatIsNotAvailable())
+            {
+                output.WriteLine($"  out of reach: {missing}");
+            }
+        }
         output.WriteLine($"Tables: {result.Tables.Count}, rows {rows:N0}, size {sizeMb:N0} MB");
         output.WriteLine($"  with schema in SysSchema: {result.Tables.Count(t => t.HasSchema)}, lookups: {result.Tables.Count(t => t.IsLookup)}");
 

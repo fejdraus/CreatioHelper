@@ -17,4 +17,5 @@ public sealed record CleanupProfile(
     IReadOnlyDictionary<string, string>? RepointTargets = null,
     IReadOnlyList<string>? DeclaredLogTables = null,
     CleanupRowFilter? RowFilter = null,
-    Guid? SettingsProfileId = null);
+    Guid? SettingsProfileId = null,
+    bool CountOrphansAroundTheRun = true);

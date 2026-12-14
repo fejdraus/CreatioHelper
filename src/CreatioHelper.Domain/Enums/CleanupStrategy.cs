@@ -5,5 +5,6 @@ public enum CleanupStrategy
     Truncate,
     ReloadSurvivors,
     BatchedDelete,
+    BatchedDeleteWithoutIndexes,
     SingleStatement
 }

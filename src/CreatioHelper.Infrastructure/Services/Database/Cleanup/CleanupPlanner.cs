@@ -184,6 +184,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
         CleanupProfile profile,
         IProgress<double>? progress)
     {
+        var engine = introspection.Engine ?? CleanupEngineCapabilities.Unknown;
         var repointTargets = profile.RepointTargets is null
             ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(profile.RepointTargets, StringComparer.OrdinalIgnoreCase);
@@ -684,12 +685,12 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
         foreach (var step in reverseSteps)
         {
-            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
         }
 
         foreach (var step in ownedSteps)
         {
-            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
         }
 
         foreach (var step in keepSteps.GroupBy(s => s.Table + "." + s.Column + "<-" + s.ParentTable, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
@@ -699,7 +700,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 warnings.Add($"{step.Table}.{step.Column} is protected by trigger {guardNames[step.Table + "." + step.Column]}: the reference is left as it is");
                 continue;
             }
-            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
         }
 
         var selfEdges = edges
@@ -732,7 +733,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                         warnings.Add($"{selfStep.Table}.{selfStep.Column} is protected by trigger {guardNames[selfStep.Table + "." + selfStep.Column]}: the self reference cannot be cleared, so the rows of this table are deleted by one statement instead of batches");
                         continue;
                     }
-                    steps.Add(Materialize(number++, selfStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                    steps.Add(Materialize(number++, selfStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
                 }
             }
 
@@ -747,18 +748,18 @@ public sealed class CleanupPlanner : ICleanupPlanner
                         warnings.Add($"{breakStep.Table}.{breakStep.Column} is protected by trigger {guardNames[breakStep.Table + "." + breakStep.Column]}: the cycle cannot be broken by clearing it");
                         continue;
                     }
-                    steps.Add(Materialize(number++, breakStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                    steps.Add(Materialize(number++, breakStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
                 }
             }
 
             foreach (var step in orphanRoots.Where(s => string.Equals(s.Table, table, StringComparison.OrdinalIgnoreCase)))
             {
-                steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
             }
 
             foreach (var step in linkSteps.Where(s => string.Equals(s.Table, table, StringComparison.OrdinalIgnoreCase)))
             {
-                steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
             }
 
             if (protectedSelfReference.ContainsKey(table))
@@ -779,7 +780,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                     {
                         continue;
                     }
-                    steps.Add(Materialize(number++, clearStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                    steps.Add(Materialize(number++, clearStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
                 }
             }
 
@@ -788,7 +789,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 var userStep = new PendingStep(table, null, null, CleanupAction.DeleteAllRows,
                     "every user except the ones the owner listed: accounts of deleted contacts and accounts that nothing in the configuration points at",
                     "SysAdminUnitTypeValue", "4");
-                steps.Add(Materialize(number++, userStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                steps.Add(Materialize(number++, userStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
             }
 
             if (accepted.Contains(table, StringComparer.OrdinalIgnoreCase) || logTables.Contains(table, StringComparer.OrdinalIgnoreCase))
@@ -799,7 +800,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                         ? "the owner marked this table to be emptied whole in the table override file"
                         : "the profile empties this class whole: journals and the state of process instances are not traced to a record";
                 var rootStep = new PendingStep(table, null, null, CleanupAction.DeleteAllRows, why);
-                steps.Add(Materialize(number++, rootStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+                steps.Add(Materialize(number++, rootStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
             }
         }
 
@@ -811,7 +812,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 warnings.Add($"{step.Table}.{step.Column} is protected by trigger {guardNames[step.Table + "." + step.Column]}: the reference is left as it is, clearing it would be rolled back by the platform");
                 continue;
             }
-            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+            steps.Add(Materialize(number++, step, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
         }
 
         foreach (var step in repointSteps.GroupBy(s => s.Table + "." + s.Column, StringComparer.OrdinalIgnoreCase).Select(g => g.First()))
@@ -824,7 +825,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
             var authorStep = deleteSet.Contains(step.Table)
                 ? step with { Reason = "rows of this table that survive the deletion keep a valid author: the reference is moved to Supervisor before the deletes, so no key can hold a delete back" }
                 : step;
-            steps.Add(Materialize(number++, authorStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference));
+            steps.Add(Materialize(number++, authorStep, tableByName, classByTable, profile, deleteSet, edges, depth, singleStatementTables, protectedSelfReference, engine));
         }
 
         steps = steps
@@ -973,6 +974,14 @@ public sealed class CleanupPlanner : ICleanupPlanner
         {
             warnings.Add($"{keepRisks.Count} reference(s) cannot hold a kept row back: the column is mandatory and the parent has no replacement, so a kept row pointing at a deleted parent is deleted with it: "
                 + string.Join(", ", keepRisks.Take(10).Select(r => $"{r.Table}.{r.Column} -> {r.ParentTable}")));
+        }
+
+        warnings.Add($"the plan is built for {engine.Describe()}");
+        var unavailable = engine.WhatIsNotAvailable();
+        if (unavailable.Count > 0)
+        {
+            warnings.Add($"{unavailable.Count} way(s) of deleting faster are out of reach on this server, so the plan does not use them: "
+                + string.Join("; ", unavailable));
         }
 
         return new CleanupPlan(
@@ -1221,13 +1230,14 @@ public sealed class CleanupPlanner : ICleanupPlanner
         List<ReferenceEdge> edges,
         Dictionary<string, int> depth,
         HashSet<string> singleStatement,
-        Dictionary<string, string> protectedSelf)
+        Dictionary<string, string> protectedSelf,
+        CleanupEngineCapabilities engine)
     {
         var info = tableByName.TryGetValue(step.Table, out var table) ? table : null;
         var cls = classByTable.TryGetValue(step.Table, out var found) ? found.Class : CleanupTableClass.Unknown;
         long rows = info?.Rows ?? 0;
         double sizeMb = info?.SizeMb ?? 0;
-        var strategy = ChooseStrategy(step, rows, edges, profile, out string strategyReason);
+        var strategy = ChooseStrategy(step, rows, edges, profile, engine, out string strategyReason);
         if (singleStatement.Contains(step.Table) && step.Action is CleanupAction.DeleteLinkedRows or CleanupAction.DeleteAllRows or CleanupAction.DeleteOrphans)
         {
             strategy = CleanupStrategy.SingleStatement;
@@ -1259,6 +1269,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
         long rows,
         List<ReferenceEdge> edges,
         CleanupProfile profile,
+        CleanupEngineCapabilities engine,
         out string reason)
     {
         if (step.Action is CleanupAction.RepointToSupervisor or CleanupAction.SetNull or CleanupAction.ClearOrphanReference)
@@ -1269,16 +1280,27 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
         bool hasIncoming = edges.Any(e => string.Equals(e.ParentTable, step.Table, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(e.ChildTable, step.Table, StringComparison.OrdinalIgnoreCase)
-            && e.FromForeignKey
-            && !e.IsDisabled);
+            && e.FromForeignKey);
         if (hasIncoming)
         {
-            reason = "batched delete: enabled foreign keys point at this table, so truncate is refused by the server";
+            reason = "batched delete: foreign keys point at this table, and the server refuses to empty it in one operation while any of them exists, even disabled";
+            return CleanupStrategy.BatchedDelete;
+        }
+
+        if (step.Action == CleanupAction.DeleteAllRows && step.FilterColumn is not null)
+        {
+            reason = $"batched delete: the step takes only the rows where {step.FilterColumn} is {step.FilterValue}, and emptying the table in one operation would take the rest with them";
             return CleanupStrategy.BatchedDelete;
         }
 
         if (step.Action == CleanupAction.DeleteAllRows && !profile.KeepIds.ContainsKey(step.Table))
         {
+            if (!engine.CanTruncate)
+            {
+                reason = $"batched delete: every row is deleted and no enabled foreign key points at this table, but {engine.Engine} {engine.Version} cannot empty a table in one operation";
+                return CleanupStrategy.BatchedDelete;
+            }
+
             reason = "truncate: every row is deleted and no enabled foreign key points at this table";
             return CleanupStrategy.Truncate;
         }

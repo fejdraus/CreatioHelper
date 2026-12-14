@@ -317,6 +317,18 @@ public sealed partial class CleanupViewModel : ObservableObject
     }
 
     [ObservableProperty]
+    private bool _countOrphansAroundTheRun = true;
+
+    partial void OnCountOrphansAroundTheRunChanged(bool value)
+    {
+        MarkOptionTouched("CountOrphansAroundTheRun");
+        MarkDecisionsChanged();
+        Report(value
+            ? "the run counts the rows left pointing at nothing before it starts and after it ends, so the report can say whether their number grew: on a large database this reads every foreign key twice and can take hours"
+            : "the run does not count the rows left pointing at nothing: it starts sooner and ends sooner, and the report cannot say whether their number grew");
+    }
+
+    [ObservableProperty]
     private CleanupSectionRow? _selectedSection;
 
     [ObservableProperty]
@@ -2219,6 +2231,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             ["EmptyLogTables"] = EmptyLogTables ? "1" : "0",
             ["EmptyProcessState"] = EmptyProcessState ? "1" : "0",
             ["CollectOrphans"] = CollectOrphans ? "1" : "0",
+            ["CountOrphansAroundTheRun"] = CountOrphansAroundTheRun ? "1" : "0",
             [ChosenProfileOption] = _appliedProfileId == Guid.Empty ? string.Empty : _appliedProfileId.ToString()
         };
         WriteRowFilterOptions(options);
@@ -2259,6 +2272,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         if (options.TryGetValue("EmptyProcessState", out var state))
         {
             EmptyProcessState = state == "1";
+        }
+
+        if (options.TryGetValue("CountOrphansAroundTheRun", out var counting))
+        {
+            CountOrphansAroundTheRun = counting != "0";
         }
 
         if (options.TryGetValue("CollectOrphans", out var orphans))
@@ -3948,6 +3966,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         EmptyLogTables = false;
         EmptyProcessState = false;
         CollectOrphans = false;
+        CountOrphansAroundTheRun = true;
         RowFilterOperator = CleanupRowFilterText.None;
         RowFilterDate = null;
         RowFilterMaxRows = string.Empty;
@@ -4633,7 +4652,8 @@ public sealed partial class CleanupViewModel : ObservableObject
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             _declaredLogs.ToList(),
             GlobalRowFilter,
-            _appliedProfileId == Guid.Empty ? null : _appliedProfileId);
+            _appliedProfileId == Guid.Empty ? null : _appliedProfileId,
+            CountOrphansAroundTheRun);
     }
 }
 

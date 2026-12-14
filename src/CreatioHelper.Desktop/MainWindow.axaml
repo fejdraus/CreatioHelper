@@ -570,7 +570,7 @@
                     <TabControl Grid.Row="1" Padding="0" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
                         <TabItem Header="Sections">
                             <Grid Margin="0,4,0,0" RowDefinitions="Auto,*">
-                                <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*">
+                                <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*">
                                     <TextBox Grid.Column="0" Width="200" PlaceholderText="search sections"
                                              Text="{Binding SectionFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
                                     <CheckBox Grid.Column="1" Margin="8,0" Content="only sections that hold rows"
@@ -584,6 +584,9 @@
                                     <CheckBox Grid.Column="4" Margin="8,0" Content="collect orphans"
                                               IsChecked="{Binding CollectOrphans, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
                                               ToolTip.Tip="Repair references that were already broken before this cleanup: delete rows whose parent is gone, clear dangling references and move the author of orphaned rows to the chosen target"/>
+                                    <CheckBox Grid.Column="5" Margin="8,0" Content="count orphans before and after"
+                                              IsChecked="{Binding CountOrphansAroundTheRun, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
+                                              ToolTip.Tip="Count the rows left pointing at nothing before the run starts and after it ends, so the report can say whether their number grew. This reads every foreign key across the whole database twice and takes hours on a large one. Turning it off changes nothing else about the run"/>
                                 </Grid>
                                 <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
                                     <DataGrid x:Name="SectionsGrid" ItemsSource="{Binding VisibleSectionRows}" SelectedItem="{Binding SelectedSection, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">
