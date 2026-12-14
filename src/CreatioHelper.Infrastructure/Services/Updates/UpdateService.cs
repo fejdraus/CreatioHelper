@@ -96,6 +96,11 @@ public class UpdateService : IUpdateService, IDisposable
 
     private async void OnTimer(object? _)
     {
+        if (_state is UpdateState.Checking or UpdateState.Downloading or UpdateState.Ready)
+        {
+            return;
+        }
+
         var settings = _settingsManager.Load();
         if (!settings.UpdateCheckEnabled)
         {
@@ -121,21 +126,26 @@ public class UpdateService : IUpdateService, IDisposable
 
         try
         {
-            var settings = _settingsManager.Load();
-            if (!settings.UpdateCheckEnabled)
+            if (_state is UpdateState.Ready)
             {
-                SetState(new UpdateState.Disabled());
                 return;
             }
 
-            SetState(new UpdateState.Checking());
+            var settings = _settingsManager.Load();
+            if (!settings.UpdateCheckEnabled)
+            {
+                SetCheckState(new UpdateState.Disabled());
+                return;
+            }
+
+            SetCheckState(new UpdateState.Checking());
 
             var channel = channelOverride ?? settings.UpdateChannel;
             var release = await FetchTopReleaseAsync(channel, ct).ConfigureAwait(false);
             if (release is null)
             {
                 LastSeenVersion = null;
-                SetState(new UpdateState.Idle(NotAvailable: explicitly));
+                SetCheckState(new UpdateState.Idle(NotAvailable: explicitly));
                 return;
             }
 
@@ -144,17 +154,17 @@ public class UpdateService : IUpdateService, IDisposable
             if (!NuGetVersion.TryParse(CurrentVersion, out var current))
             {
                 _output.WriteLine($"[WARNING] Cannot parse current version '{CurrentVersion}', skipping update check.");
-                SetState(new UpdateState.Idle());
+                SetCheckState(new UpdateState.Idle());
                 return;
             }
 
             if (release.Version <= current)
             {
-                SetState(new UpdateState.Idle(NotAvailable: explicitly));
+                SetCheckState(new UpdateState.Idle(NotAvailable: explicitly));
                 return;
             }
 
-            SetState(new UpdateState.Available(
+            SetCheckState(new UpdateState.Available(
                 Version: release.Version.ToString(),
                 ReleaseUrl: release.HtmlUrl,
                 AssetUrl: release.AssetUrl,
@@ -162,7 +172,7 @@ public class UpdateService : IUpdateService, IDisposable
         }
         catch
         {
-            SetState(new UpdateState.Idle());
+            SetCheckState(new UpdateState.Idle());
             throw;
         }
         finally
@@ -366,6 +376,16 @@ del ""%~f0""
         {
             _output.WriteLine($"[ERROR] Failed to open release page {url}: {ex.Message}");
         }
+    }
+
+    private void SetCheckState(UpdateState newState)
+    {
+        if (_state is UpdateState.Downloading or UpdateState.Ready)
+        {
+            return;
+        }
+
+        SetState(newState);
     }
 
     private void SetState(UpdateState newState)
