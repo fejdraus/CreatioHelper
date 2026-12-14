@@ -436,6 +436,10 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 }
             }
             await RevertIndexChangesAsync(session, runId, notes, cancellationToken);
+            var stillDisabled = await _schema.ReadDisabledIndexesAsync(session, cancellationToken);
+            notes.Add(stillDisabled.Count == 0
+                ? "every index the run took off is back: the database carries no disabled nonclustered index"
+                : $"WARNING: {stillDisabled.Count:N0} nonclustered index(es) are still disabled after the run and searches by them will be slow until they are rebuilt: {string.Join(", ", stillDisabled.Take(8).Select(index => index.Table + "." + index.Index))}");
             await _journal.CloseRunAsync(session, runId, "done", cancellationToken);
         }
 
@@ -1926,9 +1930,6 @@ DROP TABLE {Quote(survivors)};", cancellationToken);
             partitioned.Contains(step.Table),
             aligned.Contains(step.Table),
             planned));
-        var takenOff = choice.Chosen.Strategy == CleanupStrategy.BatchedDeleteWithoutIndexes
-            ? await TakeIndexesOffAsync(session, runId, step.Table, cancellationToken)
-            : new List<string>();
         if (choice.Chosen.Strategy == CleanupStrategy.ReloadSurvivors)
         {
             long carried = await ReloadSurvivorsAsync(session, runId, step, planned, choice, false, cancellationToken);
@@ -2008,6 +2009,9 @@ DROP TABLE {Quote(survivors)};", cancellationToken);
                 keptParents,
                 batchSize);
             var heldTriggers = await HoldBackContentTriggersAsync(session, runId, step.Table, holdBackTriggers, cancellationToken);
+            var takenOff = choice.Chosen.Strategy == CleanupStrategy.BatchedDeleteWithoutIndexes
+                ? await TakeIndexesOffAsync(session, runId, step.Table, cancellationToken)
+                : new List<string>();
             try
             {
                 while (true)
@@ -2016,7 +2020,7 @@ DROP TABLE {Quote(survivors)};", cancellationToken);
                     await using var transaction = await setSession.BeginTransactionAsync(cancellationToken);
                     long batch = await _data.DeleteBatchBySetAsync(setSession, transaction, request, cancellationToken);
                     affected += batch;
-                    await _journal.MarkStepAsync(setSession, transaction, runId, step.Order, batch == 0 ? "done" : "running", planned, affected, null, cancellationToken);
+                    await _journal.MarkStepAsync(setSession, transaction, runId, step.Order, batch == 0 ? "done" : "running", planned, affected, batch == 0 ? choice.Explain() : null, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                     if (batch == 0)
                     {

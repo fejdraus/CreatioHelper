@@ -7,9 +7,9 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup.Methods;
 
 public sealed class BatchedDeleteWithoutIndexesMethod : ICleanupDeleteMethod
 {
-    private const long RowsPerMillisecond = 250;
+    private const double MicrosecondsPerRow = 2.8;
 
-    private const long WorthItBelowThisShareOfTheTable = 2;
+    private const double MicrosecondsPerSurvivingRowPerIndex = 0.68;
 
     public string Name => "deleting the rows in batches with the nonclustered indexes taken off";
 
@@ -26,7 +26,9 @@ public sealed class BatchedDeleteWithoutIndexesMethod : ICleanupDeleteMethod
 
     public long EstimateMilliseconds(CleanupMethodContext context)
     {
-        return context.PlannedRows / RowsPerMillisecond;
+        double deleting = context.PlannedRows * MicrosecondsPerRow;
+        double rebuilding = (double)context.SurvivingRows * context.NonClusteredIndexes * MicrosecondsPerSurvivingRowPerIndex;
+        return (long)((deleting + rebuilding) / 1000);
     }
 
     public CleanupMethodVerdict Decide(CleanupMethodContext context)
@@ -36,13 +38,12 @@ public sealed class BatchedDeleteWithoutIndexesMethod : ICleanupDeleteMethod
             return CleanupMethodVerdict.No(Name, Strategy, Rank, "the table carries no nonclustered index, so there is nothing to take off");
         }
 
-        long standing = context.PlannedRows + context.SurvivingRows;
-        if (standing > 0 && context.PlannedRows * WorthItBelowThisShareOfTheTable < standing)
+        if (context.HasLiveDeleteTrigger)
         {
-            return CleanupMethodVerdict.No(Name, Strategy, Rank, $"the step takes {context.PlannedRows:N0} of {standing:N0} row(s), too few for rebuilding {context.NonClusteredIndexes} index(es) afterwards to pay for itself");
+            return CleanupMethodVerdict.No(Name, Strategy, Rank, "a live delete trigger reads the table while the rows go, and it cannot be trusted to work with the indexes off");
         }
 
         return CleanupMethodVerdict.Yes(Name, Strategy, Rank, EstimateMilliseconds(context),
-            $"{context.NonClusteredIndexes} nonclustered index(es) are taken off, the rows are deleted in batches and the indexes are rebuilt");
+            $"{context.NonClusteredIndexes} nonclustered index(es) are taken off, the rows are deleted in batches and the indexes are rebuilt over the {context.SurvivingRows:N0} surviving row(s)");
     }
 }

@@ -24,7 +24,8 @@ public class CleanupMethodCatalogueTests
         bool partitioned = false,
         bool aligned = false,
         IReadOnlyList<CleanupForeignKeyInfo>? keys = null,
-        CleanupEngineCapabilities? engine = null)
+        CleanupEngineCapabilities? engine = null,
+        long plannedRows = 1000)
     {
         var step = new CleanupPlanStep(1, "Lead", CleanupTableClass.Business, action, CleanupStrategy.Truncate,
             action == CleanupAction.DeleteLinkedRows ? "ParentId" : null,
@@ -49,7 +50,7 @@ public class CleanupMethodCatalogueTests
             new List<string>(),
             engine);
         return new CleanupMethodContext(step, Profile(), introspection, keepSetHoldsRows, anyRecordIsKept, hasLiveDeleteTrigger, survivingRows,
-            (keys ?? new List<CleanupForeignKeyInfo>()).Count, 0, keysCanBeDropped, nonClusteredIndexes, partitioned, aligned, 1000);
+            (keys ?? new List<CleanupForeignKeyInfo>()).Count, 0, keysCanBeDropped, nonClusteredIndexes, partitioned, aligned, plannedRows);
     }
 
     private static CleanupProfile Profile()
@@ -153,7 +154,36 @@ public class CleanupMethodCatalogueTests
     public void OnlyMethodsTheRunCanActuallyCarryOutAreOffered()
     {
         Assert.DoesNotContain(CleanupMethodCatalogue.Default.Methods, method => method is TruncatePartitionsMethod);
-        Assert.DoesNotContain(CleanupMethodCatalogue.Default.Methods, method => method is BatchedDeleteWithoutIndexesMethod);
+        Assert.Contains(CleanupMethodCatalogue.Default.Methods, method => method is BatchedDeleteWithoutIndexesMethod);
+    }
+
+    [Fact]
+    public void TakingTheIndexesOffWinsWhenTheTableCarriesManyOfThemAndMostRowsGo()
+    {
+        var context = Context(keepSetHoldsRows: true, anyRecordIsKept: true, survivingRows: 100_000, keysCanBeDropped: false, nonClusteredIndexes: 8, plannedRows: 1_000_000);
+
+        var choice = CleanupMethodCatalogue.Default.Choose(context);
+
+        Assert.Equal(CleanupStrategy.BatchedDeleteWithoutIndexes, choice.Chosen.Strategy);
+    }
+
+    [Fact]
+    public void TakingTheIndexesOffLosesWhenRebuildingThemCostsMoreThanTheDeleteSaves()
+    {
+        var context = Context(keepSetHoldsRows: true, anyRecordIsKept: true, survivingRows: 50_000_000, nonClusteredIndexes: 8, plannedRows: 1000);
+
+        var choice = CleanupMethodCatalogue.Default.Choose(context);
+
+        Assert.NotEqual(CleanupStrategy.BatchedDeleteWithoutIndexes, choice.Chosen.Strategy);
+    }
+
+    [Fact]
+    public void TakingTheIndexesOffIsRefusedWhileADeleteTriggerIsLive()
+    {
+        var verdict = new BatchedDeleteWithoutIndexesMethod().Decide(Context(hasLiveDeleteTrigger: true, nonClusteredIndexes: 8, plannedRows: 1_000_000));
+
+        Assert.False(verdict.CanRun);
+        Assert.Contains("delete trigger", verdict.Reason);
     }
 
     [Fact]

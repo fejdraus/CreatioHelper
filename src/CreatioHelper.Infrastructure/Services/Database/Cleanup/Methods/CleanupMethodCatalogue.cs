@@ -11,6 +11,7 @@ public sealed class CleanupMethodCatalogue
     {
         new TruncateWholeTableMethod(),
         new ReloadSurvivorsMethod(),
+        new BatchedDeleteWithoutIndexesMethod(),
         new BatchedDeleteMethod()
     });
 

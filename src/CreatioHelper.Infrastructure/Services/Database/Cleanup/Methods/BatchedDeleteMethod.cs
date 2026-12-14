@@ -18,11 +18,14 @@ public sealed class BatchedDeleteMethod : ICleanupDeleteMethod
         "nothing: this is what a step falls back to when no faster way fits"
     };
 
-    private const long RowsPerMillisecond = 83;
+    private const double MicrosecondsPerRow = 16.5;
+
+    private const double MicrosecondsPerRowPerIndex = 3.0;
 
     public long EstimateMilliseconds(CleanupMethodContext context)
     {
-        return context.PlannedRows / RowsPerMillisecond;
+        double perRow = MicrosecondsPerRow + (MicrosecondsPerRowPerIndex * context.NonClusteredIndexes);
+        return (long)(context.PlannedRows * perRow / 1000);
     }
 
     public CleanupMethodVerdict Decide(CleanupMethodContext context)
