@@ -26,6 +26,8 @@ public interface ICleanupJournalRepository
 
     Task MarkStepAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, Guid runId, int stepNumber, string status, long planned, long affected, string? message, CancellationToken cancellationToken = default);
 
+    Task MarkStepsAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, Guid runId, IReadOnlyCollection<int> stepNumbers, string status, long planned, long affected, string? message, CancellationToken cancellationToken = default);
+
     Task SetPhaseAsync(ICleanupDbSession session, Guid runId, string phase, CancellationToken cancellationToken = default);
 
     Task SaveBeforeAsync(ICleanupDbSession session, Guid runId, CleanupSnapshot before, CancellationToken cancellationToken = default);
@@ -54,13 +56,19 @@ public interface ICleanupJournalRepository
 
     Task RecordDroppedKeysAsync(ICleanupDbSession session, Guid runId, IReadOnlyList<CleanupDroppedKey> keys, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<CleanupDroppedKey>> ReadDroppedKeysAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
-
-    Task ClearDroppedKeysAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+    Task AdoptDroppedKeysAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task MarkTableMaterializedAsync(ICleanupDbSession session, Guid runId, string stage, string table, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<string>> ReadMaterializedTablesAsync(ICleanupDbSession session, Guid runId, string stage, CancellationToken cancellationToken = default);
+
+    Task AddLostRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, Guid runId, string table, long rows, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyDictionary<string, long>> ReadLostRowsAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
+
+    Task MarkTableStayAsync(ICleanupDbSession session, Guid runId, CleanupTableStay stay, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CleanupTableStay>> ReadTableStaysAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
 
     Task<string> RemoveJournalAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
@@ -68,7 +76,7 @@ public interface ICleanupJournalRepository
 
     Task RecordSchemaChangeAsync(ICleanupDbSession session, Guid runId, string objectName, string changeKind, string revertScript, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, IReadOnlyCollection<string> changeKinds, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CleanupSchemaChange>> ReadPendingSchemaChangesAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyDictionary<string, long>> CountPendingSchemaChangesByKindAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default);
 
@@ -78,7 +86,7 @@ public interface ICleanupJournalRepository
 
     Task<Guid?> ReadLastPlannedRunAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<Guid>> ReadRunsWithPendingSchemaChangesAsync(ICleanupDbSession session, bool closedOnly, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<Guid>> ReadClosedRunsWithPendingSchemaChangesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task MarkSchemaChangeRevertedAsync(ICleanupDbSession session, Guid changeId, CancellationToken cancellationToken = default);
 

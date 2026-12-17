@@ -51,16 +51,13 @@ public class CleanupPlannerCascadeLimitTests
             new[] { "Account", "Contact" },
             new Dictionary<string, IReadOnlyList<string>>(),
             new Dictionary<string, IReadOnlyList<string>>(),
-            new Dictionary<string, CleanupTableOverride>(),
+            new[] { "Account", "Contact" }.ToDictionary(table => table, table => new CleanupTableOverride(table, null, CleanupOverrideAction.Auto, filter)),
             EmptyLogTables: false,
             EmptyStateTables: false,
             CollectOrphans: false,
-            ReloadMaxSurvivorRows: 0,
-            ReloadMaxSurvivorShare: 0,
             UnusedBlobMinBytes: 0,
             RepointTargets: null,
-            DeclaredLogTables: Array.Empty<string>(),
-            RowFilter: filter);
+            DeclaredLogTables: Array.Empty<string>());
     }
 
     private static SchemaIntrospectionResult Introspection()

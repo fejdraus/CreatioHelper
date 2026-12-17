@@ -906,7 +906,7 @@ internal static class CliEntryPoint
         Console.WriteLine("  --tables-file <path>         Apply that table file; set Action to keep or empty where the plan asks for a decision");
         Console.WriteLine();
         Console.WriteLine("cleanup-run options:");
-        Console.WriteLine("  --execute                    Actually delete; without it the run is a dry run that only materializes and verifies");
+        Console.WriteLine("  --execute                    Actually delete; without it the run is a dry run that only lists the rows that stay and counts the rest");
         Console.WriteLine("  --remove-journal             Delete the journal tables when the run finishes, leaving no trace of the cleanup in the database");
         Console.WriteLine("                                    without it the journal stays: it blocks a second concurrent run and records what was done");
         Console.WriteLine("  --keep-logs                  Do not empty log tables: only rows linked to the deleted records go");

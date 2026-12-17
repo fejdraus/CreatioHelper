@@ -1,12 +1,13 @@
 using CreatioHelper.Application.Interfaces.Cleanup;
-using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
+using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
 namespace CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 
 public sealed class MsSqlCleanupSchemaRepository : ICleanupSchemaRepository
 {
+
     public async Task<bool> ObjectExistsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
@@ -33,112 +34,175 @@ public sealed class MsSqlCleanupSchemaRepository : ICleanupSchemaRepository
         return names;
     }
 
-    public async Task<IReadOnlyList<CleanupDroppedKey>> ReadKeysReferencingAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<CleanupIncomingKey>> ReadKeysPointingAtAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         const string sql = @"
-SELECT fk.name,
-       parent_table = OBJECT_NAME(fk.parent_object_id),
-       referenced_table = OBJECT_NAME(fk.referenced_object_id),
-       was_trusted = CASE WHEN fk.is_not_trusted = 0 AND fk.is_disabled = 0 THEN 1 ELSE 0 END,
-       definition = 'ALTER TABLE ' + QUOTENAME(OBJECT_NAME(fk.parent_object_id))
-           + ' WITH NOCHECK ADD CONSTRAINT ' + QUOTENAME(fk.name) + ' FOREIGN KEY ('
-           + (SELECT STRING_AGG(QUOTENAME(pc.name) COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)
-              FROM sys.foreign_key_columns fkc
-              JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id
-              WHERE fkc.constraint_object_id = fk.object_id)
-           + ') REFERENCES ' + QUOTENAME(OBJECT_NAME(fk.referenced_object_id)) + ' ('
-           + (SELECT STRING_AGG(QUOTENAME(rc.name) COLLATE DATABASE_DEFAULT, ',') WITHIN GROUP (ORDER BY fkc.constraint_column_id)
-              FROM sys.foreign_key_columns fkc
-              JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id
-              WHERE fkc.constraint_object_id = fk.object_id)
-           + ')'
-           + CASE WHEN fk.delete_referential_action_desc <> 'NO_ACTION' THEN ' ON DELETE ' + REPLACE(fk.delete_referential_action_desc, '_', ' ') ELSE '' END
-           + CASE WHEN fk.update_referential_action_desc <> 'NO_ACTION' THEN ' ON UPDATE ' + REPLACE(fk.update_referential_action_desc, '_', ' ') ELSE '' END
+SELECT fk.name, OBJECT_SCHEMA_NAME(fk.parent_object_id), OBJECT_NAME(fk.parent_object_id),
+       OBJECT_SCHEMA_NAME(fk.referenced_object_id), OBJECT_NAME(fk.referenced_object_id),
+       fk.delete_referential_action_desc, fk.update_referential_action_desc,
+       fk.is_disabled, fk.is_not_trusted, fk.is_not_for_replication,
+       COL_NAME(fkc.parent_object_id, fkc.parent_column_id), COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id),
+       CONVERT(bit, CASE WHEN fk.parent_object_id = fk.referenced_object_id THEN 1 ELSE 0 END)
 FROM sys.foreign_keys fk
-WHERE fk.referenced_object_id = OBJECT_ID(@table) AND fk.parent_object_id <> fk.referenced_object_id";
-        var keys = new List<CleanupDroppedKey>();
+JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+WHERE fk.referenced_object_id = OBJECT_ID(@table)
+ORDER BY fk.object_id, fkc.constraint_column_id";
+        var ends = new List<(CleanupIncomingKey Key, string Child, string Parent, string Actions, string State)>();
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        command.Parameters.AddWithValue("@table", table);
+        command.Parameters.AddWithValue("@table", Quote(table));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            keys.Add(new CleanupDroppedKey(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(4), reader.GetInt32(3) == 1));
+            string name = reader.GetString(0);
+            string child = Quote(reader.GetString(1)) + "." + Quote(reader.GetString(2));
+            string actions = ActionOf("DELETE", reader.GetString(5)) + ActionOf("UPDATE", reader.GetString(6)) + (reader.GetBoolean(9) ? " NOT FOR REPLICATION" : string.Empty);
+            string state = reader.GetBoolean(7)
+                ? $" ALTER TABLE {child} NOCHECK CONSTRAINT {Quote(name)};"
+                : reader.GetBoolean(8) ? string.Empty : $" ALTER TABLE {child} WITH CHECK CHECK CONSTRAINT {Quote(name)};";
+            ends.Add((
+                new CleanupIncomingKey(
+                    name,
+                    reader.GetString(2),
+                    [new CleanupKeyColumn(reader.GetString(10), reader.GetString(11))],
+                    reader.GetString(5) == "NO_ACTION",
+                    reader.GetBoolean(7),
+                    reader.GetBoolean(12),
+                    $"ALTER TABLE {child} DROP CONSTRAINT {Quote(name)};",
+                    $"IF OBJECT_ID(N'{(Quote(reader.GetString(1)) + "." + Quote(name)).Replace("'", "''")}', 'F') IS NULL"),
+                child,
+                Quote(reader.GetString(3)) + "." + Quote(reader.GetString(4)),
+                actions,
+                state));
         }
 
-        return keys;
+        return ends
+            .GroupBy(end => end.Key.DropScript)
+            .Select(group =>
+            {
+                var first = group.First();
+                var columns = group.SelectMany(end => end.Key.Columns).ToList();
+                string childColumns = string.Join(", ", columns.Select(column => Quote(column.Child)));
+                string parentColumns = string.Join(", ", columns.Select(column => Quote(column.Parent)));
+                return first.Key with
+                {
+                    Columns = columns,
+                    RestoreScript = $"{first.Key.RestoreScript} ALTER TABLE {first.Child} WITH NOCHECK ADD CONSTRAINT {Quote(first.Key.Name)} FOREIGN KEY ({childColumns}) REFERENCES {first.Parent} ({parentColumns}){first.Actions};{first.State}"
+                };
+            })
+            .ToList();
     }
 
-    public async Task<IReadOnlyCollection<string>> ReadNonClusteredIndexNamesAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    private static string ActionOf(string change, string action)
     {
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
-        const string sql = @"
-SELECT i.name FROM sys.indexes i
-WHERE i.object_id = OBJECT_ID(@table) AND i.type_desc = 'NONCLUSTERED'
-  AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.is_disabled = 0";
-        var names = new List<string>();
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        command.Parameters.AddWithValue("@table", table);
+        return action == "NO_ACTION" ? string.Empty : $" ON {change} {action.Replace('_', ' ')}";
+    }
+
+    public async Task<IReadOnlyList<CleanupLinkToSearch>> ReadLinksToSearchAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        string sql = $@"
+SELECT OBJECT_NAME(fk.parent_object_id), COL_NAME(fkc.parent_object_id, fkc.parent_column_id), OBJECT_NAME(fk.referenced_object_id)
+FROM sys.foreign_keys fk
+JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+WHERE fk.is_disabled = 0 AND fk.is_not_trusted = 0
+  AND OBJECT_SCHEMA_NAME(fk.parent_object_id) = 'dbo' AND OBJECT_SCHEMA_NAME(fk.referenced_object_id) = 'dbo'
+  AND COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id) = 'Id'
+  AND NOT EXISTS (SELECT 1 FROM sys.foreign_key_columns o WHERE o.constraint_object_id = fk.object_id AND o.constraint_column_id > 1)
+  AND EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+              WHERE i.object_id = fk.parent_object_id AND i.type IN (1, 2) AND i.is_disabled = 0 AND i.has_filter = 0 AND i.is_hypothetical = 0
+                AND ic.key_ordinal = 1 AND ic.column_id = fkc.parent_column_id)
+  AND {IdIsUnique("fk.parent_object_id")}";
+        var links = new List<CleanupLinkToSearch>();
+        await using var command = new SqlCommand(sql, MsSqlCleanupSession.ConnectionOf(session)) { CommandTimeout = 0 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            names.Add(reader.GetString(0));
+            links.Add(new CleanupLinkToSearch(reader.GetString(0), reader.GetString(1), reader.GetString(2)));
         }
 
-        return names;
+        return links;
     }
 
-    public async Task<bool> HasGeneratedColumnsAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default)
+    internal static string IdIsUnique(string table)
     {
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
-        const string sql = @"
-SELECT COUNT(*) FROM sys.columns
-WHERE object_id = OBJECT_ID(@table) AND (is_computed = 1 OR is_identity = 1 OR is_rowguidcol = 1)";
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
-        command.Parameters.AddWithValue("@table", table);
-        var value = await command.ExecuteScalarAsync(cancellationToken);
-        return value is int count && count > 0;
+        return $@"EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0
+              WHERE i.object_id = {table} AND i.type IN (1, 2) AND i.is_unique = 1 AND i.is_disabled = 0 AND i.has_filter = 0 AND i.is_hypothetical = 0
+              GROUP BY i.index_id
+              HAVING COUNT(*) = 1 AND MAX(COL_NAME(ic.object_id, ic.column_id)) = 'Id')";
     }
 
-    public async Task<IReadOnlyCollection<string>> ReadPartitionedTablesAsync(ICleanupDbSession session, bool onlyWithAlignedIndexes, CancellationToken cancellationToken = default)
+    public async Task<CleanupTableTraits> ReadTableTraitsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> heldTriggers, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        string sql = onlyWithAlignedIndexes
-            ? @"SELECT t.name
+        string sql = $@"
+DECLARE @id int = OBJECT_ID(@table);
+DECLARE @live TABLE (Name sysname, IsInsteadOf bit);
+INSERT INTO @live (Name, IsInsteadOf)
+SELECT tr.name, tr.is_instead_of_trigger
+FROM sys.triggers tr
+WHERE tr.parent_id = @id AND tr.is_disabled = 0
+  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'DELETE')
+  AND tr.name NOT IN ({string.Join(", ", heldTriggers.Select(name => "N'" + name.Replace("'", "''") + "'").DefaultIfEmpty("N''"))});
+SELECT CASE
+    WHEN EXISTS (SELECT 1 FROM @live) THEN 'a live delete trigger has to see every row that goes'
+    WHEN EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d JOIN sys.views v ON v.object_id = d.referencing_id JOIN sys.indexes i ON i.object_id = v.object_id WHERE d.referenced_id = @id) THEN 'an indexed view reads the table'
+    WHEN t.is_published = 1 OR t.is_merge_published = 1 OR t.is_schema_published = 1 OR t.is_replicated = 1 THEN 'the table is replicated'
+    WHEN t.is_tracked_by_cdc = 1 THEN 'change data capture reads the table'
+    WHEN t.temporal_type <> 0 THEN 'the table keeps its history'
+    END,
+    CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM @live) THEN 1 ELSE 0 END),
+    CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM @live WHERE IsInsteadOf = 1) THEN 1 ELSE 0 END),
+    ISNULL(id.is_nullable, 0),
+    (SELECT i.name
+     FROM sys.indexes i
+     JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1 AND ic.column_id = id.column_id
+     WHERE i.object_id = @id AND i.type = 1 AND i.is_disabled = 0),
+    (SELECT TOP (1) i.name
+     FROM sys.indexes i
+     JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1 AND ic.column_id = id.column_id
+     WHERE i.object_id = @id AND i.type = 2 AND i.is_disabled = 0 AND i.has_filter = 0 AND i.is_hypothetical = 0
+     ORDER BY i.is_unique DESC, i.index_id)
 FROM sys.tables t
-JOIN sys.indexes i ON i.object_id = t.object_id AND i.index_id IN (0, 1)
-WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND i.data_space_id IN (SELECT data_space_id FROM sys.partition_schemes)
-GROUP BY t.name, t.object_id
-HAVING NOT EXISTS (
-    SELECT 1 FROM sys.indexes o
-    WHERE o.object_id = t.object_id AND o.index_id > 1
-      AND o.data_space_id NOT IN (SELECT data_space_id FROM sys.partition_schemes))"
-            : @"SELECT t.name
-FROM sys.tables t
-JOIN sys.indexes i ON i.object_id = t.object_id AND i.index_id IN (0, 1)
-WHERE SCHEMA_NAME(t.schema_id) = 'dbo' AND i.data_space_id IN (SELECT data_space_id FROM sys.partition_schemes)";
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+LEFT JOIN sys.columns id ON id.object_id = t.object_id AND id.name = 'Id'
+WHERE t.object_id = @id";
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@table", Quote(table));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return new CleanupTableTraits(
+            reader.IsDBNull(0) ? null : reader.GetString(0),
+            reader.GetBoolean(1),
+            reader.GetBoolean(2),
+            reader.GetBoolean(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5));
+    }
+
+    public async Task<IReadOnlyList<CleanupTriggerTarget>> ReadTriggerTargetsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
+    {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
+        var found = new List<CleanupTriggerTarget>();
+        const string sql = @"
+SELECT DISTINCT OBJECT_NAME(tr.parent_id), tr.name, OBJECT_NAME(d.referenced_id), m.definition
+FROM sys.triggers tr
+JOIN sys.sql_modules m ON m.object_id = tr.object_id
+JOIN sys.sql_expression_dependencies d ON d.referencing_id = tr.object_id
+JOIN sys.tables t ON t.object_id = d.referenced_id
+WHERE tr.parent_class = 1 AND tr.is_disabled = 0 AND d.referenced_id <> tr.parent_id AND m.definition IS NOT NULL";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            names.Add(reader.GetString(0));
+            string target = reader.GetString(2);
+            string body = reader.GetString(3);
+            string name = $@"(?:\[?dbo\]?\s*\.\s*)?\[?{Regex.Escape(target)}\b";
+            bool inserts = Regex.IsMatch(body, $@"\b(?:INSERT|MERGE)(?:\s+INTO)?\s+{name}", RegexOptions.IgnoreCase);
+            bool deletes = Regex.IsMatch(body, $@"\bDELETE(?:\s+FROM)?\s+{name}", RegexOptions.IgnoreCase)
+                || Regex.IsMatch(body, $@"\bDELETE(?:\s+FROM)?\s+(?<alias>\w+)\b[\s\S]{{0,400}}?{name}\]?\s+(?:AS\s+)?\k<alias>\b", RegexOptions.IgnoreCase);
+            found.Add(new CleanupTriggerTarget(reader.GetString(0), reader.GetString(1), target, inserts, deletes));
         }
 
-        return names;
-    }
-
-    public async Task<bool> HasRowsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default)
-    {
-        if (!await ObjectExistsAsync(session, name, cancellationToken))
-        {
-            return false;
-        }
-
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
-        await using var command = new SqlCommand($"SELECT TOP (1) 1 FROM {Quote(name)}", connection) { CommandTimeout = 0 };
-        var value = await command.ExecuteScalarAsync(cancellationToken);
-        return value is not null && value is not DBNull;
+        return found;
     }
 
     public async Task<string> ReadFingerprintAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
@@ -260,7 +324,7 @@ WHERE tr.parent_id = OBJECT_ID(@table)
         await RunSchemaScriptAsync(session, $"ALTER INDEX {Quote(index)} ON {Quote(table)} REBUILD", cancellationToken);
     }
 
-    public async Task<string?> BuildIndexWithoutFilterScriptAsync(ICleanupDbSession session, string table, string index, CancellationToken cancellationToken = default)
+    public async Task<CleanupIndexScripts?> BuildIndexFilterScriptsAsync(ICleanupDbSession session, string table, string index, string filter, CancellationToken cancellationToken = default)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         const string sql = @"
@@ -284,8 +348,30 @@ WHERE t.name = @table AND i.name = @index";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@table", table);
         command.Parameters.AddWithValue("@index", index);
-        var value = await command.ExecuteScalarAsync(cancellationToken);
-        return value as string;
+        if (await command.ExecuteScalarAsync(cancellationToken) is not string script)
+        {
+            return null;
+        }
+
+        int with = script.LastIndexOf(" WITH (", StringComparison.OrdinalIgnoreCase);
+        return new CleanupIndexScripts(script, script[..with] + " WHERE " + filter + script[with..] + ";");
+    }
+
+    public string DisableIndexScript(string table, string index)
+    {
+        return $"ALTER INDEX {Quote(index)} ON {Quote(table)} DISABLE;";
+    }
+
+    public string ResumeForeignKeyScript(string table, string constraint, bool wasTrusted)
+    {
+        return wasTrusted
+            ? $"ALTER TABLE {Quote(table)} WITH CHECK CHECK CONSTRAINT {Quote(constraint)};"
+            : $"ALTER TABLE {Quote(table)} CHECK CONSTRAINT {Quote(constraint)};";
+    }
+
+    public string ResumeTriggerScript(string table, string trigger)
+    {
+        return $"ALTER TABLE {Quote(table)} ENABLE TRIGGER {Quote(trigger)};";
     }
 
     public async Task SuspendForeignKeyAsync(ICleanupDbSession session, string parentTable, string constraint, CancellationToken cancellationToken = default)
@@ -341,79 +427,53 @@ WHERE r.session_id = @id AND r.percent_complete > 0";
 
     public async Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
     {
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
-        var sqlTransaction = MsSqlCleanupTransaction.TransactionOf(transaction);
+        var names = await ReadTriggerNamesAsync(session, transaction, table, @"
+  AND tr.is_instead_of_trigger = 0
+  AND OBJECT_DEFINITION(tr.object_id) NOT LIKE '%RAISERROR%'
+  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'UPDATE')", cancellationToken);
+        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
+        return names;
+    }
+
+    public async Task<IReadOnlyList<string>> SuspendInsertTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
+    {
+        var names = await ReadTriggerNamesAsync(session, transaction, table, @"
+  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'INSERT')", cancellationToken);
+        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
+        return names;
+    }
+
+    public async Task<IReadOnlyList<string>> ReadEnabledTriggersAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default)
+    {
+        var names = await ReadTriggerNamesAsync(session, null, table, string.Empty, cancellationToken);
+        return names.Where(name => triggers.Contains(name, StringComparer.OrdinalIgnoreCase)).ToList();
+    }
+
+    private static async Task<List<string>> ReadTriggerNamesAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, string condition, CancellationToken cancellationToken)
+    {
         var names = new List<string>();
-        const string sql = @"
+        string sql = $@"
 SELECT tr.name
 FROM sys.triggers tr
-JOIN sys.sql_modules m ON m.object_id = tr.object_id
-WHERE tr.parent_class = 1
-  AND tr.parent_id = OBJECT_ID(@table)
-  AND tr.is_disabled = 0
-  AND tr.is_instead_of_trigger = 0
-  AND m.definition NOT LIKE '%RAISERROR%'
-  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'UPDATE')";
-        await using (var command = new SqlCommand(sql, connection, sqlTransaction) { CommandTimeout = 0 })
+WHERE tr.parent_class = 1 AND tr.parent_id = OBJECT_ID(@table) AND tr.is_disabled = 0{condition}";
+        await using var command = new SqlCommand(sql, MsSqlCleanupSession.ConnectionOf(session), MsSqlCleanupTransaction.TransactionOf(transaction)) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@table", Quote(table));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
         {
-            command.Parameters.AddWithValue("@table", table);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                names.Add(reader.GetString(0));
-            }
-        }
-
-        foreach (string name in names)
-        {
-            await using var disable = new SqlCommand($"ALTER TABLE {Quote(table)} DISABLE TRIGGER {Quote(name)}", connection, sqlTransaction) { CommandTimeout = 0 };
-            await disable.ExecuteNonQueryAsync(cancellationToken);
+            names.Add(reader.GetString(0));
         }
 
         return names;
     }
 
-    public async Task<IReadOnlyList<string>> SuspendNamedTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default)
+    public async Task SuspendTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default)
     {
-        if (triggers.Count == 0)
+        foreach (string name in triggers)
         {
-            return new List<string>();
-        }
-
-        var connection = MsSqlCleanupSession.ConnectionOf(session);
-        var sqlTransaction = MsSqlCleanupTransaction.TransactionOf(transaction);
-        var wanted = triggers.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var names = new List<string>();
-        string placeholders = string.Join(", ", wanted.Select((_, i) => "@t" + i.ToString()));
-        string sql = @"
-SELECT tr.name
-FROM sys.triggers tr
-WHERE tr.parent_class = 1
-  AND tr.parent_id = OBJECT_ID(@table)
-  AND tr.is_disabled = 0
-  AND tr.name IN (" + placeholders + ")";
-        await using (var command = new SqlCommand(sql, connection, sqlTransaction) { CommandTimeout = 0 })
-        {
-            command.Parameters.AddWithValue("@table", table);
-            for (int i = 0; i < wanted.Count; i++)
-            {
-                command.Parameters.AddWithValue("@t" + i.ToString(), wanted[i]);
-            }
-
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                names.Add(reader.GetString(0));
-            }
-        }
-
-        foreach (string name in names)
-        {
-            await using var disable = new SqlCommand($"ALTER TABLE {Quote(table)} DISABLE TRIGGER {Quote(name)}", connection, sqlTransaction) { CommandTimeout = 0 };
+            await using var disable = new SqlCommand($"ALTER TABLE {Quote(table)} DISABLE TRIGGER {Quote(name)}", MsSqlCleanupSession.ConnectionOf(session), MsSqlCleanupTransaction.TransactionOf(transaction)) { CommandTimeout = 0 };
             await disable.ExecuteNonQueryAsync(cancellationToken);
         }
-
-        return names;
     }
 
     public async Task ResumeTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default)

@@ -548,6 +548,8 @@
                     </StackPanel>
                     <Grid Grid.Row="1" Margin="0,8,0,0" RowDefinitions="Auto,*">
                     <StackPanel Grid.Row="0" Margin="0,0,0,8" Spacing="4">
+                        <TextBlock Text="{Binding GeneralConditionWarning}" Foreground="#B45309" FontWeight="SemiBold" TextWrapping="Wrap"
+                                   IsVisible="{Binding GeneralConditionWarning, Converter={x:Static ObjectConverters.IsNotNull}}"/>
                         <ProgressBar Minimum="0" Maximum="100" Height="16" ShowProgressText="{Binding !IsPreparing}"
                                      Value="{Binding ProgressValue}" IsVisible="{Binding ShowProgressBar}"
                                      IsIndeterminate="{Binding IsPreparing}"/>
@@ -630,17 +632,14 @@
                         </TabItem>
                         <TabItem Header="Records to keep">
                           <Grid Margin="0,4,0,0" RowDefinitions="Auto,Auto,*">
-                            <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,Auto,*">
+                            <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,*">
                                 <Button Grid.Column="0" Content="Pick records to keep..." Click="PickKeepRecords_Click" IsEnabled="{Binding !IsBusy}"/>
                                 <TextBox Grid.Column="1" Margin="8,0" Width="200" PlaceholderText="search this list"
                                          Text="{Binding KeepFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
-                                <CheckBox Grid.Column="2" Margin="0,0,12,0" Content="only where keep is not guaranteed" VerticalAlignment="Center"
-                                          IsChecked="{Binding ShowOnlyKeepAtRisk, Mode=TwoWay}"
-                                          ToolTip.Tip="Show only records that are deleted anyway when the record they must point at goes: the column is mandatory and the parent has no replacement. The marks appear once the plan is built"/>
-                                <Button Grid.Column="3" Margin="0,0,8,0" Content="Release all"
+                                <Button Grid.Column="2" Margin="0,0,8,0" Content="Release all"
                                         Command="{Binding RemoveFoundKeepRowsCommand}" IsEnabled="{Binding !IsBusy}"
                                         ToolTip.Tip="Releases every record of the keep list, whatever the search shows, except the ones the cleanup depends on: records the platform runs on, records a system setting or a configuration table names, the targets of the repoint and the last account"/>
-                                <TextBlock Grid.Column="4" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
+                                <TextBlock Grid.Column="3" VerticalAlignment="Center" Opacity="0.7" FontSize="12" TextWrapping="Wrap"
                                            Text="Opens one tab per section whose data the plan deletes: search it, tick the records that must survive, and add them all at once."/>
                             </Grid>
                             <Border Grid.Row="2" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
@@ -650,14 +649,6 @@
                                 <DataGridTextColumn Header="Object" Binding="{Binding Table}" SortMemberPath="Table" IsReadOnly="True" Width="140" MinWidth="80"/>
                                 <DataGridTextColumn Header="Record" Binding="{Binding Name}" SortMemberPath="Name" IsReadOnly="True" Width="220" MinWidth="80"/>
                                 <DataGridTextColumn Header="Held by" Binding="{Binding Reason}" SortMemberPath="Reason" IsReadOnly="True" Width="*" MinWidth="220"/>
-                                <DataGridTemplateColumn Header="Keep risk" Width="Auto" MinWidth="90" IsReadOnly="True" SortMemberPath="KeepAtRisk">
-                                <DataGridTemplateColumn.CellTemplate>
-                                <DataTemplate>
-                                <TextBlock Text="not guaranteed" Foreground="#B45309" VerticalAlignment="Center"
-                                IsVisible="{Binding KeepAtRisk}" ToolTip.Tip="{Binding KeepRiskNote}"/>
-                                </DataTemplate>
-                                </DataGridTemplateColumn.CellTemplate>
-                                </DataGridTemplateColumn>
                                 <DataGridTemplateColumn Header="Repoint target" Width="Auto" MinWidth="125" SortMemberPath="IsRepointTarget">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
@@ -746,25 +737,6 @@
                             <WrapPanel Grid.Row="0" Margin="0,0,0,6" Orientation="Horizontal">
                                 <TextBox Width="220" Margin="0,0,8,4"
                                          PlaceholderText="search tables" Text="{Binding TableFilter, Mode=TwoWay}"/>
-                                <CheckBox Content="only where keep is not guaranteed" Margin="0,0,12,4" VerticalAlignment="Center"
-                                          IsChecked="{Binding ShowOnlyKeepAtRisk, Mode=TwoWay}"
-                                          ToolTip.Tip="Show only tables where a kept row is deleted anyway when the record it must point at goes: the column is mandatory and the parent has no replacement. The list fills once the plan is built"/>
-                                <TextBlock Text="For every table:" VerticalAlignment="Center" Margin="0,0,6,4"/>
-                                <ComboBox Width="150" Margin="0,0,6,4" ItemsSource="{Binding DateConditions}"
-                                          SelectedItem="{Binding RowFilterOperator, Mode=TwoWay}"
-                                          IsEnabled="{Binding IsIdle}"
-                                          ToolTip.Tip="Deletes only the rows this condition selects, by their CreatedOn value. A condition set on a single table below wins over this one. Tables without a CreatedOn column are not reached by it"/>
-                                <DatePicker Margin="0,0,6,4" SelectedDate="{Binding RowFilterDate, Mode=TwoWay}"
-                                            IsEnabled="{Binding IsIdle}"
-                                            ToolTip.Tip="Before: rows created before this day. After: rows created from the next day on. On: rows created during this day"/>
-                                <TextBox Width="110" Margin="0,0,6,4" PlaceholderText="max rows"
-                                         Text="{Binding RowFilterMaxRows, Mode=TwoWay}"
-                                         IsEnabled="{Binding IsIdle}"
-                                         ToolTip.Tip="Delete at most this many rows per table the plan empties whole, oldest first. Rows the cascade brings along are not counted against it, and a table whose rows the plan only reaches through links is not limited at all"/>
-                                <TextBox Width="110" Margin="0,0,6,4" PlaceholderText="keep newest"
-                                         Text="{Binding RowFilterKeepNewest, Mode=TwoWay}"
-                                         IsEnabled="{Binding IsIdle}"
-                                         ToolTip.Tip="Keep this many newest rows of every table by their CreatedOn value and delete the rest. The rows that stay keep their place but not their data: the records that belong to them go unless something else holds them back. Rows with no CreatedOn value stay on top of this number"/>
                             </WrapPanel>
                             <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
                                 <DataGrid x:Name="AdvancedTablesGrid" ItemsSource="{Binding VisibleTableRows}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True"
@@ -815,9 +787,9 @@
                                 <DataGridTemplateColumn Header="Date condition" Width="Auto" MinWidth="150" SortMemberPath="FilterOperator">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).TableDateConditions}"
+                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).DateConditions}"
                                 SelectedItem="{Binding FilterOperator, Mode=TwoWay}" HorizontalAlignment="Stretch"
-                                IsEnabled="{Binding RowsDeleted}"
+                                IsEnabled="{Binding HasCreatedOnColumn}"
                                 ToolTip.Tip="{Binding DateConditionHint}"/>
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
@@ -851,15 +823,17 @@
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
                                 <TextBox Text="{Binding FilterKeepNewest, Mode=TwoWay}" HorizontalAlignment="Stretch"
-                                ToolTip.Tip="Keep this many newest rows of this table by their CreatedOn value and delete the rest. The rows that stay keep their place but not their data"/>
+                                ToolTip.Tip="Keep this many newest rows of this table by their CreatedOn value and delete the rest. Rows with no CreatedOn value stay on top of this number. The next column decides what happens to the data that belongs to the rows that stay"/>
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTemplateColumn Header="Keep risk" Width="Auto" MinWidth="110" IsReadOnly="True" SortMemberPath="KeepAtRisk">
+                                <DataGridTemplateColumn Header="Linked data" Width="190" MinWidth="110" SortMemberPath="FilterLinkedData">
                                 <DataGridTemplateColumn.CellTemplate>
                                 <DataTemplate>
-                                <TextBlock Text="not guaranteed" Foreground="#B45309" VerticalAlignment="Center"
-                                IsVisible="{Binding KeepAtRisk}" ToolTip.Tip="{Binding KeepRiskNote}"/>
+                                <ComboBox ItemsSource="{Binding $parent[TabControl].((vm:CleanupViewModel)DataContext).KeepChoices}"
+                                SelectedItem="{Binding FilterLinkedData, Mode=TwoWay}" HorizontalAlignment="Stretch"
+                                IsEnabled="{Binding CanSetLinkedData}"
+                                ToolTip.Tip="What happens to the data that belongs to the rows the date condition or keep newest of this table leaves in place: it stays with them, or it goes and only the rows stay. A record on the keep list follows its own decision"/>
                                 </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>

@@ -111,19 +111,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private bool _showOnlyUndecided = true;
 
     [ObservableProperty]
-    private bool _showOnlyKeepAtRisk;
-
-    [ObservableProperty]
-    private string _rowFilterOperator = CleanupRowFilterText.None;
-
-    [ObservableProperty]
-    private DateTimeOffset? _rowFilterDate;
-
-    [ObservableProperty]
-    private string _rowFilterMaxRows = string.Empty;
-
-    [ObservableProperty]
-    private string _rowFilterKeepNewest = string.Empty;
+    private string? _generalConditionWarning;
 
     [ObservableProperty]
     private int _emptiedTables;
@@ -350,7 +338,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public double ProgressValue => IsBuilding ? BuildProgress : RunProgress;
 
-    public IReadOnlyList<string> KeepChoices { get; } = new[] { "keep with its data", "keep, drop its data" };
+    public IReadOnlyList<string> KeepChoices { get; } = CleanupKeepText.Choices;
 
     public IReadOnlyList<string> TableChoices { get; } = new[] { "auto", "keep", "empty", "clean" };
 
@@ -622,11 +610,6 @@ public sealed partial class CleanupViewModel : ObservableObject
     {
         get
         {
-            string? global = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
-            if (global is not null)
-            {
-                return "the condition set for every table is not finished: " + global;
-            }
 
             foreach (var row in TableRows)
             {
@@ -750,8 +733,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         var wanted = (ShowOnlyUndecided && string.IsNullOrWhiteSpace(TableFilter)
                 ? TableRows.Where(r => r.NeedsDecision || r.Planned || r.Decision != "auto")
                 : TableRows)
-            .Where(r => !ShowOnlyKeepAtRisk || r.KeepAtRisk)
-            .Where(r => Matches(TableFilter, r.Table, r.TableClass, r.Rule, r.PlannedAction))
+            .Where(r => Matches(TableFilter, r.Table, r.TableClass, r.Rule, r.PlannedAction, r.CanSetLinkedData ? r.FilterLinkedData : string.Empty))
             .ToList();
         if (_tableOrder is not null)
         {
@@ -817,7 +799,6 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         _keepsStale = false;
         var wanted = KeepRows
-            .Where(r => !ShowOnlyKeepAtRisk || r.KeepAtRisk)
             .Where(r => Matches(KeepFilter, r.Table, r.Name, r.Reason))
             .ToList();
         if (_keepOrder is not null)
@@ -848,7 +829,8 @@ public sealed partial class CleanupViewModel : ObservableObject
         if (args.PropertyName is nameof(CleanupTableRow.FilterOperator)
             or nameof(CleanupTableRow.FilterDate)
             or nameof(CleanupTableRow.FilterMaxRows)
-            or nameof(CleanupTableRow.FilterKeepNewest))
+            or nameof(CleanupTableRow.FilterKeepNewest)
+            or nameof(CleanupTableRow.FilterLinkedData))
         {
             if (sender is CleanupTableRow edited)
             {
@@ -868,7 +850,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                     return;
                 }
 
-                var filter = CleanupRowFilterText.Build(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows, edited.FilterKeepNewest);
+                var filter = CleanupRowFilterText.Build(edited.FilterOperator, edited.FilterDate, edited.FilterMaxRows, edited.FilterKeepNewest, edited.FilterLinkedData);
                 if (filter is null)
                 {
                     if (_savedFilters.Remove(edited.Table))
@@ -1053,7 +1035,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         if (sender is CleanupKeepRow row)
         {
-            _keepDataChoice[KeepKey(row.Table, row.Id)] = row.Decision != "keep, drop its data";
+            _keepDataChoice[KeepKey(row.Table, row.Id)] = row.Decision != CleanupKeepText.DropData;
         }
 
         MarkDecisionsChanged();
@@ -1154,7 +1136,6 @@ public sealed partial class CleanupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(CanApplySettingsProfile))]
     private string? _selectedSettingsProfile;
 
-    private const string RowFilterOption = "RowFilter";
     private const string ChosenProfileOption = "ChosenProfile";
 
     private Guid _appliedProfileId;
@@ -1523,7 +1504,8 @@ public sealed partial class CleanupViewModel : ObservableObject
                     row.FilterOperator,
                     row.FilterDate is null ? string.Empty : row.FilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     long.TryParse(row.FilterMaxRows, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit > 0 ? limit : 0,
-                    long.TryParse(row.FilterKeepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var newest) && newest > 0 ? newest : 0))
+                    long.TryParse(row.FilterKeepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var newest) && newest > 0 ? newest : 0,
+                    row.CanSetLinkedData && CleanupKeepText.DropsData(row.FilterLinkedData)))
                 .ToList(),
             KeepRows.Select(row => new CleanupSettingsKeepRecord(row.Table, row.Name, row.Decision, row.IsRepointTarget)).ToList(),
             released);
@@ -1587,17 +1569,19 @@ public sealed partial class CleanupViewModel : ObservableObject
                 row.FilterDate = null;
                 row.FilterMaxRows = string.Empty;
                 row.FilterKeepNewest = string.Empty;
+                row.FilterLinkedData = CleanupKeepText.WithData;
                 continue;
             }
 
             row.Decision = saved.Decision;
-            row.FilterOperator = string.IsNullOrWhiteSpace(saved.DateCondition) ? CleanupRowFilterText.None : saved.DateCondition;
+            row.FilterOperator = CleanupRowFilterText.Operators.Contains(saved.DateCondition) ? saved.DateCondition : CleanupRowFilterText.None;
             row.FilterDate = DateTime.TryParse(saved.Date, CultureInfo.InvariantCulture, DateTimeStyles.None, out var savedDate)
                 ? AsDay(savedDate)
                 : null;
             row.FilterMaxRows = saved.MaxRows > 0 ? saved.MaxRows.ToString(CultureInfo.InvariantCulture) : string.Empty;
             row.FilterKeepNewest = saved.KeepNewest > 0 ? saved.KeepNewest.ToString(CultureInfo.InvariantCulture) : string.Empty;
-            var rebuilt = CleanupRowFilterText.Build(row.FilterOperator, row.FilterDate, row.FilterMaxRows, row.FilterKeepNewest);
+            row.FilterLinkedData = CleanupKeepText.Write(saved.DropData);
+            var rebuilt = CleanupRowFilterText.Build(row.FilterOperator, row.FilterDate, row.FilterMaxRows, row.FilterKeepNewest, row.FilterLinkedData);
             if (rebuilt is not null)
             {
                 _savedFilters[row.Table] = rebuilt;
@@ -1684,13 +1668,13 @@ public sealed partial class CleanupViewModel : ObservableObject
             "keptSections:" + string.Join(",", profile.KeptSections.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
             "keptLogs:" + string.Join(",", profile.KeptLogTables.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
             "declaredLogs:" + string.Join(",", profile.DeclaredLogTables.OrderBy(name => name, StringComparer.OrdinalIgnoreCase)),
-            "options:" + string.Join(",", profile.Options
+            "options:" + string.Join(",", OptionsThatCount(profile.Options)
                 .Where(pair => !string.Equals(pair.Key, ChosenProfileOption, StringComparison.OrdinalIgnoreCase))
                 .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(pair => pair.Key + "=" + pair.Value)),
             "tables:" + string.Join(",", profile.TableDecisions
                 .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
-                .Select(entry => entry.Table + "=" + entry.Decision + "|" + entry.DateCondition + "|" + entry.Date + "|" + entry.MaxRows + "|" + entry.KeepNewest)),
+                .Select(entry => entry.Table + "=" + entry.Decision + "|" + entry.DateCondition + "|" + entry.Date + "|" + entry.MaxRows + "|" + entry.KeepNewest + "|" + entry.DropData)),
             "kept:" + string.Join(",", profile.KeptRecords
                 .OrderBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(entry => entry.Record, StringComparer.OrdinalIgnoreCase)
@@ -1867,6 +1851,11 @@ public sealed partial class CleanupViewModel : ObservableObject
                 return;
             }
 
+            if (CleanupRowFilter.FromOptions(known.Options) is not null)
+            {
+                GeneralConditionWarning = null;
+            }
+
             _persistedDecisions = wanted;
             _rememberedOptions = wanted.Options is null
                 ? _rememberedOptions
@@ -1969,15 +1958,6 @@ public sealed partial class CleanupViewModel : ObservableObject
                 CollectOrphans = orphans == "1";
             }
 
-            var stored = CleanupRowFilter.FromOptions(options);
-            if (stored is not null && !_touchedOptions.Contains(RowFilterOption))
-            {
-                RowFilterOperator = CleanupRowFilterText.WriteFilter(stored);
-                RowFilterDate = stored.Date is null ? null : AsDay(stored.Date.Value);
-                RowFilterMaxRows = stored.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
-        RowFilterKeepNewest = stored.KeepNewest is null ? string.Empty : stored.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
-                Report($"the condition this database was last worked with is used for the plan: {stored.Describe()}");
-            }
         }
         finally
         {
@@ -2002,7 +1982,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var option in wanted.Options)
         {
-            if (!_touchedOptions.Contains(option.Key) && !_touchedOptions.Contains(NameOfTouch(option.Key)))
+            if (!_touchedOptions.Contains(option.Key) && !CleanupRowFilter.GeneralConditionOptions.Contains(option.Key, StringComparer.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -2019,6 +1999,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         if (written.Count == 0 || generation != _siteGeneration)
         {
             return;
+        }
+
+        if (CleanupRowFilter.FromOptions(_rememberedOptions) is not null)
+        {
+            GeneralConditionWarning = null;
         }
 
         _rememberedOptions = MergedOptions(_rememberedOptions, wanted.Options, written);
@@ -2168,7 +2153,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private CleanupDecisions CurrentDecisions()
     {
         var entries = KeepRows
-            .Select(r => new CleanupKeepEntry(r.Table, r.Id, r.Name, r.Reason, r.Decision != "keep, drop its data", r.Mandatory, r.IsRepointTarget))
+            .Select(r => new CleanupKeepEntry(r.Table, r.Id, r.Name, r.Reason, r.Decision != CleanupKeepText.DropData, r.Mandatory, r.IsRepointTarget))
             .ToList();
         var overrides = CollectOverrides();
         var roots = SectionRows.Where(r => r.DeleteData).Select(r => r.Table).ToList();
@@ -2215,15 +2200,6 @@ public sealed partial class CleanupViewModel : ObservableObject
         return "rows nothing points at";
     }
 
-    private static string NameOfTouch(string option)
-    {
-        return option == CleanupRowFilter.OperatorOption
-            || option == CleanupRowFilter.DateOption
-            || option == CleanupRowFilter.MaxRowsOption
-                ? RowFilterOption
-                : option;
-    }
-
     private Dictionary<string, string> CurrentOptions()
     {
         var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -2234,27 +2210,15 @@ public sealed partial class CleanupViewModel : ObservableObject
             ["CountOrphansAroundTheRun"] = CountOrphansAroundTheRun ? "1" : "0",
             [ChosenProfileOption] = _appliedProfileId == Guid.Empty ? string.Empty : _appliedProfileId.ToString()
         };
-        WriteRowFilterOptions(options);
+        if (CleanupRowFilter.FromOptions(_rememberedOptions) is not null)
+        {
+            foreach (string key in CleanupRowFilter.GeneralConditionOptions.Where(_rememberedOptions!.ContainsKey))
+            {
+                options[key] = string.Empty;
+            }
+        }
+
         return options;
-    }
-
-    private void WriteRowFilterOptions(Dictionary<string, string> options)
-    {
-        if (CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest) is null)
-        {
-            options[CleanupRowFilter.OperatorOption] = CleanupRowFilterText.Read(RowFilterOperator).ToString();
-            options[CleanupRowFilter.DateOption] = RowFilterDate is null ? string.Empty : RowFilterDate.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            options[CleanupRowFilter.MaxRowsOption] = RowFilterMaxRows ?? string.Empty;
-                options[CleanupRowFilter.KeepNewestOption] = RowFilterKeepNewest ?? string.Empty;
-            return;
-        }
-
-        foreach (string key in new[] { CleanupRowFilter.OperatorOption, CleanupRowFilter.DateOption, CleanupRowFilter.MaxRowsOption, CleanupRowFilter.KeepNewestOption })
-        {
-            options[key] = _rememberedOptions is not null && _rememberedOptions.TryGetValue(key, out var kept)
-                ? kept
-                : string.Empty;
-        }
     }
 
     private void ApplyStoredOptions(IReadOnlyDictionary<string, string>? options)
@@ -2284,11 +2248,25 @@ public sealed partial class CleanupViewModel : ObservableObject
             CollectOrphans = orphans == "1";
         }
 
-        var stored = CleanupRowFilter.FromOptions(options);
-        RowFilterOperator = CleanupRowFilterText.Write(stored?.DateOperator ?? CleanupDateOperator.None);
-        RowFilterDate = stored?.Date is null ? null : AsDay(stored.Date.Value);
-        RowFilterMaxRows = stored?.MaxRows is null ? string.Empty : stored.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
-        RowFilterKeepNewest = stored?.KeepNewest is null ? string.Empty : stored.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
+        WarnAboutGeneralCondition(options, "The applied profile");
+    }
+
+    private void WarnAboutGeneralCondition(IReadOnlyDictionary<string, string>? options, string holder)
+    {
+        if (CleanupRowFilter.FromOptions(options) is not { } condition)
+        {
+            return;
+        }
+
+        GeneralConditionWarning = $"{holder} holds a condition for every table: {condition.Describe()}. This version has no such condition, so it is NOT applied and more rows go than before. Set it on the tables that need it, on the Advanced tab. The next save removes it from the stored settings";
+        Report("WARNING: " + GeneralConditionWarning);
+    }
+
+    private static IEnumerable<KeyValuePair<string, string>> OptionsThatCount(IReadOnlyDictionary<string, string> options)
+    {
+        return CleanupRowFilter.FromOptions(options) is not null
+            ? options
+            : options.Where(option => !CleanupRowFilter.GeneralConditionOptions.Contains(option.Key, StringComparer.OrdinalIgnoreCase));
     }
 
     private static string Signature(CleanupDecisions decisions)
@@ -2322,7 +2300,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         if (decisions.Options is not null)
         {
-            foreach (var option in decisions.Options)
+            foreach (var option in OptionsThatCount(decisions.Options))
             {
                 parts.Add("o:" + option.Key.ToLowerInvariant() + "=" + option.Value);
             }
@@ -2355,50 +2333,6 @@ public sealed partial class CleanupViewModel : ObservableObject
         RefreshVisibleTables();
     }
 
-    partial void OnShowOnlyKeepAtRiskChanged(bool value)
-    {
-        RefreshVisibleTables();
-        RefreshVisibleKeeps();
-    }
-
-    partial void OnRowFilterOperatorChanged(string value)
-    {
-        if (!_applyingStoredState
-            && RowFilterDate is null
-            && CleanupRowFilterText.Read(value) != CleanupDateOperator.None)
-        {
-            RowFilterDate = AsDay(DateTime.Today);
-            return;
-        }
-
-        SaveGlobalRowFilter();
-    }
-
-    partial void OnRowFilterDateChanged(DateTimeOffset? value)
-    {
-        SaveGlobalRowFilter();
-    }
-
-    partial void OnRowFilterMaxRowsChanged(string value)
-    {
-        SaveGlobalRowFilter();
-    }
-
-    private void SaveGlobalRowFilter()
-    {
-        MarkOptionTouched(RowFilterOption);
-        RefreshFilterProblem();
-
-        string? problem = CleanupRowFilterText.DescribeProblem(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
-        if (problem is not null)
-        {
-            Report($"the condition of the run: {problem}, so the one it already has stays as it is");
-            return;
-        }
-
-        MarkDecisionsChanged();
-    }
-
     private void MarkOptionTouched(string option)
     {
         if (_applyingStoredState)
@@ -2420,10 +2354,6 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public IReadOnlyList<string> DateConditions => CleanupRowFilterText.Operators;
 
-    public IReadOnlyList<string> TableDateConditions => CleanupRowFilterText.TableOperators;
-
-    public CleanupRowFilter? GlobalRowFilter =>
-        CleanupRowFilterText.Build(RowFilterOperator, RowFilterDate, RowFilterMaxRows, RowFilterKeepNewest);
 
     partial void OnShowOnlySectionsWithRowsChanged(bool value)
     {
@@ -2515,7 +2445,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
         foreach (var row in KeepRows)
         {
-            bool keepsData = row.Decision != "keep, drop its data";
+            bool keepsData = row.Decision != CleanupKeepText.DropData;
             _keepDataChoice[KeepKey(row.Table, row.Id)] = keepsData;
             int index = _manualKeeps.FindIndex(entry => entry.Id == row.Id && string.Equals(entry.Table, row.Table, StringComparison.OrdinalIgnoreCase));
             if (index >= 0)
@@ -2631,7 +2561,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 AddKeepRow(new CleanupKeepRow(entry.Table, entry.Id, entry.Name, entry.Reason, entry.Mandatory)
                 {
-                    Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data",
+                    Decision = CleanupKeepText.Write(!entry.KeepLinkedData),
                     IsRepointTarget = _repointTargets.TryGetValue(entry.Table, out var chosen) && chosen == entry.Id
                 });
             }
@@ -2715,13 +2645,13 @@ public sealed partial class CleanupViewModel : ObservableObject
                     FilterOperator = CleanupRowFilterText.WriteFilter(savedFilter),
                     FilterDate = savedFilter?.Date is null ? null : AsDay(savedFilter.Date.Value),
                     FilterMaxRows = savedFilter?.MaxRows is null ? string.Empty : savedFilter.MaxRows.Value.ToString(CultureInfo.InvariantCulture),
-            FilterKeepNewest = savedFilter?.KeepNewest is null ? string.Empty : savedFilter.KeepNewest.Value.ToString(CultureInfo.InvariantCulture)
+            FilterKeepNewest = savedFilter?.KeepNewest is null ? string.Empty : savedFilter.KeepNewest.Value.ToString(CultureInfo.InvariantCulture),
+                    FilterLinkedData = CleanupKeepText.Write(savedFilter?.DropData == true)
                 };
                 tableRow.PropertyChanged += OnTableRowChanged;
                 TableRows.Add(tableRow);
             }
 
-            ApplyKeepRisks();
 
             var emptiedBySection = _plan.Steps
                 .Where(s => s.Action == CleanupAction.DeleteAllRows)
@@ -2780,7 +2710,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             RefreshVisibleSections();
             RefreshVisibleKeeps();
             _rootsChosenByOwner = SectionRows.Count > 0;
-            PlanMatchesDecisions = _storedRun is null || PlanAgreesWithDecisions(_profile);
+            PlanMatchesDecisions = _storedRun is null || PlanAgreesWithDecisions(_profile, _plan);
             RefreshDecisionState();
 
             BuildProgress = 100;
@@ -3345,11 +3275,6 @@ public sealed partial class CleanupViewModel : ObservableObject
                 CollectOrphans = profile.CollectOrphans;
             }
 
-            var global = HoldsRowFilter(options) ? CleanupRowFilter.FromOptions(options) : profile.RowFilter;
-            RowFilterOperator = CleanupRowFilterText.WriteFilter(global);
-            RowFilterDate = global?.Date is null ? null : AsDay(global.Date.Value);
-            RowFilterMaxRows = global?.MaxRows is null ? string.Empty : global.MaxRows.Value.ToString(CultureInfo.InvariantCulture);
-        RowFilterKeepNewest = global?.KeepNewest is null ? string.Empty : global.KeepNewest.Value.ToString(CultureInfo.InvariantCulture);
             _declaredLogs.Clear();
             foreach (var table in profile.DeclaredLogTables ?? new List<string>())
             {
@@ -3453,7 +3378,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         RunReport.Add(string.Empty);
-        RunReport.Add($"rows marked   {outcome.RowsMaterialized,14:N0}");
+        RunReport.Add($"listed to stay{outcome.RowsMaterialized,14:N0}");
         RunReport.Add($"row operations{outcome.RowsAffected,14:N0}");
         RunReport.Add(string.Empty);
         if (outcome.Invariants.Count > 0)
@@ -3711,6 +3636,7 @@ public sealed partial class CleanupViewModel : ObservableObject
                 return;
             }
 
+            WarnAboutGeneralCondition(stored.Options, "This database");
             if (stored.Tables.Count + stored.KeptRecords.Count + stored.ReleasedRecords.Count + stored.Roots.Count == 0)
             {
                 return;
@@ -3789,7 +3715,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     public IReadOnlyList<CleanupKeepEntry> CurrentKeepEntries()
     {
         return KeepRows
-            .Select(row => new CleanupKeepEntry(row.Table, row.Id, row.Name, row.Reason, row.Decision != "keep, drop its data"))
+            .Select(row => new CleanupKeepEntry(row.Table, row.Id, row.Name, row.Reason, row.Decision != CleanupKeepText.DropData))
             .ToList();
     }
 
@@ -3967,10 +3893,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         EmptyProcessState = false;
         CollectOrphans = false;
         CountOrphansAroundTheRun = true;
-        RowFilterOperator = CleanupRowFilterText.None;
-        RowFilterDate = null;
-        RowFilterMaxRows = string.Empty;
-        RowFilterKeepNewest = string.Empty;
+        GeneralConditionWarning = null;
         SelectedSettingsProfile = null;
         SettingsProfiles.Clear();
         if (!_leavingNothingBehind)
@@ -3993,7 +3916,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             _keepDataChoice[KeepKey(entry.Table, entry.Id)] = entry.KeepLinkedData;
             AddKeepRow(new CleanupKeepRow(entry.Table, entry.Id, entry.Name, entry.Reason)
             {
-                Decision = entry.KeepLinkedData ? "keep with its data" : "keep, drop its data"
+                Decision = CleanupKeepText.Write(!entry.KeepLinkedData)
             });
             added++;
         }
@@ -4197,7 +4120,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             await FlushRunLogAsync(true);
-            HasOpenRun = result.Status is not ("done" or "dry-run" or "failed" or "keep-conflict");
+            HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict);
             ConfirmExecute = false;
 
             long deleted = result.RowsBefore - result.RowsAfter;
@@ -4264,6 +4187,11 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         var stored = await _decisions.LoadAsync(connectionString, cancellationToken);
+        if (GeneralConditionWarning is null)
+        {
+            WarnAboutGeneralCondition(stored.Options, "This database");
+        }
+
         _applyingStoredState = true;
         try
         {
@@ -4411,7 +4339,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         return overrides;
     }
 
-    private bool PlanAgreesWithDecisions(CleanupProfile profile)
+    private bool PlanAgreesWithDecisions(CleanupProfile profile, CleanupPlan plan)
     {
         var differing = new List<string>();
         var tables = new HashSet<string>(_savedFilters.Keys, StringComparer.OrdinalIgnoreCase);
@@ -4432,23 +4360,27 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
         }
 
-        bool globalDiffers = !SameFilter(CleanupRowFilter.FromOptions(_rememberedOptions), profile.RowFilter);
+        bool holdsTheGeneralCondition = plan.Steps.Any(step => step.RowFilter is not null && !(profile.Overrides.TryGetValue(step.Table, out var own) && own.RowFilter is { IsSet: true }));
         string? elsewhere = WhatElseDiffers(profile);
-        if (differing.Count == 0 && !globalDiffers && elsewhere is null)
+        if (differing.Count == 0 && !holdsTheGeneralCondition && elsewhere is null)
         {
             return true;
         }
 
-        if (differing.Count == 0 && !globalDiffers)
+        if (differing.Count == 0 && !holdsTheGeneralCondition)
         {
             Report("the plan kept in the database was built with other decisions: " + elsewhere + ". Build the plan again before running the cleanup");
             return false;
         }
 
-        string what = globalDiffers
-            ? "the condition set for every table"
-            : "the condition of " + string.Join(", ", differing.Take(5));
-        if (!globalDiffers && differing.Count > 5)
+        if (holdsTheGeneralCondition)
+        {
+            Report("the plan kept in the database was built with a condition for every table, and this version has no such condition: set it on the tables that need it, then build the plan again before running the cleanup");
+            return false;
+        }
+
+        string what = "the condition of " + string.Join(", ", differing.Take(5));
+        if (differing.Count > 5)
         {
             what += " and " + (differing.Count - 5).ToString(CultureInfo.InvariantCulture) + " more";
         }
@@ -4544,15 +4476,6 @@ public sealed partial class CleanupViewModel : ObservableObject
         return first.SetEquals(second);
     }
 
-    private static bool HoldsRowFilter(IReadOnlyDictionary<string, string>? options)
-    {
-        return options is not null
-            && (options.ContainsKey(CleanupRowFilter.OperatorOption)
-                || options.ContainsKey(CleanupRowFilter.DateOption)
-                || options.ContainsKey(CleanupRowFilter.MaxRowsOption)
-                || options.ContainsKey(CleanupRowFilter.KeepNewestOption));
-    }
-
     private static bool SameFilter(CleanupRowFilter? left, CleanupRowFilter? right)
     {
         var first = left is null || !left.IsSet ? null : left;
@@ -4566,58 +4489,12 @@ public sealed partial class CleanupViewModel : ObservableObject
             && first.Date == second.Date
             && first.MaxRows == second.MaxRows
             && first.KeepNewest == second.KeepNewest
-            && first.Unrestricted == second.Unrestricted;
+            && first.DropData == second.DropData;
     }
 
     private CleanupRowFilter? FilterOf(string table)
     {
         return _savedFilters.TryGetValue(table, out var found) ? found : null;
-    }
-
-    private void ApplyKeepRisks()
-    {
-        var risks = _plan?.KeepRisks;
-        if (risks is null || risks.Count == 0)
-        {
-            foreach (var row in TableRows)
-            {
-                row.KeepAtRisk = false;
-                row.KeepRiskNote = string.Empty;
-            }
-
-            foreach (var keep in KeepRows)
-            {
-                keep.KeepAtRisk = false;
-                keep.KeepRiskNote = string.Empty;
-            }
-
-            return;
-        }
-
-        var byTable = risks
-            .GroupBy(risk => risk.Table, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(
-                group => group.Key,
-                group => string.Join("; ", group.Take(3).Select(risk => $"{risk.Column} -> {risk.ParentTable}")),
-                StringComparer.OrdinalIgnoreCase);
-
-        foreach (var row in TableRows)
-        {
-            bool risky = byTable.TryGetValue(row.Table, out var note);
-            row.KeepAtRisk = risky;
-            row.KeepRiskNote = risky
-                ? "a kept row of this table is deleted anyway when the record it must point at goes: " + note
-                : string.Empty;
-        }
-
-        foreach (var keep in KeepRows)
-        {
-            bool risky = byTable.TryGetValue(keep.Table, out var note);
-            keep.KeepAtRisk = risky;
-            keep.KeepRiskNote = risky
-                ? "this record is deleted anyway if the record it must point at goes: " + note
-                : string.Empty;
-        }
     }
 
     private CleanupProfile BuildProfile(IReadOnlyList<CleanupKeepEntry> keepEntries, IReadOnlyList<string> roots, Dictionary<string, CleanupTableOverride> overrides)
@@ -4643,15 +4520,12 @@ public sealed partial class CleanupViewModel : ObservableObject
             EmptyLogTables,
             EmptyProcessState,
             CollectOrphans,
-            100_000,
-            0.01,
             1_048_576,
             keepEntries
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             _declaredLogs.ToList(),
-            GlobalRowFilter,
             _appliedProfileId == Guid.Empty ? null : _appliedProfileId,
             CountOrphansAroundTheRun);
     }
@@ -4663,18 +4537,12 @@ public sealed partial class CleanupKeepRow : ObservableObject
     private bool _canRemove;
 
     [ObservableProperty]
-    private bool _keepAtRisk;
-
-    [ObservableProperty]
-    private string _keepRiskNote = string.Empty;
-
-    [ObservableProperty]
     private bool _isRepointTarget;
 
     [ObservableProperty]
-    private string _decision = "keep with its data";
+    private string _decision = CleanupKeepText.WithData;
 
-    private string _lastDecision = "keep with its data";
+    private string _lastDecision = CleanupKeepText.WithData;
 
     partial void OnDecisionChanged(string value)
     {
@@ -4740,6 +4608,7 @@ public sealed partial class CleanupTableRow : ObservableObject
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanSetDateCondition))]
+    [NotifyPropertyChangedFor(nameof(CanSetLinkedData))]
     private string _filterOperator = CleanupRowFilterText.None;
 
     private string _lastFilterOperator = CleanupRowFilterText.None;
@@ -4756,6 +4625,7 @@ public sealed partial class CleanupTableRow : ObservableObject
     }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSetLinkedData))]
     private DateTimeOffset? _filterDate;
 
     [ObservableProperty]
@@ -4813,13 +4683,24 @@ public sealed partial class CleanupTableRow : ObservableObject
     private string _filterMaxRows = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanSetLinkedData))]
     private string _filterKeepNewest = string.Empty;
 
     [ObservableProperty]
-    private bool _keepAtRisk;
+    private string _filterLinkedData = CleanupKeepText.WithData;
 
-    [ObservableProperty]
-    private string _keepRiskNote = string.Empty;
+    private string _lastFilterLinkedData = CleanupKeepText.WithData;
+
+    partial void OnFilterLinkedDataChanged(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            FilterLinkedData = _lastFilterLinkedData;
+            return;
+        }
+
+        _lastFilterLinkedData = value;
+    }
 
     private string _lastDecision = "auto";
 
@@ -4872,22 +4753,26 @@ public sealed partial class CleanupTableRow : ObservableObject
 
     public bool RowsDeleted { get; init; }
 
-    public bool CanSetDateCondition => HasCreatedOnColumn && RowsDeleted
+    public bool CanSetDateCondition => HasCreatedOnColumn
         && !string.Equals(FilterOperator, CleanupRowFilterText.None, StringComparison.Ordinal);
 
-    public bool CanSetRowLimit => EmptiedWhole;
+    public bool CanSetRowLimit => RowsDeleted;
 
-    public string DateConditionHint => !RowsDeleted
-        ? "The plan deletes no row of this table, so a condition has nothing to act on"
-        : HasCreatedOnColumn
+    public bool CanSetLinkedData => CleanupRowFilterText.Build(FilterOperator, FilterDate, null, FilterKeepNewest) is { HoldsRowsBack: true };
+
+    public string DateConditionHint => !HasCreatedOnColumn
+        ? "This table has no CreatedOn column, so a date condition cannot reach it"
+        : RowsDeleted
             ? "Rows the condition selects are deleted; the rest are held back and keep their place even when the record they belong to goes, as do rows with no CreatedOn value"
-            : "This table has no CreatedOn column, so a date condition cannot reach it";
+            : "The plan deletes no row of this table. Rows the condition does not select, and rows with no CreatedOn value, act like records kept by hand: with \"keep with its data\" everything below them stays";
 
-    public string RowLimitHint => !EmptiedWhole
-        ? "A limit only applies where the plan empties the table whole. Rows of this table go because the record they belong to goes, so there is no selection to limit"
+    public string RowLimitHint => !RowsDeleted
+        ? "The plan deletes no row of this table, so a limit has nothing to act on"
+        : !EmptiedWhole
+        ? "Delete at most this many rows of this table, oldest first, among the rows whose record stays without its data (keep, drop its data). Rows that belong to a deleted record always go with it and are not counted"
         : HasCreatedOnColumn
-            ? "Delete at most this many rows of this table, oldest first"
-            : "Delete at most this many rows of this table. This table has no CreatedOn column, so which rows go is decided by Id, not by age";
+            ? "Delete at most this many rows of this table, oldest first. Rows that belong to a deleted record always go with it and are not counted"
+            : "Delete at most this many rows of this table. This table has no CreatedOn column, so which rows go is decided by Id, not by age. Rows that belong to a deleted record always go with it and are not counted";
 }
 
 public sealed partial class CleanupSectionRow : ObservableObject

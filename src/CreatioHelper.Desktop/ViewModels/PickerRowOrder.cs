@@ -9,7 +9,7 @@ public sealed partial class KeepPickerRow
         nameof(Table) => (a, b) => string.Compare(a.Table, b.Table, StringComparison.OrdinalIgnoreCase),
         nameof(Name) => (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase),
         nameof(IsPicked) => (a, b) => a.IsPicked.CompareTo(b.IsPicked),
-        nameof(KeepLinkedData) => (a, b) => a.KeepLinkedData.CompareTo(b.KeepLinkedData),
+        nameof(LinkedData) => (a, b) => string.Compare(a.LinkedData, b.LinkedData, StringComparison.OrdinalIgnoreCase),
         _ => null
     };
 }

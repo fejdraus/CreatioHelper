@@ -34,8 +34,6 @@ public class AppSettings
         set => _rollingRestartBatchSize = value < 1 ? 1 : value;
     }
 
-    public bool CleanupEmptyWholeTables { get; set; }
-
     private int _cleanupBatchSize = 100000;
 
     public int CleanupBatchSize

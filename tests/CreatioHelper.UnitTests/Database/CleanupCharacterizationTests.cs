@@ -16,15 +16,15 @@ public sealed class CleanupCharacterizationTests
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable);
         await db.SeedChildrenAsync(count);
-        await db.PrepareReleaseSetsAsync(!nullable);
+        Guid? replacement = nullable ? null : (Guid)(await db.ScalarAsync($"SELECT Id FROM [{db.Parent}] WHERE Number = 2"))!;
+        var link = await db.PrepareLinkToReleaseAsync(replacement);
         await db.CreateUpdateAuditAsync();
-        string? replacement = nullable ? null : ((Guid)(await db.ScalarAsync($"SELECT Id FROM [{db.Parent}] WHERE Number = 2"))!).ToString();
 
         long total = 0;
         var batches = new List<long>();
         for (int attempt = 0; attempt < 4; attempt++)
         {
-            long changed = await db.Sets.ReleaseKeptLinkAsync(db.Session, db.Child, "ParentId", db.Parent, replacement, 20000, db.Token);
+            long changed = await db.Data.ChangeReferencesAsync(db.Session, null, link, 20000, db.Token);
             batches.Add(changed);
             total += changed;
             if (changed == 0)
@@ -135,7 +135,7 @@ public sealed class CleanupCharacterizationTests
         await db.SeedChildrenAsync(20003);
         await db.SqlAsync($"ALTER TABLE [{db.Child}] DROP CONSTRAINT [{await db.ForeignKeyNameAsync()}]");
         await db.CreateUpdateAuditAsync();
-        var plan = await db.PlanAsync(db.Step(1, db.Child) with { Strategy = CleanupStrategy.Truncate });
+        var plan = await db.PlanAsync(db.Step(1, db.Child));
 
         var result = await db.ExecuteAsync(plan, nullable: false);
 
@@ -148,18 +148,18 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
-    public async Task ATableSomethingPointsAtIsStillEmptiedInBatches()
+    public async Task ATableSomethingPointsAtIsEmptiedInOneOperationToo()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedChildrenAsync(7);
-        var plan = await db.PlanAsync(db.Step(1, db.Parent) with { Strategy = CleanupStrategy.Truncate });
+        var plan = await db.PlanAsync(db.Step(1, db.Parent));
 
         var result = await db.ExecuteAsync(plan);
 
         Assert.Equal("done", result.Status);
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
-        Assert.Null(await db.ScalarAsync(
-            $"SELECT TOP (1) Message FROM _ch_cleanup_step WHERE TableName = '{db.Parent}' AND Message = 'emptied in one operation'"));
+        Assert.Equal("emptied in one operation", (string?)await db.ScalarAsync(
+            $"SELECT TOP (1) Message FROM _ch_cleanup_step WHERE TableName = '{db.Parent}'"));
     }
 
     [SkippableFact]
@@ -172,7 +172,7 @@ public sealed class CleanupCharacterizationTests
             UPDATE [{db.Child}] SET CreatedOn = '20190101' WHERE Number < 0;
             """);
         var child = db.Step(1, db.Child, CleanupAction.DeleteLinkedRows)
-            with { RowFilter = new CleanupRowFilter(CleanupDateOperator.None, null, null, false, 3), HasCreatedOnColumn = true };
+            with { RowFilter = new CleanupRowFilter(KeepNewest: 3), HasCreatedOnColumn = true };
         var parent = db.Step(2, db.Parent);
 
         var result = await db.ExecuteAsync(await db.PlanAsync(child, parent));
@@ -182,32 +182,22 @@ public sealed class CleanupCharacterizationTests
         Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
         Assert.Equal("5,6,7", (string?)await db.ScalarAsync($"SELECT STRING_AGG(CONVERT(nvarchar(10), Number), ',') WITHIN GROUP (ORDER BY Number) FROM [{db.Child}]"));
         Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] WHERE ParentId IS NULL"));
-        Assert.Contains(result.Notes, note => note.Contains("they keep their place but not their data", StringComparison.Ordinal));
+        Assert.Contains(result.Notes, note => note.Contains("asked to keep the newest of their table", StringComparison.Ordinal) && note.Contains("their linked data stays with them", StringComparison.Ordinal));
     }
 
     [SkippableFact]
-    public async Task ExecutorCarriesOnInsideThePreparationAndDoesNotMarkTheSameTableTwice()
+    public async Task ExecutorCarriesOnInsideThePreparationAndDoesNotDecideTheSameTableTwice()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedChildrenAsync(7);
         await db.CreatePhaseAuditAsync();
-        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Pending, db.Child, db.Token);
-        await db.SqlAsync($"INSERT INTO [{db.Audit}] (Changed, RunStatus) VALUES (0, 'trip');");
-        await db.SqlAsync($"""
-            CREATE TRIGGER [{db.Trigger}] ON [_ch_pnd_{db.Child}] AFTER INSERT AS
-            BEGIN
-                IF EXISTS (SELECT 1 FROM [{db.Audit}] WHERE RunStatus = 'trip')
-                BEGIN
-                    THROW 51000, 'preparation stopped on purpose', 1;
-                END
-            END
-            """);
+        await db.StopWhenAListIsCreatedForAsync(db.Child);
         var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
 
         await Assert.ThrowsAnyAsync<Exception>(() => db.ExecuteAsync(plan));
 
-        Assert.Equal(2, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'delete'"));
-        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'marking rows to delete: {db.Parent},%'"));
+        Assert.Equal(1, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'stay'"));
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(DISTINCT Phase) FROM [{db.Phases}] WHERE Phase LIKE 'deciding what stays:%now {db.Parent}'"));
         Guid stopped = (Guid)(await db.ScalarAsync("SELECT Id FROM _ch_cleanup_run WHERE FinishedOn IS NULL"))!;
 
         await db.SqlAsync($"UPDATE [{db.Audit}] SET RunStatus = 'pass'; DELETE FROM [{db.Phases}];");
@@ -215,29 +205,20 @@ public sealed class CleanupCharacterizationTests
 
         Assert.Equal("done", result.Status);
         Assert.Equal(stopped, result.RunId);
-        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'marking rows to delete:%'"));
-        Assert.Equal(2, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'delete'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Phases}] WHERE Phase LIKE 'deciding what stays:%now {db.Parent}'"));
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(DISTINCT Phase) FROM [{db.Phases}] WHERE Phase LIKE 'deciding what stays:%now {db.Child}'"));
+        Assert.Equal(2, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'stay'"));
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
         Assert.Contains(result.Notes, note => note.Contains($"carries on inside the preparation of run {stopped}", StringComparison.Ordinal));
     }
 
     [SkippableFact]
-    public async Task AResumedRunDeletesTheRowsTheStoppedOneHadMarkedButNotYetMoved()
+    public async Task AResumedRunDeletesWhatTheStoppedOneHadDecidedAndNothingElse()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedChildrenAsync(7);
-        await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Pending, db.Child, db.Token);
-        await db.SqlAsync($"INSERT INTO [{db.Audit}] (Changed, RunStatus) VALUES (0, 'trip');");
-        await db.SqlAsync($"""
-            CREATE TRIGGER [{db.Trigger}] ON [_ch_pnd_{db.Child}] AFTER INSERT AS
-            BEGIN
-                IF EXISTS (SELECT 1 FROM [{db.Audit}] WHERE RunStatus = 'trip')
-                BEGIN
-                    THROW 51000, 'preparation stopped on purpose', 1;
-                END
-            END
-            """);
+        await db.StopWhenAListIsCreatedForAsync(db.Child);
         var budget = new CleanupRowFilter(CleanupDateOperator.None, null, 1);
         var plan = await db.PlanAsync(
             db.Step(1, db.Child, CleanupAction.DeleteLinkedRows),
@@ -247,14 +228,13 @@ public sealed class CleanupCharacterizationTests
 
         await db.SqlAsync($"""
             UPDATE [{db.Audit}] SET RunStatus = 'pass';
-            INSERT INTO [_ch_pnd_{db.Parent}] (Id) SELECT Id FROM [{db.Parent}] WHERE Number = 2
-            AND NOT EXISTS (SELECT 1 FROM [_ch_pnd_{db.Parent}] q WHERE q.Id = [{db.Parent}].Id)
-            AND NOT EXISTS (SELECT 1 FROM [_ch_del_{db.Parent}] d WHERE d.Id = [{db.Parent}].Id);
+            UPDATE [{db.Parent}] SET CreatedOn = '20300101' WHERE Number = 3;
             """);
         var result = await db.ExecuteAsync(plan);
 
         Assert.Equal("done", result.Status);
-        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}] WHERE Number = 2"));
+        Assert.Equal("2,3", (string?)await db.ScalarAsync($"SELECT STRING_AGG(CONVERT(nvarchar(10), Number), ',') WITHIN GROUP (ORDER BY Number) FROM [{db.Parent}]"));
+        Assert.Equal("-3,-2", (string?)await db.ScalarAsync($"SELECT STRING_AGG(CONVERT(nvarchar(10), Number), ',') WITHIN GROUP (ORDER BY Number) FROM [{db.Child}]"));
     }
 
     [SkippableFact]
@@ -314,7 +294,7 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
-    public async Task ExecutorRefusesToDeleteARecordTheKeepListNamesInsteadOfGivingItUp()
+    public async Task TheRecordAKeptRowMustNameStaysWithItAndWithoutItsData()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable: false);
         await db.SeedChildrenAsync(7);
@@ -324,12 +304,12 @@ public sealed class CleanupCharacterizationTests
         var parent = db.Step(2, db.Parent);
 
         var plan = await db.PlanAsync(child, parent);
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => db.ExecuteAsync(plan, db.Profile(keep), nullable: false));
+        var result = await db.ExecuteAsync(plan, db.Profile(keep), nullable: false);
 
-        Assert.Contains("1 record(s) of " + db.Child + " that are on the keep list", error.Message, StringComparison.Ordinal);
-        Assert.Contains("the opposite of what the keep list says", error.Message, StringComparison.Ordinal);
-        Assert.Equal(7 + 3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
-        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Equal("done", result.Status);
+        Assert.Equal(1, await db.NumberAsync($"SELECT SUM(Number) FROM [{db.Child}]"));
+        Assert.Equal(1, await db.NumberAsync($"SELECT SUM(Number) FROM [{db.Parent}]"));
+        Assert.Contains(result.Notes, note => note.StartsWith($"1 record(s) of {db.Parent} stay because kept rows of {db.Child} point at them", StringComparison.Ordinal));
     }
 
     [SkippableFact]
@@ -340,12 +320,13 @@ public sealed class CleanupCharacterizationTests
         await db.Sets.CreateSetAsync(db.Session, CleanupSetKind.Keep, db.Child, db.Token);
         await db.SqlAsync($"INSERT INTO [_ch_keep_{db.Child}] SELECT Id FROM [{db.Child}] WHERE Number = 1");
         string protectedId = ((Guid)(await db.ScalarAsync($"SELECT Id FROM [{db.Child}] WHERE Number = 2"))!).ToString();
-        var scope = new CleanupKeepScope([protectedId], null);
+        var stay = new CleanupTableStay(db.Child, CleanupStayKind.ByCondition, null,
+            new CleanupStayRules(db.Child, true, true, true, [new CleanupStaySelection(null, null)], [], [], [], [], [protectedId], [], null, null));
         var batches = new List<long>();
         for (int attempt = 0; attempt < 5; attempt++)
         {
             await using var transaction = await db.Session.BeginTransactionAsync(db.Token);
-            long changed = await db.Data.DeleteBatchAsync(db.Session, transaction, db.Child, scope, true, 3, db.Token);
+            long changed = await db.Data.DeleteGoingRowsAsync(db.Session, transaction, stay, null, 3, db.Token);
             await transaction.CommitAsync(db.Token);
             batches.Add(changed);
             if (changed == 0)

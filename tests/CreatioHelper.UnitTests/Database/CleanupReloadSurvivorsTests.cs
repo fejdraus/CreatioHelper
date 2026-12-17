@@ -6,6 +6,7 @@ using Xunit;
 
 namespace CreatioHelper.Tests.Database;
 
+[Collection("cleanup characterization")]
 public class CleanupReloadSurvivorsTests
 {
     [SkippableFact]
@@ -22,7 +23,7 @@ public class CleanupReloadSurvivorsTests
 
         var result = await db.ExecuteAsync(await db.PlanAsync(
             db.Step(1, db.Child, CleanupAction.DeleteLinkedRows),
-            db.Step(2, db.Parent) with { Strategy = CleanupStrategy.ReloadSurvivors }), profile);
+            db.Step(2, db.Parent)), profile);
 
         Assert.Equal("done", result.Status);
         Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_step WHERE StepNumber = 2 AND Message LIKE '%carrying the surviving rows out and back%'"));
@@ -46,7 +47,7 @@ public class CleanupReloadSurvivorsTests
 
         var result = await db.ExecuteAsync(await db.PlanAsync(
             db.Step(1, db.Child, CleanupAction.DeleteLinkedRows),
-            db.Step(2, db.Parent) with { Strategy = CleanupStrategy.ReloadSurvivors }), profile);
+            db.Step(2, db.Parent)), profile);
 
         Assert.Equal("done", result.Status);
         Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_step WHERE StepNumber = 2 AND Message LIKE '%carrying the surviving rows out and back%'"));

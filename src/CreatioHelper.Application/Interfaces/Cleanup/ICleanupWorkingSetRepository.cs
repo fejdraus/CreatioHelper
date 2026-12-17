@@ -7,47 +7,17 @@ public interface ICleanupWorkingSetRepository
 {
     Task CreateSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
 
-    Task EnsureSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
-
-    Task<long> RefillFrontierAsync(ICleanupDbSession session, string table, CleanupSetKind from, CleanupSetKind to, CancellationToken cancellationToken = default);
-
-    Task<bool> SetExistsAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
-
-    Task<bool> SetHasRowsAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
-
     Task<long> CountSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
 
-    Task<long> SeedAllRowsAsync(ICleanupDbSession session, string table, CleanupKeepScope keep, string? filterColumn, string? filterValue, long? maxRows, string? orderColumn, CancellationToken cancellationToken = default);
+    Task<long> SeedKeptRowsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> ids, CleanupSetKind into, CancellationToken cancellationToken = default);
 
-    Task<long> SeedOrphansAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, long? maxRows, CancellationToken cancellationToken = default);
+    Task<long> SeedKeptRowsByDateAsync(ICleanupDbSession session, string table, CleanupRowFilter filter, CleanupSetKind into, IReadOnlyList<string> except, CancellationToken cancellationToken = default);
 
-    Task<long> PushEdgeAsync(ICleanupDbSession session, CleanupPushEdgeRequest request, CancellationToken cancellationToken = default);
+    Task<long> SeedKeptNewestRowsAsync(ICleanupDbSession session, string table, long count, CleanupSetKind into, IReadOnlyList<string> except, CancellationToken cancellationToken = default);
 
-    Task<long> SeedSurvivorsOfCoveredParentAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default);
+    Task<long> PushKeptEdgeAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, CleanupSetKind into, CancellationToken cancellationToken = default);
 
-    Task<long> SeedKeptRowsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
-
-    Task<long> SeedKeptRowsByDateAsync(ICleanupDbSession session, string table, CleanupRowFilter filter, CancellationToken cancellationToken = default);
-
-    Task<long> SeedKeptNewestRowsAsync(ICleanupDbSession session, string table, long count, CancellationToken cancellationToken = default);
-
-    Task<long> PushKeptEdgeAsync(ICleanupDbSession session, string table, string column, string parentTable, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default);
-
-    Task<long> ReleaseKeptLinkAsync(ICleanupDbSession session, string table, string column, string parentTable, string? replacement, int batchSize, CancellationToken cancellationToken = default);
-
-    Task<long> CountKeptLinksToReleaseAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default);
-
-    Task<long> GiveUpKeptRowsAsync(ICleanupDbSession session, string table, string column, string parentTable, CancellationToken cancellationToken = default);
-
-    Task<long> CountDateHeldGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, CleanupRowFilter filter, CancellationToken cancellationToken = default);
-
-    Task<long> CountProtectedGiveUpsAsync(ICleanupDbSession session, string table, string column, string parentTable, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
-
-    Task<IReadOnlyList<string>> SelectSetMembersAsync(ICleanupDbSession session, CleanupSetKind kind, string table, IReadOnlyCollection<string> ids, CancellationToken cancellationToken = default);
-
-    Task<long> SeedOwnedHoldersAsync(ICleanupDbSession session, string setName, string holderTable, string holderColumn, string sourceSetName, CancellationToken cancellationToken = default);
-
-    Task<long> DeleteRowsHoldingParentAsync(ICleanupDbSession session, string childTable, string childColumn, string parentTable, bool excludeKeepSet, CancellationToken cancellationToken = default);
+    Task<long> SeedNamedRecordsAsync(ICleanupDbSession session, CleanupStayRules? marked, CleanupDataLink link, CancellationToken cancellationToken = default);
 
     Task<long> PromoteAsync(ICleanupDbSession session, string table, CleanupSetKind from, CleanupSetKind to, CleanupSetKind source, CancellationToken cancellationToken = default);
 
@@ -57,5 +27,25 @@ public interface ICleanupWorkingSetRepository
 
     Task<IReadOnlyCollection<string>> ReadNonEmptySetsAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<string>> ReadSetTablesAsync(ICleanupDbSession session, CleanupSetKind kind, CancellationToken cancellationToken = default);
+    Task DropSetAsync(ICleanupDbSession session, CleanupSetKind kind, string table, CancellationToken cancellationToken = default);
+
+    Task<bool> AnyRowIsMarkedAsync(ICleanupDbSession session, CleanupStayRules rules, CancellationToken cancellationToken = default);
+
+    Task<long> FillStaySetAsync(ICleanupDbSession session, CleanupStayRules rules, CleanupStayLink? searchFrom, CancellationToken cancellationToken = default);
+
+    Task<long> NarrowStaySetAsync(ICleanupDbSession session, CleanupStayRules rules, bool holdsRowsAbove, CancellationToken cancellationToken = default);
+
+    Task<bool> StayingRowHangsOnAGoingOneAsync(ICleanupDbSession session, CleanupTableStay stay, string hierarchyColumn, CancellationToken cancellationToken = default);
+
+    Task<(long Changed, long Above)> KeepRowsAboveStayingOnesAsync(ICleanupDbSession session, CleanupStayRules rules, string hierarchyColumn, CancellationToken cancellationToken = default);
+
+    Task<long> CountStayingRowsAsync(ICleanupDbSession session, CleanupTableStay stay, CancellationToken cancellationToken = default);
+
+    Task<bool> RecordGoesAsync(ICleanupDbSession session, CleanupTableStay stay, string id, CancellationToken cancellationToken = default);
+
+    Task<CleanupLimitBorder> ReadSharedLimitBorderAsync(ICleanupDbSession session, CleanupStayRules unlimited, CleanupStayRules withoutTheShare, bool listed, long maxRows, bool orderedByDate, CancellationToken cancellationToken = default);
+
+    Task<CleanupSetSize> MeasureStaySetsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<CleanupStaySetSize>> ReadStaySetSizesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 }

@@ -128,20 +128,20 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
             fingerprint = await schema.ReadFingerprintAsync(session, CancellationToken.None);
         }
 
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            MsSqlCleanup.Executor().ExecuteAsync(
-                Probe,
-                IntrospectionWithAMandatoryHolder(),
-                PlanWithAMandatoryHolder(fingerprint),
-                Profile(),
-                false,
-                false,
-                false,
-                CancellationToken.None));
+        var refusal = await MsSqlCleanup.Executor().ExecuteAsync(
+            Probe,
+            IntrospectionWithAMandatoryHolder(),
+            PlanWithAMandatoryHolder(fingerprint),
+            Profile(),
+            false,
+            false,
+            false,
+            CancellationToken.None);
 
         var parent = await ScalarAsync($"SELECT LeadId FROM Activity WHERE Id = '{RecentActivity}'");
 
-        Assert.Contains("the date condition of the run keeps", refusal.Message);
+        Assert.Equal("keep-conflict", refusal.Status);
+        Assert.Contains(refusal.Notes, note => note.Contains("the date condition of the run keeps", StringComparison.Ordinal));
         Assert.Equal(OldLead, parent is Guid id ? id : Guid.Empty);
     }
 
@@ -241,11 +241,11 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
         {
             Steps = new List<CleanupPlanStep>
             {
-                new(3, "Activity", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.BatchedDelete,
+                new(3, "Activity", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.ChosenAtRunTime,
                     "LeadId", "Lead", 1, 1, 1, true, null, null, null, "children of the deleted leads", null, filter, true),
-                new(2, "TaskItem", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.BatchedDelete,
+                new(2, "TaskItem", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.ChosenAtRunTime,
                     "LeadId", "Lead", 1, 1, 1, true, null, null, null, "children of the deleted leads", null, filter, true),
-                new(1, "Lead", CleanupTableClass.Business, CleanupAction.DeleteAllRows, CleanupStrategy.BatchedDelete,
+                new(1, "Lead", CleanupTableClass.Business, CleanupAction.DeleteAllRows, CleanupStrategy.ChosenAtRunTime,
                     null, null, 1, 1, 0, true, null, null, null, "chosen root", null, filter, true)
             }
         };
@@ -270,9 +270,9 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
             new List<string>(),
             new List<CleanupPlanStep>
             {
-                new(1, "Activity", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.BatchedDelete,
+                new(1, "Activity", CleanupTableClass.Business, CleanupAction.DeleteLinkedRows, CleanupStrategy.ChosenAtRunTime,
                     "LeadId", "Lead", 1, 1, 1, true, null, null, null, "children of the deleted leads", null, filter, true),
-                new(2, "Lead", CleanupTableClass.Business, CleanupAction.DeleteAllRows, CleanupStrategy.BatchedDelete,
+                new(2, "Lead", CleanupTableClass.Business, CleanupAction.DeleteAllRows, CleanupStrategy.ChosenAtRunTime,
                     null, null, 1, 1, 0, true, null, null, null, "chosen root", null, filter, true)
             },
             new List<CleanupTriggerDecision>(),
@@ -291,8 +291,6 @@ INSERT INTO TaskItem (Id, CreatedOn, LeadId) VALUES ('" + RecentTask + @"', '202
             false,
             false,
             false,
-            0,
-            0,
             0);
     }
 

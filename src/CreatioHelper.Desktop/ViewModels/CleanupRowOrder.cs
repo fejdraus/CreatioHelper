@@ -32,11 +32,11 @@ public sealed partial class CleanupTableRow
         nameof(PlannedAction) => (a, b) => string.Compare(a.PlannedAction, b.PlannedAction, StringComparison.OrdinalIgnoreCase),
         nameof(Decision) => (a, b) => string.Compare(a.Decision, b.Decision, StringComparison.OrdinalIgnoreCase),
         nameof(Planned) => (a, b) => a.Planned.CompareTo(b.Planned),
-        nameof(KeepAtRisk) => (a, b) => a.KeepAtRisk.CompareTo(b.KeepAtRisk),
         nameof(FilterOperator) => (a, b) => string.Compare(a.FilterOperator, b.FilterOperator, StringComparison.OrdinalIgnoreCase),
         nameof(FilterDate) => (a, b) => Nullable.Compare(a.FilterDate, b.FilterDate),
         nameof(FilterMaxRows) => (a, b) => string.Compare(a.FilterMaxRows, b.FilterMaxRows, StringComparison.OrdinalIgnoreCase),
         nameof(FilterKeepNewest) => (a, b) => AsCount(a.FilterKeepNewest).CompareTo(AsCount(b.FilterKeepNewest)),
+        nameof(FilterLinkedData) => (a, b) => string.Compare(a.FilterLinkedData, b.FilterLinkedData, StringComparison.OrdinalIgnoreCase),
         _ => null
     };
 
@@ -54,8 +54,6 @@ public sealed partial class CleanupKeepRow
         nameof(Name) => (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase),
         nameof(Reason) => (a, b) => string.Compare(a.Reason, b.Reason, StringComparison.OrdinalIgnoreCase),
         nameof(Decision) => (a, b) => string.Compare(a.Decision, b.Decision, StringComparison.OrdinalIgnoreCase),
-        nameof(KeepRiskNote) => (a, b) => string.Compare(a.KeepRiskNote, b.KeepRiskNote, StringComparison.OrdinalIgnoreCase),
-        nameof(KeepAtRisk) => (a, b) => a.KeepAtRisk.CompareTo(b.KeepAtRisk),
         nameof(Mandatory) => (a, b) => a.Mandatory.CompareTo(b.Mandatory),
         nameof(IsRepointTarget) => (a, b) => a.IsRepointTarget.CompareTo(b.IsRepointTarget),
         _ => null

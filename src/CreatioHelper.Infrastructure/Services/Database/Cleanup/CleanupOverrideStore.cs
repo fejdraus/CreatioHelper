@@ -66,18 +66,13 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
                     Math.Round(t.SizeMb, 1),
                     touched,
                     decided is null ? "auto" : decided.Action.ToString().ToLowerInvariant(),
-                    filter is null
-                        ? string.Empty
-                        : filter.Unrestricted
-                            ? CleanupRowFilter.UnrestrictedMarker
-                            : filter.HasDate
-                                ? filter.DateOperator.ToString()
-                                : string.Empty,
+                    filter is { HasDate: true } ? filter.DateOperator.ToString() : string.Empty,
                     filter is null || !filter.HasDate
                         ? string.Empty
                         : filter.Date!.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     filter is null || !filter.HasLimit ? 0 : filter.MaxRows!.Value,
                     filter is null || !filter.HasKeepNewest ? 0 : filter.KeepNewest!.Value,
+                    filter is not { HoldsRowsBack: true, DropData: true },
                     filter is null || !filter.IsSet
                         ? string.Empty
                         : "a build older than this one reads Action from this row but not the condition next to it, so it would delete every row this action reaches instead of the ones the condition names");
@@ -153,7 +148,7 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
         problem = null;
         if (string.Equals(record.DateCondition, CleanupRowFilter.UnrestrictedMarker, StringComparison.OrdinalIgnoreCase))
         {
-            return new CleanupRowFilter(CleanupDateOperator.None, null, null, true);
+            return null;
         }
 
         var dateOperator = CleanupDateOperator.None;
@@ -191,7 +186,7 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
             return null;
         }
 
-        var filter = new CleanupRowFilter(dateOperator, date, record.MaxRows > 0 ? record.MaxRows : null, false, record.KeepNewest > 0 ? record.KeepNewest : null);
+        var filter = new CleanupRowFilter(dateOperator, date, record.MaxRows > 0 ? record.MaxRows : null, record.KeepNewest > 0 ? record.KeepNewest : null, !record.KeepLinkedData);
         return filter.IsSet ? filter : null;
     }
 
@@ -214,5 +209,6 @@ public sealed partial class CleanupOverrideStore : ICleanupOverrideStore
         string Date = "",
         long MaxRows = 0,
         long KeepNewest = 0,
+        bool KeepLinkedData = true,
         string OlderBuildsIgnoreTheCondition = "");
 }

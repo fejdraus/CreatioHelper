@@ -32,12 +32,9 @@ public class CleanupJournalJsonTests
         EmptyLogTables: true,
         EmptyStateTables: false,
         CollectOrphans: true,
-        ReloadMaxSurvivorRows: 1000,
-        ReloadMaxSurvivorShare: 0.25,
         UnusedBlobMinBytes: 4096,
         RepointTargets: new Dictionary<string, string> { ["Activity"] = "Supervisor" },
         DeclaredLogTables: new[] { "SysProcessLog" },
-        RowFilter: new CleanupRowFilter(CleanupDateOperator.Before, new DateTime(2024, 6, 1)),
         SettingsProfileId: Guid.Parse("BC6924D1-0000-0000-0000-000000000003"));
 
     private static CleanupPlanNotes SampleNotes() => new(
@@ -45,7 +42,9 @@ public class CleanupJournalJsonTests
         new[] { "the limit cannot be honoured" },
         new[] { "Contact -> Account" },
         new[] { "Activity" },
-        new[] { new CleanupKeepRisk("Activity", "AuthorId", "Contact") });
+        new[] { new CleanupDataLink("Reminding", "EntityId", "Contact", "EntitySchemaName", "Contact") },
+        new[] { "Invoice" },
+        new[] { new CleanupDataLink("Invoice", "OrderId", "Order") });
 
     [Fact]
     public void ProfileWrittenByReflectionIsReadByTheGeneratedContext()
@@ -63,12 +62,22 @@ public class CleanupJournalJsonTests
         Assert.Equal(original.Overrides["SysProcessLog"], restored.Overrides["SysProcessLog"]);
         Assert.Equal(original.EmptyLogTables, restored.EmptyLogTables);
         Assert.Equal(original.CollectOrphans, restored.CollectOrphans);
-        Assert.Equal(original.ReloadMaxSurvivorShare, restored.ReloadMaxSurvivorShare);
         Assert.Equal(original.UnusedBlobMinBytes, restored.UnusedBlobMinBytes);
         Assert.Equal(original.RepointTargets!["Activity"], restored.RepointTargets!["Activity"]);
         Assert.Equal(original.DeclaredLogTables, restored.DeclaredLogTables);
-        Assert.Equal(original.RowFilter, restored.RowFilter);
         Assert.Equal(original.SettingsProfileId, restored.SettingsProfileId);
+    }
+
+    [Fact]
+    public void AProfileWrittenWhenThereWasAConditionForEveryTableIsStillRead()
+    {
+        string json = JsonSerializer.Serialize(SampleProfile(), Reflection);
+        string old = json.Replace("\"KeepNewest\"", "\"Unrestricted\":true,\"KeepNewest\"", StringComparison.Ordinal)[..^1] + ",\"RowFilter\":{\"MaxRows\":7,\"Unrestricted\":false}}";
+
+        var restored = JsonSerializer.Deserialize(old, CleanupJournalJsonContext.Default.CleanupProfile);
+
+        Assert.Contains("Unrestricted\":true", old, StringComparison.Ordinal);
+        Assert.Equal(SampleProfile().Overrides["SysProcessLog"], restored!.Overrides["SysProcessLog"]);
     }
 
     [Fact]
@@ -94,7 +103,9 @@ public class CleanupJournalJsonTests
         Assert.Equal(notes.Warnings, restored.Warnings);
         Assert.Equal(notes.StopEdges, restored.StopEdges);
         Assert.Equal(notes.MissingRepointTargets, restored.MissingRepointTargets);
-        Assert.Equal(notes.KeepRisks, restored.KeepRisks);
+        Assert.Equal(notes.NamingLinks, restored.NamingLinks);
+        Assert.Equal(notes.DataLinks, restored.DataLinks);
+        Assert.Equal(notes.KeptTables, restored.KeptTables);
         Assert.Equal(JsonSerializer.Serialize(notes, Reflection), json);
     }
 
@@ -123,14 +134,13 @@ public class CleanupJournalJsonTests
             new Dictionary<string, IReadOnlyList<string>>(),
             new Dictionary<string, IReadOnlyList<string>>(),
             new Dictionary<string, CleanupTableOverride>(),
-            false, false, false, 0, 0, 0);
+            false, false, false, 0);
 
         var json = JsonSerializer.Serialize(bare, CleanupJournalJsonContext.Default.CleanupProfile);
         var restored = JsonSerializer.Deserialize(json, CleanupJournalJsonContext.Default.CleanupProfile);
 
         Assert.NotNull(restored);
-        Assert.Null(restored!.RowFilter);
-        Assert.Null(restored.SettingsProfileId);
+        Assert.Null(restored!.SettingsProfileId);
         Assert.Equal(JsonSerializer.Serialize(bare, Reflection), json);
     }
 }

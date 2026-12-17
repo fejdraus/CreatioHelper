@@ -71,8 +71,6 @@ public class CleanupStoredPlanGenerationTests
             EmptyLogTables: false,
             EmptyStateTables: false,
             CollectOrphans: false,
-            ReloadMaxSurvivorRows: 0,
-            ReloadMaxSurvivorShare: 0,
             UnusedBlobMinBytes: 0);
     }
 

@@ -23,11 +23,11 @@ You name the **sections whose data must go** — the roots. The tool reads the s
 Four more things shape the result:
 
 - **Classes.** Every table is classified from its schema and its name — `Platform`, `Config`, `Business`, `Log`, `State` or `Unknown`. Journals (`Log`) and process state (`State`) can be emptied wholesale instead of row by row, which is far cheaper than following links into them.
-- **The keep list.** Records that must survive even though the closure would take them. A reference from a surviving row to a deleted record is not emptied: it is **repointed** to a record you mark as the target. The platform's own Supervisor user and contact are the built-in targets for `SysAdminUnit` and `Contact`; for `Account` you choose one.
-- **Orphans.** Rows that already pointed at nothing before this cleanup started. Collecting them is optional and off by default in the CLI (`--keep-orphans` to keep them).
-- **Row conditions.** A date condition on `CreatedOn` and a cap on how many rows a step may delete, set for every table at once or per table.
+- **The keep list.** Records that must survive even though the closure would take them. A reference from a surviving row to a deleted record is not emptied: it is **repointed** to a record you mark as the target. The platform's own Supervisor user and contact are the built-in targets for `SysAdminUnit` and `Contact`; they need no mark, and a record you mark yourself takes their place. For `Account` and every other table you choose one. The target you choose is used for every reference that has to move, the references of rows held by a condition or by a kept record included.
+- **Orphans.** Rows that already pointed at nothing before this cleanup started. Collecting them is optional (`--keep-orphans` in the CLI leaves them). A table marked `keep` and the records on the keep list are not touched by it, neither the rows nor their references. Of `SysAdminUnit` only users are collected, never roles or organisational units.
+- **Row conditions.** A date condition on `CreatedOn` and a cap on how many rows a step may delete, set on a single table. There is no condition for all tables at once.
 
-The result is a **plan**: an ordered list of steps, each with a table, an action, a strategy and the reason it is there. The plan is written into the database it was built from, so the decisions survive a restart and can be loaded again.
+The result is a **plan**: an ordered list of steps, each with a table, an action and the reason it is there. How a table is emptied is chosen only when the run reaches it, by the share of rows that stay, and the report of the run names the way that was taken. The plan is written into the database it was built from, so the decisions survive a restart and can be loaded again.
 
 A **run** executes that plan. It takes an exclusive application lock on the database (`sp_getapplock`, resource `CreatioHelper.Cleanup`), writes every step into a journal as it goes, and checks a set of invariants at the end. If the process dies, the run stays open in the journal: another run cannot start until it is resumed or cancelled.
 
@@ -77,9 +77,10 @@ Three switches above the list apply whatever the chosen sections are:
 |---|---|
 | **Object**, **Record** | The table and the name of the record. |
 | **Held by** | Why it is on the list — the resolver's reason, or *listed in the keep file*. |
-| **Keep risk** | *not guaranteed*: this row is deleted anyway when the record it must point at goes, because the column is mandatory and the parent has no replacement. The marks appear once the plan is built. |
 | **Repoint target** | References of surviving rows to deleted records of this table are moved to this record. |
 | **Decision** | *keep with its data* or *keep, drop its data* — keep the record itself but let what hangs off it go. |
+
+Access rights on a deleted record are deleted with it, also when they were given to a user on this list, when the row of rights is itself on the list, when a condition holds it, or when the whole table of rights is marked to keep. Rights on records that stay are not touched.
 
 **Release all** releases every record on the list, whatever the search shows, except the ones the cleanup depends on: records the platform runs on, records a system setting or a configuration table names, the repoint targets, and the last account.
 
@@ -93,25 +94,30 @@ What the tool reads as a journal, by the rule shown in the **Rule** column, with
 
 Every table with rows, its class, the rule that classified it, what the plan will do to it, and the per-table decisions.
 
-**For every table** (above the list) sets one condition for all of them:
-
-| Control | Meaning |
-|---|---|
-| **date condition** | *no date condition*, *created before*, *created after*, *created on*. Deletes only the rows the condition selects, by their `CreatedOn` value. Tables without a `CreatedOn` column are not reached by it. |
-| **date** | *Before*: rows created before this day. *After*: rows created from the next day on. *On*: rows created during this day. |
-| **max rows** | Delete at most this many rows per table the plan empties whole, oldest first. Rows the cascade brings along are not counted against it, and a table the plan only reaches through links is not limited at all. |
+Above the list: a search.
 
 Per table, in the list:
 
-- **Decision** — `auto` (what the plan decided), `keep` (leave it alone), `empty` (empty it whole), `clean`.
-- **Date condition** / **Date** / **Max rows** — the same condition for this table alone. It wins over the one set for every table. The extra option *every row, ignore the global one* exempts this table from the global condition.
-- **Keep risk** — as on the *Records to keep* tab, for the table.
+| Column | Meaning |
+|---|---|
+| **Decision** | `auto` (what the plan decided), `keep` (leave it alone), `empty` (empty it whole), `clean`. |
+| **Date condition** | *no date condition*, *created before*, *created after*, *created on*. Deletes only the rows the condition selects, by their `CreatedOn` value. A table without a `CreatedOn` column is not reached by it. |
+| **Date** | *Before*: rows created before this day. *After*: rows created from the next day on. *On*: rows created during this day. |
+| **Max rows** | Delete at most this many rows of this table, oldest first: rows of a table the plan empties whole, and rows that go because their record stays without its data (*keep, drop its data*). Rows that belong to a deleted record always go with it and are not counted, on a table the plan empties whole too. |
+| **Keep newest** | Keep this many newest rows of this table by their `CreatedOn` value and delete the rest. Rows with no `CreatedOn` value stay on top of this number. |
+| **Linked data** | *keep with its data* or *keep, drop its data*, the same two choices a kept record has: what happens to the data that belongs to the rows the date condition or **Keep newest** leaves in place. Open only while one of the two is set. *keep, drop its data* deletes everything that belongs to such a row unless a condition of the child table leaves it: **Keep newest** and the date say what stays, **Max rows** how much goes. A record on the keep list follows its own decision. |
+
+*keep with its data* reaches everything below the row or the record, however deep: also in a table marked `empty`, through a table marked `keep`, and when the table of the record itself loses nothing. A condition on a table that loses nothing therefore still protects the data below the rows it holds. An entry of a lookup is data of a record only when the table of that record is a root.
+
+**What is marked stays, always**: a record on the keep list, a row held by a date condition or **Keep newest**, every row of a table marked `keep`, and the data kept with any of them. A reference from such a row to a deleted record is moved to the target of that table, or emptied where there is none and the column allows it. Where the column cannot be empty and there is no target, or where a trigger of the database does not let the column be changed, the record it names stays too, without its data, and so does the record that one must name. The plan warns about every such reference and the dry run says how many records stay for it. The one exception is access rights on a deleted record: they always go.
+
+An earlier version had a condition for every table. If the stored settings still hold one, the Desktop shows a warning when it reads them, does not apply it, and removes it with the next save. The CLI refuses to plan or run until it is gone. A run that was started with it carries on with it.
 
 ### 5. Running it
 
 Tick **I understand the risk**, then **Run cleanup**.
 
-**The Desktop always performs a real run.** There is no dry run in the application: the checkbox is the only gate, and what follows deletes rows. If you want to see what a plan would do without touching the data, use the CLI: `cleanup-run` without `--execute` materializes the working sets and verifies the plan, and writes nothing to business tables.
+**The Desktop always performs a real run.** There is no dry run in the application: the checkbox is the only gate, and what follows deletes rows. If you want to see what a plan would do without touching the data, use the CLI: `cleanup-run` without `--execute` decides which rows stay, reports for every table how many stay and how many would go, and writes nothing to business tables.
 
 While a run is going, a panel above the tabs shows **State**, **Steps**, **Rows deleted**, **Elapsed** and the step executing right now.
 
@@ -156,7 +162,7 @@ Three commands, and nothing is deleted until the last one — and even then only
 
 | Flag | Description |
 |------|-------------|
-| `--execute` | Actually delete. Without it the run is a dry run that only materializes and verifies |
+| `--execute` | Actually delete. Without it the run is a dry run that only lists the rows that stay and counts the rest |
 | `--remove-journal` | Delete the journal tables when the run finishes, leaving no trace of the cleanup in the database. Without it the journal stays: it blocks a second concurrent run and records what was done |
 | `--keep-logs` | Do not empty log tables: only rows linked to the deleted records go |
 | `--keep-orphans` | Do not collect rows that already pointed at nothing before this run |
@@ -179,7 +185,7 @@ creatio-helper-cli cleanup-plan --site C:\Site --keep-out keep.json --tables-out
 #      keep.json   — set Keep to false for a record the resolver wanted to save but you do not need
 #      tables.json — set Action to keep or empty where the plan asks for a decision
 
-# 3. Dry run: materializes the working sets and verifies the plan, writes nothing to business tables
+# 3. Dry run: lists the rows that stay and counts the ones that would go, writes nothing to business tables
 creatio-helper-cli cleanup-run --site C:\Site --keep-file keep.json --tables-file tables.json --out dry.json
 
 # 4. The real run — this deletes rows and cannot be undone
@@ -256,6 +262,8 @@ A flat array, one entry per table that holds rows, heaviest first:
     "DateCondition": "",
     "Date": "",
     "MaxRows": 0,
+    "KeepNewest": 0,
+    "KeepLinkedData": true,
     "OlderBuildsIgnoreTheCondition": ""
   }
 ]
@@ -265,9 +273,11 @@ A flat array, one entry per table that holds rows, heaviest first:
 |---|---|
 | `Action` | The decision. `auto`, `keep`, `empty` or `clean`. |
 | `ClassOverride` | Reclassify the table: `Platform`, `Config`, `Business`, `Log`, `State` or `Unknown`. Leave empty to accept `Class`. |
-| `DateCondition` | `Before`, `After`, `OnDay`, or `Unrestricted` to exempt this table from the condition set for every table. Needs `Date` next to it. |
+| `DateCondition` | `Before`, `After` or `OnDay`. Needs `Date` next to it. `Unrestricted`, written by earlier versions, is read as no condition. |
 | `Date` | `yyyy-MM-dd`. |
 | `MaxRows` | A cap for this table; `0` is no cap. |
+| `KeepNewest` | How many newest rows of this table stay; `0` sets no such condition. |
+| `KeepLinkedData` | `false` lets the data go that belongs to the rows `DateCondition` or `KeepNewest` leaves in place. A file without it keeps that data. |
 | `Table`, `Class`, `Rule`, `Rows`, `SizeMb`, `PlannedAction` | Written for you to read. `Rule` is the short name of the rule that classified the table (`log-by-name`, `lookup`, `entity-default`, `state-seed`, …). `PlannedAction` says *emptied whole*, *rows linked to deleted records*, *not touched*, or begins with **AWAITING YOUR DECISION** where the plan will not decide for you. |
 
 The file is read strictly, because a cleanup must not run with a decision it does not understand:
@@ -286,10 +296,25 @@ The cleanup stores its own state in tables prefixed `_ch_`:
 | `_ch_cleanup_run_log`, `_ch_cleanup_log` | The output of a run |
 | `_ch_cleanup_decision`, `_ch_cleanup_keep`, `_ch_cleanup_keep_target`, `_ch_cleanup_root`, `_ch_cleanup_option` | The decisions: tables, records, repoint targets, roots and switches |
 | `_ch_cleanup_profile` | Settings profiles stored in the database |
-| `_ch_cleanup_schema_change` | Schema changes the run borrowed, and how to revert them |
-| `_ch_del_*`, `_ch_keep_*`, `_ch_pnd_*`, `_ch_frn_*`, `_ch_kfr_*`, `_ch_kpn_*`, `_ch_rgc_*` | The working sets a run materializes |
+| `_ch_cleanup_schema_change` | Keys, indexes and triggers the run changed for its own time, and the scripts that put them back |
+| `_ch_cleanup_materialized` | What the run decided to keep in each table and how many of those rows it had to delete to resolve a conflict, so a stopped run carries on without deciding again |
+| `_ch_stay_*` | The identifiers of the rows that stay, one table for each table that loses only some of its rows. The rows that go are never listed |
+| `_ch_keep_*`, `_ch_kfr_*`, `_ch_kpn_*` | The rows held by the keep list and by the row condition. They exist while the run decides what stays; a list that a table without an `Id`, or with rows whose `Id` is empty, is judged by stays until the run ends |
+| `_ch_srv_*` | A copy of the rows that stay while their table is emptied. It exists only inside one transaction |
 
-They are left behind on purpose: they record what was done and they stop a second run from starting on top of a half-finished one. Two ways to get rid of them: `--remove-journal` on a CLI run, or **Manage ▾ → Remove the cleanup tables…** in the Desktop.
+The `_ch_stay_*` tables go when a run finishes and every check passes. They stay after a dry run and after a failed run so they can be looked at, and the next run replaces them.
+
+A run decides everything before the first delete. Then it empties the tables one by one, children before parents: in one operation when nothing stays, by carrying the rows that stay out and back when up to half of them stay, and in batches otherwise or when a delete trigger has to see the rows. Foreign keys that stand in the way are dropped and put back when the last table is done. If rows that stay still point at rows that go, those are deleted first with the keys on, so a key that cascades, empties the link or refuses the delete still does so.
+
+Rows that are put back keep their values, the numbers of an identity column included, and the next number is the one that would have come after an ordinary delete. A `rowversion` column gets a new value.
+
+A table whose rows point at each other through a mandatory or protected column is emptied from the last row of each chain up when a row that stays hangs on one that goes: the rows above it stay too. Rows that go and point at themselves or at each other are freed by changing that column, or deleted in one statement where a trigger protects it.
+
+If rows that should have gone are left in some table, because a trigger keeps them or the server refuses the delete, the run goes through all the other tables, ends as failed, and the report lists those tables with the number of rows left.
+
+Batches go through a table that is clustered by `Id` in that order: each one starts where the one before it ended, so the last batch takes about as long as the first. Any other table is searched from its start for every batch, so later batches take longer. If a trigger that replaces the delete keeps some of the rows, such a table goes on in the order of `Id` along another index, so the rows behind the kept ones are still reached. The run report says so.
+
+The `_ch_cleanup_*` tables are left behind on purpose: they record what was done and they stop a second run from starting on top of a half-finished one. Two ways to get rid of them: `--remove-journal` on a CLI run, or **Manage ▾ → Remove the cleanup tables…** in the Desktop.
 
 ## Troubleshooting
 
@@ -305,4 +330,4 @@ They are left behind on purpose: they record what was done and they stop a secon
 
 **A run is open and nobody is executing it.** The application died mid-run. Either carry on from where it stopped — **Load plan** in the Desktop, `--resume` in the CLI — or give up on it: **Cancel cleanup**, or `cleanup-run --cancel-open-run`. A run reports itself alive while it works: one that has not done so for 180 seconds no longer counts as live, so another run can take it over or cancel it. One that reported itself alive more recently than that is refused — starting a second one would run the same steps twice.
 
-**A kept record was deleted anyway.** Look at the **Keep risk** column. A row with a mandatory reference to a record that is going, where the parent has no replacement, cannot be kept: there is no value to put in the column. Either keep the parent too, or accept the loss.
+**More records stay than were marked.** A kept row must point at them: the column cannot be empty and no record of that table is marked as the target, or a trigger does not let the column be changed. The warnings of the plan name the tables, the dry run the numbers. In the first case mark a kept record of that table as the target, and the references are moved to it instead.

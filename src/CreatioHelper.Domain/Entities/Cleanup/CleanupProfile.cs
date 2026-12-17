@@ -11,11 +11,8 @@ public sealed record CleanupProfile(
     bool EmptyLogTables,
     bool EmptyStateTables,
     bool CollectOrphans,
-    long ReloadMaxSurvivorRows,
-    double ReloadMaxSurvivorShare,
     long UnusedBlobMinBytes,
     IReadOnlyDictionary<string, string>? RepointTargets = null,
     IReadOnlyList<string>? DeclaredLogTables = null,
-    CleanupRowFilter? RowFilter = null,
     Guid? SettingsProfileId = null,
     bool CountOrphansAroundTheRun = true);

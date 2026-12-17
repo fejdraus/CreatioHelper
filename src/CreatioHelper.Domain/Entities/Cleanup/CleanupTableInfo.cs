@@ -13,4 +13,5 @@ public sealed record CleanupTableInfo(
     bool HasUniqueId,
     bool HasOwnContent,
     DateTime CreatedOn,
-    bool HasCreatedOnColumn);
+    bool HasCreatedOnColumn,
+    bool IdMayBeEmpty = false);

@@ -9,8 +9,8 @@ public sealed record CleanupRowFilter(
     CleanupDateOperator DateOperator = CleanupDateOperator.None,
     DateTime? Date = null,
     long? MaxRows = null,
-    bool Unrestricted = false,
-    long? KeepNewest = null)
+    long? KeepNewest = null,
+    bool DropData = false)
 {
     public const string OperatorOption = "RowFilterOperator";
 
@@ -20,7 +20,11 @@ public sealed record CleanupRowFilter(
 
     public const string KeepNewestOption = "RowFilterKeepNewest";
 
+    public const string DropDataOption = "RowFilterDropData";
+
     public const string UnrestrictedMarker = "Unrestricted";
+
+    public static readonly IReadOnlyList<string> GeneralConditionOptions = new[] { OperatorOption, DateOption, MaxRowsOption, KeepNewestOption, DropDataOption };
 
     public bool HasDate => DateOperator != CleanupDateOperator.None && Date is not null;
 
@@ -32,7 +36,7 @@ public sealed record CleanupRowFilter(
 
     public bool IsEmpty => !HasDate && !HasLimit && !HasKeepNewest;
 
-    public bool IsSet => !IsEmpty || Unrestricted;
+    public bool IsSet => !IsEmpty;
 
     public static CleanupRowFilter? FromOptions(IReadOnlyDictionary<string, string>? options)
     {
@@ -53,7 +57,8 @@ public sealed record CleanupRowFilter(
             date = parsedDate.Date;
         }
 
-        var filter = new CleanupRowFilter(dateOperator, date, ReadCount(options, MaxRowsOption), false, ReadCount(options, KeepNewestOption));
+        bool dropData = options.TryGetValue(DropDataOption, out var rawDropData) && rawDropData == "1";
+        var filter = new CleanupRowFilter(dateOperator, date, ReadCount(options, MaxRowsOption), ReadCount(options, KeepNewestOption), dropData);
         return filter.IsSet ? filter : null;
     }
 
@@ -68,10 +73,6 @@ public sealed record CleanupRowFilter(
 
     public string Describe()
     {
-        if (Unrestricted)
-        {
-            return "every row, whatever the condition set for all tables says";
-        }
 
         if (IsEmpty)
         {
@@ -93,6 +94,11 @@ public sealed record CleanupRowFilter(
         if (HasKeepNewest)
         {
             parts.Add($"the newest {KeepNewest!.Value:N0} row(s) stay");
+        }
+
+        if (HoldsRowsBack && DropData)
+        {
+            parts.Add("the linked data of the rows that stay goes");
         }
 
         if (HasLimit)

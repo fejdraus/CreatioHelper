@@ -135,19 +135,17 @@ ORDER BY t.name, i.index_id";
     {
         const string sql = @"
 SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')),
-       CONVERT(int, SERVERPROPERTY('EngineEdition')),
        CONVERT(nvarchar(256), SERVERPROPERTY('Edition'))";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 30 };
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            return CleanupEngineCapabilities.ForMsSql(serverVersion, 0, "unknown");
+            return CleanupEngineCapabilities.ForMsSql(serverVersion, "unknown");
         }
 
         string version = reader.IsDBNull(0) ? serverVersion : reader.GetString(0);
-        int engineEdition = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
-        string edition = reader.IsDBNull(2) ? "unknown" : reader.GetString(2);
-        return CleanupEngineCapabilities.ForMsSql(version, engineEdition, edition);
+        string edition = reader.IsDBNull(1) ? "unknown" : reader.GetString(1);
+        return CleanupEngineCapabilities.ForMsSql(version, edition);
     }
 
     private static async Task<List<CleanupSectionInfo>> ReadSectionsAsync(SqlConnection connection, CancellationToken cancellationToken)
@@ -344,7 +342,8 @@ SELECT t.name,
        SUM(CASE WHEN ps.index_id IN (0, 1) THEN ps.row_count ELSE 0 END) AS rows_total,
        SUM(ps.reserved_page_count) * 8.0 / 1024.0 AS size_mb,
        MIN(t.create_date) AS created_on,
-       MAX(CASE WHEN c.name = 'Id' AND ty.name = 'uniqueidentifier' THEN 1 ELSE 0 END) AS has_id
+       MAX(CASE WHEN c.name = 'Id' AND ty.name = 'uniqueidentifier' THEN 1 ELSE 0 END) AS has_id,
+       MAX(CASE WHEN c.is_nullable = 1 THEN 1 ELSE 0 END) AS id_may_be_empty
 FROM sys.tables t
 JOIN sys.dm_db_partition_stats ps ON ps.object_id = t.object_id
 LEFT JOIN sys.columns c ON c.object_id = t.object_id AND c.name = 'Id'
@@ -369,7 +368,8 @@ ORDER BY t.name";
                 uniqueId.Contains(name),
                 ownContent.Contains(name),
                 reader.GetDateTime(3),
-                createdOn.Contains(name)));
+                createdOn.Contains(name),
+                reader.GetInt32(5) == 1));
         }
         return result;
     }

@@ -78,16 +78,13 @@ public class CleanupPlannerRowFilterTests
             new[] { "Contact" },
             new Dictionary<string, IReadOnlyList<string>>(),
             new Dictionary<string, IReadOnlyList<string>>(),
-            new Dictionary<string, CleanupTableOverride>(),
+            new[] { "Contact", LogTable }.ToDictionary(table => table, table => new CleanupTableOverride(table, null, CleanupOverrideAction.Auto, filter)),
             EmptyLogTables: true,
             EmptyStateTables: false,
             CollectOrphans: false,
-            ReloadMaxSurvivorRows: 0,
-            ReloadMaxSurvivorShare: 0,
             UnusedBlobMinBytes: 0,
             RepointTargets: null,
-            DeclaredLogTables: new[] { LogTable },
-            RowFilter: filter);
+            DeclaredLogTables: new[] { LogTable });
     }
 
     private static SchemaIntrospectionResult Introspection(bool logHasCreatedOn = true)

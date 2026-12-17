@@ -7,4 +7,6 @@ public sealed record CleanupPlanNotes(
     IReadOnlyList<string> Warnings,
     IReadOnlyList<string> StopEdges,
     IReadOnlyList<string> MissingRepointTargets,
-    IReadOnlyList<CleanupKeepRisk> KeepRisks);
+    IReadOnlyList<CleanupDataLink>? DataLinks = null,
+    IReadOnlyList<string>? KeptTables = null,
+    IReadOnlyList<CleanupDataLink>? NamingLinks = null);

@@ -51,12 +51,13 @@
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
-                                <DataGridTemplateColumn Header="Its linked data too" Width="150" SortMemberPath="KeepLinkedData">
+                                <DataGridTemplateColumn Header="Linked data" Width="190" SortMemberPath="LinkedData">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate x:DataType="vm:KeepPickerRow">
-                                            <CheckBox IsChecked="{Binding KeepLinkedData, Mode=TwoWay}"
+                                            <ComboBox ItemsSource="{Binding $parent[Window].((vm:KeepPickerViewModel)DataContext).KeepChoices}"
+                                                      SelectedItem="{Binding LinkedData, Mode=TwoWay}"
                                                       IsEnabled="{Binding IsPicked}"
-                                                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                      HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
                                         </DataTemplate>
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>

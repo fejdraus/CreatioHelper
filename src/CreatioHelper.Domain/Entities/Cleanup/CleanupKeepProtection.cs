@@ -11,6 +11,11 @@ public static class CleanupKeepProtection
 
     private static readonly string[] ReplaceableParents = { "Contact", "SysAdminUnit" };
 
+    public static bool HasBuiltInTarget(string parentTable)
+    {
+        return ReplaceableParents.Contains(parentTable, StringComparer.OrdinalIgnoreCase);
+    }
+
     public static bool ParentHasReplacement(string parentTable, bool anyAccountIsKept)
     {
         if (string.Equals(parentTable, "Account", StringComparison.OrdinalIgnoreCase))
@@ -18,7 +23,7 @@ public static class CleanupKeepProtection
             return anyAccountIsKept;
         }
 
-        return ReplaceableParents.Contains(parentTable, StringComparer.OrdinalIgnoreCase);
+        return HasBuiltInTarget(parentTable);
     }
 
     public static string? ReplacementFor(string parentTable, Guid? ownCompany)

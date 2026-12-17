@@ -10,4 +10,6 @@ public sealed record CleanupResumeState(
     long Materialized,
     CleanupPlan Plan,
     CleanupProfile Profile,
-    bool MaterializationFinished);
+    bool MaterializationFinished,
+    bool DryRun = false,
+    string? Mechanism = null);

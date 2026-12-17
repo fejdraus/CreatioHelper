@@ -72,6 +72,11 @@ public static class CleanupRunCommand
             .ToList();
 
         var stored = await decisionStore.LoadAsync(resolved, cancellationToken);
+        if (!(execute && await CarriesOnAsync(executor, resolved, cancellationToken)) && CleanupGeneralCondition.IsRefused(stored, output))
+        {
+            return 1;
+        }
+
         if (stored.Roots.Count > 0 && string.IsNullOrWhiteSpace(roots))
         {
             rootList = stored.Roots.ToList();
@@ -148,15 +153,12 @@ public static class CleanupRunCommand
             !keepLogs,
             !keepState,
             !keepOrphans,
-            100_000,
-            0.01,
             1_048_576,
             keepEntries
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             (stored.LogTables ?? new List<string>()).ToList(),
-            CleanupRowFilter.FromOptions(stored.Options),
             null,
             !stored.Options.TryGetValue("CountOrphansAroundTheRun", out var counting) || counting != "0");
         var plan = planner.BuildPlan(introspection, classes, profile, null);
@@ -204,13 +206,19 @@ public static class CleanupRunCommand
             output.WriteLine($"Run report written to {outputPath}");
         }
 
-        return result.Status is "done" or "dry-run" ? 0 : 1;
+        return result.Status is CleanupRunStatus.Done or CleanupRunStatus.DryRun ? 0 : 1;
+    }
+
+    private static async Task<bool> CarriesOnAsync(ICleanupExecutor executor, string connectionString, CancellationToken cancellationToken)
+    {
+        var open = await executor.ReadOpenRunAsync(connectionString, cancellationToken);
+        return open is { DryRun: false } && await executor.WhyRunCannotContinueAsync(connectionString, open.RunId, cancellationToken) is null;
     }
 
     private static void WriteResult(CleanupRunResult result, IOutputWriter output)
     {
         output.WriteLine($"Run {result.RunId} on {result.Database}: {result.Status}, took {(result.FinishedAt - result.StartedAt).TotalSeconds:N1} s");
-        output.WriteLine($"Rows materialized for deletion: {result.RowsMaterialized:N0}");
+        output.WriteLine($"Rows listed to stay: {result.RowsMaterialized:N0}");
         output.WriteLine($"Rows affected: {result.RowsAffected:N0}");
 
         foreach (var group in result.Steps.GroupBy(s => s.Status))

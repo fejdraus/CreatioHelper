@@ -61,6 +61,11 @@ public static class CleanupPlanCommand
             .ToList();
 
         var stored = await decisionStore.LoadAsync(resolved, cancellationToken);
+        if (CleanupGeneralCondition.IsRefused(stored, output))
+        {
+            return 1;
+        }
+
         if (stored.Roots.Count > 0 && string.IsNullOrWhiteSpace(roots))
         {
             rootList = stored.Roots.ToList();
@@ -137,15 +142,12 @@ public static class CleanupPlanCommand
             !keepLogs,
             !keepState,
             !keepOrphans,
-            100_000,
-            0.01,
             1_048_576,
             keepEntries
                 .Where(entry => entry.RepointTarget)
                 .GroupBy(entry => entry.Table, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
-            (stored.LogTables ?? new List<string>()).ToList(),
-            CleanupRowFilter.FromOptions(stored.Options));
+            (stored.LogTables ?? new List<string>()).ToList());
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))
@@ -187,7 +189,7 @@ public static class CleanupPlanCommand
 
         foreach (var group in plan.Steps.GroupBy(s => s.Strategy).OrderByDescending(g => g.Count()))
         {
-            output.WriteLine($"  strategy {group.Key}: {group.Count()} steps");
+            output.WriteLine($"  {group.Count()} step(s): {group.Key.Describe()}");
         }
 
         foreach (var group in plan.Steps.GroupBy(s => s.TableClass).OrderByDescending(g => g.Count()))
@@ -207,7 +209,7 @@ public static class CleanupPlanCommand
         output.WriteLine("Heaviest tables in the plan:");
         foreach (var step in heaviest)
         {
-            output.WriteLine($"  {step.Table}: {step.TableRows:N0} rows, {step.TableSizeMb:N0} MB, {step.Strategy}, depth {step.Depth}");
+            output.WriteLine($"  {step.Table}: {step.TableRows:N0} rows, {step.TableSizeMb:N0} MB, depth {step.Depth}");
         }
 
         output.WriteLine($"Reverse garbage collection steps: {plan.Steps.Count(s => s.Action == CleanupAction.ReverseGarbageCollect)}");

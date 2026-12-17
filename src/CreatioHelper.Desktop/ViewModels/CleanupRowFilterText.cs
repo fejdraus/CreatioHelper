@@ -16,11 +16,9 @@ public static class CleanupRowFilterText
 
     public const string OnDay = "created on";
 
-    public const string Everything = "every row, ignore the global one";
 
     public static IReadOnlyList<string> Operators { get; } = new[] { None, Before, After, OnDay };
 
-    public static IReadOnlyList<string> TableOperators { get; } = new[] { None, Before, After, OnDay, Everything };
 
     public static CleanupDateOperator Read(string? text)
     {
@@ -44,12 +42,8 @@ public static class CleanupRowFilterText
         };
     }
 
-    public static CleanupRowFilter? Build(string? dateOperator, DateTimeOffset? date, string? maxRows, string? keepNewest = null)
+    public static CleanupRowFilter? Build(string? dateOperator, DateTimeOffset? date, string? maxRows, string? keepNewest = null, string? linkedData = null)
     {
-        if (string.Equals(dateOperator, Everything, StringComparison.Ordinal))
-        {
-            return new CleanupRowFilter(CleanupDateOperator.None, null, null, true);
-        }
 
         var parsedOperator = Read(dateOperator);
         DateTime? day = parsedOperator == CleanupDateOperator.None || date is null ? null : date.Value.Date;
@@ -59,16 +53,12 @@ public static class CleanupRowFilterText
         long? newest = long.TryParse(keepNewest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedNewest) && parsedNewest > 0
             ? parsedNewest
             : null;
-        var filter = new CleanupRowFilter(day is null ? CleanupDateOperator.None : parsedOperator, day, limit, false, newest);
-        return filter.IsSet ? filter : null;
+        var filter = new CleanupRowFilter(day is null ? CleanupDateOperator.None : parsedOperator, day, limit, newest);
+        return filter.IsSet ? filter with { DropData = filter.HoldsRowsBack && CleanupKeepText.DropsData(linkedData) } : null;
     }
 
     public static string? DescribeProblem(string? dateOperator, DateTimeOffset? date, string? maxRows, string? keepNewest = null)
     {
-        if (string.Equals(dateOperator, Everything, StringComparison.Ordinal))
-        {
-            return null;
-        }
 
         if (Read(dateOperator) != CleanupDateOperator.None && date is null)
         {
@@ -92,11 +82,6 @@ public static class CleanupRowFilterText
 
     public static string WriteFilter(CleanupRowFilter? filter)
     {
-        if (filter is null)
-        {
-            return None;
-        }
-
-        return filter.Unrestricted ? Everything : Write(filter.DateOperator);
+        return Write(filter?.DateOperator ?? CleanupDateOperator.None);
     }
 }

@@ -15,9 +15,13 @@ public sealed record CleanupPlan(
     IReadOnlyList<string> Warnings,
     IReadOnlyList<string> StopEdges,
     IReadOnlyList<string>? MissingRepointTargets = null,
-    IReadOnlyList<CleanupKeepRisk>? KeepRisks = null);
+    IReadOnlyList<CleanupDataLink>? DataLinks = null,
+    IReadOnlyList<string>? KeptTables = null,
+    IReadOnlyList<CleanupDataLink>? NamingLinks = null);
 
-public sealed record CleanupKeepRisk(
+public sealed record CleanupDataLink(
     string Table,
     string Column,
-    string ParentTable);
+    string ParentTable,
+    string? FilterColumn = null,
+    string? FilterValue = null);

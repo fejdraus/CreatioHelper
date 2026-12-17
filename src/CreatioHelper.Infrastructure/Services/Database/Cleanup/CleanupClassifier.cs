@@ -40,6 +40,16 @@ public sealed class CleanupClassifier : ICleanupClassifier
     private static readonly string[] ProcessStateColumns = { "SysProcessId", "SysProcessDataId" };
     private const string ImageTable = "SysImage";
 
+    internal static bool NamesTheRecord(string column)
+    {
+        return string.Equals(column, "RecordId", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool HoldsRights(string table)
+    {
+        return RightsPattern.IsMatch(table);
+    }
+
     public IReadOnlyList<CleanupTableClassification> Classify(SchemaIntrospectionResult introspection)
     {
         var tableNames = new HashSet<string>(introspection.Tables.Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
@@ -124,7 +134,7 @@ public sealed class CleanupClassifier : ICleanupClassifier
             return new CleanupTableClassification(name, CleanupTableClass.Platform, "localization", "localization table");
         }
 
-        if (RightsPattern.IsMatch(name))
+        if (HoldsRights(name))
         {
             return new CleanupTableClassification(name, CleanupTableClass.Platform, "rights", "record or operation permission table");
         }

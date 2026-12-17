@@ -225,8 +225,6 @@ WHERE Id = '{interrupted}';");
             false,
             false,
             false,
-            0,
-            0,
             0);
     }
 }

@@ -27,6 +27,8 @@ IF COL_LENGTH('_ch_cleanup_decision', 'FilterMaxRows') IS NULL
 ALTER TABLE _ch_cleanup_decision ADD FilterMaxRows bigint NULL;
 IF COL_LENGTH('_ch_cleanup_decision', 'FilterKeepNewest') IS NULL
 ALTER TABLE _ch_cleanup_decision ADD FilterKeepNewest bigint NULL;
+IF COL_LENGTH('_ch_cleanup_decision', 'FilterDropData') IS NULL
+ALTER TABLE _ch_cleanup_decision ADD FilterDropData bit NULL;
 IF OBJECT_ID('_ch_cleanup_keep') IS NULL
 CREATE TABLE _ch_cleanup_keep (
     TableName sysname NOT NULL,
@@ -77,14 +79,14 @@ TRUNCATE TABLE _ch_cleanup_log;";
         var released = new List<string>();
         var roots = new List<string>();
 
-        await using (var command = new SqlCommand("SELECT TableName, DecidedAction, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest FROM _ch_cleanup_decision", connection))
+        await using (var command = new SqlCommand("SELECT TableName, DecidedAction, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest, FilterDropData FROM _ch_cleanup_decision", connection))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
             {
                 if (Enum.TryParse<CleanupOverrideAction>(reader.GetString(1), true, out var action))
                 {
-                    tables.Add(new CleanupTableOverride(reader.GetString(0), null, action, ReadFilter(reader, 2, 3, 4, 5)));
+                    tables.Add(new CleanupTableOverride(reader.GetString(0), null, action, ReadFilter(reader, 2, 3, 4, 5, 6)));
                 }
             }
         }
@@ -154,8 +156,8 @@ TRUNCATE TABLE _ch_cleanup_log;";
         foreach (var table in decisions.Tables)
         {
             await using var command = new SqlCommand(
-                "INSERT INTO _ch_cleanup_decision (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest)"
-                + " VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows, @keepNewest)",
+                "INSERT INTO _ch_cleanup_decision (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest, FilterDropData)"
+                + " VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows, @keepNewest, @dropData)",
                 connection);
             command.Parameters.AddWithValue("@table", table.Table);
             command.Parameters.AddWithValue("@action", table.Action.ToString());
@@ -164,6 +166,7 @@ TRUNCATE TABLE _ch_cleanup_log;";
             command.Parameters.AddWithValue("@date", filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value);
             command.Parameters.AddWithValue("@maxRows", filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value);
             command.Parameters.AddWithValue("@keepNewest", filter is null || !filter.HasKeepNewest ? DBNull.Value : filter.KeepNewest!.Value);
+            command.Parameters.AddWithValue("@dropData", filter is null || !filter.HoldsRowsBack ? DBNull.Value : filter.DropData);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -217,13 +220,8 @@ TRUNCATE TABLE _ch_cleanup_log;";
         }
     }
 
-    private static CleanupRowFilter? ReadFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal, int keepNewestOrdinal)
+    private static CleanupRowFilter? ReadFilter(SqlDataReader reader, int operatorOrdinal, int dateOrdinal, int maxRowsOrdinal, int keepNewestOrdinal, int dropDataOrdinal)
     {
-        if (!reader.IsDBNull(operatorOrdinal)
-            && string.Equals(reader.GetString(operatorOrdinal), CleanupRowFilter.UnrestrictedMarker, StringComparison.OrdinalIgnoreCase))
-        {
-            return new CleanupRowFilter(CleanupDateOperator.None, null, null, true);
-        }
 
         var dateOperator = CleanupDateOperator.None;
         DateTime? date = null;
@@ -236,7 +234,8 @@ TRUNCATE TABLE _ch_cleanup_log;";
 
         long? maxRows = reader.IsDBNull(maxRowsOrdinal) ? null : reader.GetInt64(maxRowsOrdinal);
         long? keepNewest = reader.IsDBNull(keepNewestOrdinal) ? null : reader.GetInt64(keepNewestOrdinal);
-        var filter = new CleanupRowFilter(dateOperator, date, maxRows, false, keepNewest);
+        bool dropData = !reader.IsDBNull(dropDataOrdinal) && reader.GetBoolean(dropDataOrdinal);
+        var filter = new CleanupRowFilter(dateOperator, date, maxRows, keepNewest, dropData);
         return filter.IsSet ? filter : null;
     }
 
@@ -249,9 +248,9 @@ MERGE _ch_cleanup_decision AS target
 USING (SELECT @table AS TableName) AS source
 ON target.TableName = source.TableName
 WHEN MATCHED THEN UPDATE SET DecidedAction = @action, DecidedOn = SYSDATETIME(),
-    FilterOperator = @operator, FilterDate = @date, FilterMaxRows = @maxRows, FilterKeepNewest = @keepNewest
-WHEN NOT MATCHED THEN INSERT (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest)
-VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows, @keepNewest);", connection);
+    FilterOperator = @operator, FilterDate = @date, FilterMaxRows = @maxRows, FilterKeepNewest = @keepNewest, FilterDropData = @dropData
+WHEN NOT MATCHED THEN INSERT (TableName, DecidedAction, DecidedOn, FilterOperator, FilterDate, FilterMaxRows, FilterKeepNewest, FilterDropData)
+VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows, @keepNewest, @dropData);", connection);
         command.Parameters.AddWithValue("@table", decision.Table);
         command.Parameters.AddWithValue("@action", decision.Action.ToString());
         var filter = decision.RowFilter;
@@ -259,6 +258,7 @@ VALUES (@table, @action, SYSDATETIME(), @operator, @date, @maxRows, @keepNewest)
         command.Parameters.AddWithValue("@date", filter is null || !filter.HasDate ? DBNull.Value : filter.Date!.Value);
         command.Parameters.AddWithValue("@maxRows", filter is null || !filter.HasLimit ? DBNull.Value : filter.MaxRows!.Value);
             command.Parameters.AddWithValue("@keepNewest", filter is null || !filter.HasKeepNewest ? DBNull.Value : filter.KeepNewest!.Value);
+        command.Parameters.AddWithValue("@dropData", filter is null || !filter.HoldsRowsBack ? DBNull.Value : filter.DropData);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -318,17 +318,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Value, DecidedOn) VALUES (@name, @value, SYS
 
     private static object OperatorValueOf(CleanupRowFilter? filter)
     {
-        if (filter is null)
-        {
-            return DBNull.Value;
-        }
-
-        if (filter.Unrestricted)
-        {
-            return CleanupRowFilter.UnrestrictedMarker;
-        }
-
-        return filter.HasDate ? filter.DateOperator.ToString() : DBNull.Value;
+        return filter is { HasDate: true } ? filter.DateOperator.ToString() : DBNull.Value;
     }
 
     private async Task WriteByNameAsync(string connectionString, string table, string name, CancellationToken cancellationToken)

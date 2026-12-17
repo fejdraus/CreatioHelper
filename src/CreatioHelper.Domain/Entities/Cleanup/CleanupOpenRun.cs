@@ -9,7 +9,8 @@ public sealed record CleanupOpenRun(
     CleanupProfile Profile,
     int FinishedSteps,
     bool StillOpen,
-    CleanupRunOutcome? Outcome);
+    CleanupRunOutcome? Outcome,
+    bool DryRun = false);
 
 public sealed record CleanupRunOutcome(
     string Status,

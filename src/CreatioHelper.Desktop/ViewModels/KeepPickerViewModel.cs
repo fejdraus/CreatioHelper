@@ -53,9 +53,11 @@ public sealed partial class KeepPickerViewModel : ObservableObject
             : $"{Tabs.Count} section(s) to pick from";
     }
 
+    public IReadOnlyList<string> KeepChoices => CleanupKeepText.Choices;
+
     public IReadOnlyList<CleanupKeepEntry> Picked => Tabs
         .SelectMany(tab => tab.Records.Where(row => row.IsPicked))
-        .Select(row => new CleanupKeepEntry(row.Table, row.Id, row.Name, "the owner picked this record by hand", row.KeepLinkedData))
+        .Select(row => new CleanupKeepEntry(row.Table, row.Id, row.Name, "the owner picked this record by hand", !CleanupKeepText.DropsData(row.LinkedData)))
         .ToList();
 
     public int PickedCount => Tabs.Sum(tab => tab.Records.Count(row => row.IsPicked));
@@ -234,7 +236,20 @@ public sealed partial class KeepPickerRow : ObservableObject
     private bool _isPicked;
 
     [ObservableProperty]
-    private bool _keepLinkedData = true;
+    private string _linkedData = CleanupKeepText.WithData;
+
+    private string _lastLinkedData = CleanupKeepText.WithData;
+
+    partial void OnLinkedDataChanged(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            LinkedData = _lastLinkedData;
+            return;
+        }
+
+        _lastLinkedData = value;
+    }
 
     public KeepPickerRow(string table, Guid id, string name)
     {

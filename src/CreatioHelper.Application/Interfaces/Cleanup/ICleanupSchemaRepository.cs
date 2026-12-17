@@ -9,15 +9,13 @@ public interface ICleanupSchemaRepository
 
     Task<IReadOnlyCollection<string>> ReadObjectNamesAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<CleanupDroppedKey>> ReadKeysReferencingAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CleanupIncomingKey>> ReadKeysPointingAtAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyCollection<string>> ReadNonClusteredIndexNamesAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CleanupLinkToSearch>> ReadLinksToSearchAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
-    Task<bool> HasGeneratedColumnsAsync(ICleanupDbSession session, string table, CancellationToken cancellationToken = default);
+    Task<CleanupTableTraits> ReadTableTraitsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> heldTriggers, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyCollection<string>> ReadPartitionedTablesAsync(ICleanupDbSession session, bool onlyWithAlignedIndexes, CancellationToken cancellationToken = default);
-
-    Task<bool> HasRowsAsync(ICleanupDbSession session, string name, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<CleanupTriggerTarget>> ReadTriggerTargetsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
     Task<string> ReadFingerprintAsync(ICleanupDbSession session, CancellationToken cancellationToken = default);
 
@@ -35,7 +33,13 @@ public interface ICleanupSchemaRepository
 
     Task EnableIndexAsync(ICleanupDbSession session, string table, string index, CancellationToken cancellationToken = default);
 
-    Task<string?> BuildIndexWithoutFilterScriptAsync(ICleanupDbSession session, string table, string index, CancellationToken cancellationToken = default);
+    Task<CleanupIndexScripts?> BuildIndexFilterScriptsAsync(ICleanupDbSession session, string table, string index, string filter, CancellationToken cancellationToken = default);
+
+    string DisableIndexScript(string table, string index);
+
+    string ResumeForeignKeyScript(string table, string constraint, bool wasTrusted);
+
+    string ResumeTriggerScript(string table, string trigger);
 
     Task RunSchemaScriptAsync(ICleanupDbSession session, string script, CancellationToken cancellationToken = default);
 
@@ -51,7 +55,11 @@ public interface ICleanupSchemaRepository
 
     Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<string>> SuspendNamedTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<string>> SuspendInsertTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default);
+
+    Task<IReadOnlyList<string>> ReadEnabledTriggersAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
+
+    Task SuspendTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
 
     Task ResumeTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
 

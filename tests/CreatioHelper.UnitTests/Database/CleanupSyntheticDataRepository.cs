@@ -1,6 +1,5 @@
 using CreatioHelper.Application.Interfaces.Cleanup;
 using CreatioHelper.Domain.Entities.Cleanup;
-using CreatioHelper.Domain.Enums;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 
 namespace CreatioHelper.Tests.Database;
@@ -38,11 +37,6 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
         return _inner.CountRowsAsync(session, table, cancellationToken);
     }
 
-    public Task<long> CountRowsJoinedWithSetAsync(ICleanupDbSession session, string table, string column, CleanupSetKind parentSet, string parentTable, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default)
-    {
-        return _inner.CountRowsJoinedWithSetAsync(session, table, column, parentSet, parentTable, filterColumn, filterValue, cancellationToken);
-    }
-
     public Task<long> CountTotalRowsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
     {
         return _inner.CountTotalRowsAsync(session, cancellationToken);
@@ -53,68 +47,113 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
         return _inner.CountMeasuredRowsAsync(session, cancellationToken);
     }
 
-    public Task<long> CountStagedRowsLeftAsync(ICleanupDbSession session, string table, string stagingSet, string sparedCondition, CancellationToken cancellationToken = default)
-    {
-        return _inner.CountStagedRowsLeftAsync(session, table, stagingSet, sparedCondition, cancellationToken);
-    }
-
     public Task<long> CountProcessStateRowsAsync(ICleanupDbSession session, IReadOnlyCollection<string> tables, CancellationToken cancellationToken = default)
     {
         return _inner.CountProcessStateRowsAsync(session, tables, cancellationToken);
     }
 
-    public Task<long> CountSetRowsAsync(ICleanupDbSession session, string setName, CancellationToken cancellationToken = default)
+    public Task<CleanupTableRows> CountTableRowsAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, CleanupTableStay stay, CancellationToken cancellationToken = default)
     {
-        return _inner.CountSetRowsAsync(session, setName, cancellationToken);
+        return _inner.CountTableRowsAsync(session, transaction, stay, cancellationToken);
     }
 
-    public Task<long> CountRowsJoinedWithSetNameAsync(ICleanupDbSession session, string table, string column, string setName, CancellationToken cancellationToken = default)
+    public Task<long> DeleteGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, string? selfReferenceColumn, int batchSize, CancellationToken cancellationToken = default)
     {
-        return _inner.CountRowsJoinedWithSetNameAsync(session, table, column, setName, cancellationToken);
+        return _inner.DeleteGoingRowsAsync(session, transaction, stay, selfReferenceColumn, batchSize, cancellationToken);
     }
 
-    public Task<long> CountRowsMatchingBlobFilterAsync(ICleanupDbSession session, string table, string filter, CancellationToken cancellationToken = default)
+    public Task<CleanupWalkedRange> DeleteNextGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, CleanupIdWalk walk, CleanupIdBorder? after, CancellationToken cancellationToken = default)
     {
-        return _inner.CountRowsMatchingBlobFilterAsync(session, table, filter, cancellationToken);
+        return _inner.DeleteNextGoingRowsAsync(session, transaction, stay, walk, after, cancellationToken);
     }
 
-    public Task<long> DeleteBatchAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CleanupKeepScope spared, bool excludeKeepSet, int batchSize, CancellationToken cancellationToken = default)
+    public Task<long> DeleteGoingRowsWithoutIdAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, CleanupIdWalk walk, CancellationToken cancellationToken = default)
     {
-        return _inner.DeleteBatchAsync(session, transaction, table, spared, excludeKeepSet, batchSize, cancellationToken);
+        return _inner.DeleteGoingRowsWithoutIdAsync(session, transaction, stay, walk, cancellationToken);
     }
 
-    public Task<long> DeleteBatchBySetAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupDeleteBySetRequest request, CancellationToken cancellationToken = default)
+    public Task<CleanupIdBorder?> ReadLoopRowAsync(ICleanupDbSession session, CleanupTableStay stay, CancellationToken cancellationToken = default)
     {
-        return _inner.DeleteBatchBySetAsync(session, transaction, request, cancellationToken);
+        return _inner.ReadLoopRowAsync(session, stay, cancellationToken);
     }
 
-    public Task<long> ClearDanglingReferenceAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string column, string parentTable, Guid? newValue, string? filterColumn, string? filterValue, CancellationToken cancellationToken = default)
+    public Task<long> PointLoopRowsAtAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, string selfReferenceColumn, CleanupIdBorder last, int batchSize, CancellationToken cancellationToken = default)
     {
-        return _inner.ClearDanglingReferenceAsync(session, transaction, table, column, parentTable, newValue, filterColumn, filterValue, cancellationToken);
+        return _inner.PointLoopRowsAtAsync(session, transaction, stay, selfReferenceColumn, last, batchSize, cancellationToken);
     }
 
-    public Task<long> DeleteJoinedWithSetAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string setName, string joinColumn, IReadOnlyCollection<CleanupColumnRef> heldBy, CancellationToken cancellationToken = default)
+    public Task<long> DeleteLoopRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, CancellationToken cancellationToken = default)
     {
-        return _inner.DeleteJoinedWithSetAsync(session, transaction, table, setName, joinColumn, heldBy, cancellationToken);
+        return _inner.DeleteLoopRowsAsync(session, transaction, stay, cancellationToken);
     }
 
-    public Task<long> DeleteUnreferencedFromSetAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string setName, IReadOnlyCollection<CleanupColumnRef> referencedBy, CancellationToken cancellationToken = default)
+    public Task<long> DeleteLastLoopRowAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, string selfReferenceColumn, CleanupIdBorder last, CancellationToken cancellationToken = default)
     {
-        return _inner.DeleteUnreferencedFromSetAsync(session, transaction, table, setName, referencedBy, cancellationToken);
+        return _inner.DeleteLastLoopRowAsync(session, transaction, stay, selfReferenceColumn, last, cancellationToken);
     }
 
-    public Task<long> DeleteBatchMatchingFilterAsync(ICleanupDbSession session, string table, string filter, int batchSize, CancellationToken cancellationToken = default)
+    public Task<long> CopyStayingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, CancellationToken cancellationToken = default)
     {
-        return _inner.DeleteBatchMatchingFilterAsync(session, table, filter, batchSize, cancellationToken);
+        return _inner.CopyStayingRowsAsync(session, transaction, stay, cancellationToken);
     }
 
-    public Task<long> MoveReferenceOfKeptRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string column, string parentSetName, IReadOnlyCollection<string> keptIds, Guid replacement, CancellationToken cancellationToken = default)
+    public Task<CleanupTruncatedTable> TruncateTableAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
     {
-        return _inner.MoveReferenceOfKeptRowsAsync(session, transaction, table, column, parentSetName, keptIds, replacement, cancellationToken);
+        return _inner.TruncateTableAsync(session, transaction, table, cancellationToken);
     }
 
-    public Task<long> SetReferenceBySetAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string column, string parentSetName, Guid? value, IReadOnlyCollection<string> survivingIds, Guid? survivingReplacement, CancellationToken cancellationToken = default)
+    public Task ContinueNumbersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, string nextNumber, CancellationToken cancellationToken = default)
     {
-        return _inner.SetReferenceBySetAsync(session, transaction, table, column, parentSetName, value, survivingIds, survivingReplacement, cancellationToken);
+        return _inner.ContinueNumbersAsync(session, transaction, table, nextNumber, cancellationToken);
+    }
+
+    public Task<long> PutRowsBackAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
+    {
+        return _inner.PutRowsBackAsync(session, transaction, table, cancellationToken);
+    }
+
+    public Task<bool> StayingRowPointsAtGoingRowAsync(ICleanupDbSession session, CleanupTableStay rows, CleanupIncomingKey key, CleanupTableStay parent, CancellationToken cancellationToken = default)
+    {
+        return _inner.StayingRowPointsAtGoingRowAsync(session, rows, key, parent, cancellationToken);
+    }
+
+    public Task<long> DeleteGoingRowsPointedAtAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay stay, CleanupIncomingKey key, int batchSize, CancellationToken cancellationToken = default)
+    {
+        return _inner.DeleteGoingRowsPointedAtAsync(session, transaction, stay, key, batchSize, cancellationToken);
+    }
+
+    public Task<long> ChangeReferencesAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, CleanupReferenceChange change, int? batchSize, CancellationToken cancellationToken = default)
+    {
+        return _inner.ChangeReferencesAsync(session, transaction, change, batchSize, cancellationToken);
+    }
+
+    public Task<long> CountReferencesToChangeAsync(ICleanupDbSession session, CleanupReferenceChange change, CancellationToken cancellationToken = default)
+    {
+        return _inner.CountReferencesToChangeAsync(session, change, cancellationToken);
+    }
+
+    public Task<long> ClearDanglingReferenceAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupReferenceChange change, CancellationToken cancellationToken = default)
+    {
+        return _inner.ClearDanglingReferenceAsync(session, transaction, change, cancellationToken);
+    }
+
+    public Task<long> CountDanglingReferencesAsync(ICleanupDbSession session, CleanupReferenceChange change, CancellationToken cancellationToken = default)
+    {
+        return _inner.CountDanglingReferencesAsync(session, change, cancellationToken);
+    }
+
+    public Task<(long Deleted, long WereStaying)> DeleteRowsPointingAtGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay rows, string column, CleanupTableStay parent, IReadOnlyList<string> sparedIds, CancellationToken cancellationToken = default)
+    {
+        return _inner.DeleteRowsPointingAtGoingRowsAsync(session, transaction, rows, column, parent, sparedIds, cancellationToken);
+    }
+
+    public Task<long> CountUnusedBlobsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<CleanupColumnRef> holders, long minBytes, CancellationToken cancellationToken = default)
+    {
+        return _inner.CountUnusedBlobsAsync(session, table, holders, minBytes, cancellationToken);
+    }
+
+    public Task<long> DeleteUnusedBlobsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, IReadOnlyCollection<CleanupColumnRef> holders, long minBytes, int batchSize, CancellationToken cancellationToken = default)
+    {
+        return _inner.DeleteUnusedBlobsAsync(session, transaction, table, holders, minBytes, batchSize, cancellationToken);
     }
 }
