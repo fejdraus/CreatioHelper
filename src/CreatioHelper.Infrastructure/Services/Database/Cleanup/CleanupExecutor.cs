@@ -169,11 +169,6 @@ public sealed class CleanupExecutor : ICleanupExecutor
             return Refuse(CleanupRunStatus.NoRepointTarget, "no kept record is marked as the target of the repoint for: " + string.Join(", ", withoutTarget) + ". References of surviving rows to deleted records of these tables would be emptied. Mark one kept record per table as the target, then build the plan again");
         }
 
-        if (unfinished is not null && await _journal.IsRunAliveAsync(session, unfinished.Value, cancellationToken))
-        {
-            return Refuse(CleanupRunStatus.RunInProgress, $"run {unfinished.Value} of this database is being executed right now by another cleanup: it reported itself alive less than {CleanupJournalConstants.HeartbeatStaleSeconds / 60} minute(s) ago. Starting a second one would run the same steps twice. Wait for it, or cancel the run if you know the process behind it is gone");
-        }
-
         CleanupResumeState? carried = null;
         if (unfinished is not null)
         {
@@ -721,11 +716,6 @@ public sealed class CleanupExecutor : ICleanupExecutor
         if (journalIsThere)
         {
             open = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
-            if (open is not null && await _journal.IsRunAliveAsync(session, open.Value, cancellationToken))
-            {
-                return new CleanupTableRemoval(false, $"run {open.Value} of this database is alive right now, so the cleanup tables stay: stop it and cancel the run first");
-            }
-
             await _journal.EnsureJournalAsync(session, cancellationToken);
             await _journal.EnsureResumeColumnsAsync(session, cancellationToken);
             await _borrowed.ReturnOfClosedRunsAsync(session, notes, cancellationToken);
@@ -824,7 +814,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
         long pendingSchemaChanges = await _journal.CountPendingSchemaChangesAsync(session, open.Value, cancellationToken);
         if (pendingSchemaChanges > 0)
         {
-            return $"run {open.Value} still holds {pendingSchemaChanges} schema change(s) that were never reverted: apply the revert script before closing it; " + string.Join("; ", closedNotes);
+            var pending = await _journal.ReadPendingSchemaChangesAsync(session, open.Value, cancellationToken);
+            return $"run {open.Value} stays open because {pendingSchemaChanges} schema change(s) could not be put back: {string.Join(", ", pending.Select(change => change.ObjectName))}. Continue it with Run cleanup, or repair the conflicting references and apply the RevertScript entries for this RunId in _ch_cleanup_schema_change, then retry Cancel cleanup. Keys are not forced or silently dropped; " + string.Join("; ", closedNotes);
         }
 
         await _journal.CancelUnfinishedStepsAsync(session, open.Value, cancellationToken);

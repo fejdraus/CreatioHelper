@@ -145,6 +145,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ProgressValue))]
     [NotifyPropertyChangedFor(nameof(CanResetRun))]
     [NotifyPropertyChangedFor(nameof(CanContinueCleanup))]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     private bool _isRunning;
 
     [ObservableProperty]
@@ -240,6 +241,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     private string _runNoteText = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
     private bool _isPreparing;
 
     [ObservableProperty]
@@ -628,7 +630,7 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public bool CanContinueCleanup => HasStoredPlan && !IsRunning && !IsBusy && !IsContinuation && !HasLiveRunElsewhere && OpenRunIsStuck is null;
 
-    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere && OpenRunIsStuck is null && FilterProblem is null;
+    public bool CanRunCleanup => ConfirmExecute && !IsBusy && !IsRunning && !IsPreparing && !HasUnsavedDecisions && PlanMatchesDecisions && PlanHasSteps && !HasLiveRunElsewhere && OpenRunIsStuck is null && FilterProblem is null;
 
     public ObservableCollection<CleanupSectionRow> VisibleSectionRows => _visibleSections;
 
@@ -2873,8 +2875,6 @@ public sealed partial class CleanupViewModel : ObservableObject
                 if (HasLiveRunElsewhere)
                 {
                     HasLiveRunElsewhere = false;
-                    StopLiveRunWatch();
-                    ClearRunState();
                     Report("the cleanup that was running on this database elsewhere has finished");
                 }
                 return;
@@ -3406,16 +3406,7 @@ public sealed partial class CleanupViewModel : ObservableObject
     [RelayCommand]
     private async Task ResetRunStateAsync()
     {
-        string? connectionString = TryGetConnectionString();
-        if (connectionString is null)
-        {
-            return;
-        }
-
-        string question = HasLiveRunElsewhere
-            ? "This run reported itself alive less than 3 minutes ago, so a cleanup may still be executing it: another copy of this application, or one on another machine. Cancelling it here only marks it closed in the journal; it does not stop whatever is executing it, and the two would then write over each other. Cancel it anyway? Close every other copy first, or wait three minutes and read the state again."
-            : "Mark the run that the database still holds as cancelled, so a new run can start from the beginning? The rows already deleted stay deleted, and the next run rebuilds its working sets.";
-        if (!await _dialogs.ConfirmAsync("Release the open run", question))
+        if (IsBusy || IsRunning || IsPreparing)
         {
             return;
         }
@@ -3423,14 +3414,22 @@ public sealed partial class CleanupViewModel : ObservableObject
         IsBusy = true;
         try
         {
+            string? connectionString = TryGetConnectionString();
+            if (connectionString is null)
+            {
+                return;
+            }
+
+            string question = HasLiveRunElsewhere
+                ? "Another cleanup holds the application lock of this database. This window cannot close its run while that lock is held. Wait for it to finish, or stop the process that owns it before retrying. Check again?"
+                : "Mark the run that the database still holds as cancelled, so a new run can start from the beginning? The rows already deleted stay deleted, and the next run rebuilds its working sets.";
+            if (!await _dialogs.ConfirmAsync("Release the open run", question))
+            {
+                return;
+            }
+
             string outcome = await _executor.CancelOpenRunAsync(connectionString, CancellationToken.None);
             Report(outcome);
-            HasOpenRun = false;
-            OpenRunIsStuck = null;
-            IsPreparing = false;
-            RunProgress = 0;
-            ClearRunState();
-            _lastTracedStep = 0;
         }
         catch (Exception ex)
         {
@@ -3440,6 +3439,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            await ShowOpenRunAsync();
         }
     }
 
@@ -3521,6 +3521,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             {
                 OpenRunIsStuck = null;
                 HasOpenRun = false;
+                StopLiveRunWatch();
+                ClearRunState();
                 if (HasLiveRunElsewhere)
                 {
                     HasLiveRunElsewhere = false;
@@ -3534,8 +3536,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             IsRunning = false;
             HasOpenRun = true;
             IsPreparing = false;
-            bool ourOwnRun = progress.RunId != Guid.Empty && progress.RunId == _activeRunId;
-            bool heldByAnother = progress.RunIsAlive && !ourOwnRun;
+            bool heldByAnother = progress.RunIsAlive;
             HasLiveRunElsewhere = heldByAnother;
             if (heldByAnother)
             {
@@ -3554,23 +3555,20 @@ public sealed partial class CleanupViewModel : ObservableObject
                 ? "; it cannot be continued because " + stuck + ". Close it with Cancel cleanup before building a new plan"
                 : heldByAnother
                     ? "; wait for it to finish"
-                    : progress.RunIsAlive
-                        ? "; Cancel cleanup closes it, Run cleanup continues it"
-                        : "; Run cleanup continues it";
+                    : "; Run cleanup continues it";
             RunStateText = heldByAnother
                 ? Describe(progress, "a cleanup of this database is running elsewhere") + lastSeen + tail
-                : progress.RunIsAlive
-                    ? Describe(progress, "a run this window started is still marked as running") + lastSeen + tail
-                    : Describe(progress, "an unfinished run waits here") + lastSeen + tail;
+                : Describe(progress, "an unfinished run waits here") + lastSeen + tail;
             ApplyRunState(
                 progress,
                 heldByAnother ? "running elsewhere" : "unfinished run",
                 OpenRunIsStuck is { } blocked
                     ? "it cannot be continued because " + blocked + ". Close it with Cancel cleanup before building a new plan"
                     : heldByAnother ? "wait for it to finish" : "Run cleanup continues it");
-            if (!string.Equals(RunStateText, _lastRunStateReported, StringComparison.Ordinal))
+            string stateToReport = $"{progress.RunId}: " + Describe(progress with { CurrentStepSeconds = 0 }, heldByAnother ? "running elsewhere" : "unfinished run") + tail;
+            if (!string.Equals(stateToReport, _lastRunStateReported, StringComparison.Ordinal))
             {
-                _lastRunStateReported = RunStateText;
+                _lastRunStateReported = stateToReport;
                 Report(RunStateText);
                 if (!progress.RunIsAlive)
                 {
@@ -3931,64 +3929,64 @@ public sealed partial class CleanupViewModel : ObservableObject
     [RelayCommand(IncludeCancelCommand = true)]
     private async Task RunCleanupAsync(CancellationToken cancellationToken)
     {
-        if (IsBusy)
+        if (IsBusy || IsRunning || IsPreparing)
         {
             Report("the cleanup cannot start: another operation is running");
             await _dialogs.ErrorAsync("The cleanup cannot start", "Another operation of this window is still running. Wait for it to finish and press the button again.");
             return;
         }
 
-        if (_plan is null || _introspection is null || _profile is null)
-        {
-            Report("build a plan first");
-            await _dialogs.ErrorAsync("The cleanup cannot start", "No plan is loaded. Press Build plan first.");
-            return;
-        }
-
-        if (!ConfirmExecute)
-        {
-            Report("tick the confirmation first: the cleanup deletes rows and cannot be undone");
-            await _dialogs.ErrorAsync("The cleanup cannot start", "Tick the confirmation first: the cleanup deletes rows and cannot be undone.");
-            return;
-        }
-
-        var tablesWithoutTarget = KeepRows
-            .GroupBy(row => row.Table, StringComparer.OrdinalIgnoreCase)
-            .Where(group => !group.Any(row => row.IsRepointTarget))
-            .Select(group => group.Key)
-            .OrderBy(table => table, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (tablesWithoutTarget.Count > 0)
-        {
-            string waiting = string.Join(", ", tablesWithoutTarget);
-            Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {waiting}");
-            await _dialogs.ErrorAsync(
-                "No target chosen for the repoint",
-                $"These tables keep records but none of them is marked as the target of the repoint: {waiting}. References of surviving rows to deleted records of these tables would be emptied. Tick the target of the repoint on one kept record of each table, then run the cleanup again.");
-            return;
-        }
-
-        if (PlanWaitsForRepointTargets)
-        {
-            string missing = string.Join(", ", _plan.MissingRepointTargets ?? new List<string>());
-            Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {missing}");
-            await _dialogs.ErrorAsync(
-                "No target chosen for the repoint",
-                $"References of surviving rows to deleted records of these tables would be emptied: {missing}. Tick the target of the repoint on one kept record of each of these tables, then build the plan again.");
-            return;
-        }
-
-        string? sitePath = _resolveSitePath();
-        if (string.IsNullOrWhiteSpace(sitePath))
-        {
-            Report("pick a site first: the cleanup reads its connection string");
-            return;
-        }
-
         IsBusy = true;
-        RunReport.Clear();
         try
         {
+            if (_plan is null || _introspection is null || _profile is null)
+            {
+                Report("build a plan first");
+                await _dialogs.ErrorAsync("The cleanup cannot start", "No plan is loaded. Press Build plan first.");
+                return;
+            }
+
+            if (!ConfirmExecute)
+            {
+                Report("tick the confirmation first: the cleanup deletes rows and cannot be undone");
+                await _dialogs.ErrorAsync("The cleanup cannot start", "Tick the confirmation first: the cleanup deletes rows and cannot be undone.");
+                return;
+            }
+
+            var tablesWithoutTarget = KeepRows
+                .GroupBy(row => row.Table, StringComparer.OrdinalIgnoreCase)
+                .Where(group => !group.Any(row => row.IsRepointTarget))
+                .Select(group => group.Key)
+                .OrderBy(table => table, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (tablesWithoutTarget.Count > 0)
+            {
+                string waiting = string.Join(", ", tablesWithoutTarget);
+                Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {waiting}");
+                await _dialogs.ErrorAsync(
+                    "No target chosen for the repoint",
+                    $"These tables keep records but none of them is marked as the target of the repoint: {waiting}. References of surviving rows to deleted records of these tables would be emptied. Tick the target of the repoint on one kept record of each table, then run the cleanup again.");
+                return;
+            }
+
+            if (PlanWaitsForRepointTargets)
+            {
+                string missing = string.Join(", ", _plan.MissingRepointTargets ?? new List<string>());
+                Report($"the cleanup cannot start: no kept record is marked as the target of the repoint for {missing}");
+                await _dialogs.ErrorAsync(
+                    "No target chosen for the repoint",
+                    $"References of surviving rows to deleted records of these tables would be emptied: {missing}. Tick the target of the repoint on one kept record of each of these tables, then build the plan again.");
+                return;
+            }
+
+            string? sitePath = _resolveSitePath();
+            if (string.IsNullOrWhiteSpace(sitePath))
+            {
+                Report("pick a site first: the cleanup reads its connection string");
+                return;
+            }
+
+            RunReport.Clear();
             var connection = _connectionStrings.Read(sitePath);
             if (!connection.RawEntries.TryGetValue("db", out var connectionString) || string.IsNullOrWhiteSpace(connectionString))
             {
@@ -4123,6 +4121,16 @@ public sealed partial class CleanupViewModel : ObservableObject
             HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict);
             ConfirmExecute = false;
 
+            if (result.Status is CleanupRunStatus.RunInProgress or CleanupRunStatus.DatabaseBusy)
+            {
+                string reason = result.Notes.Count > 0
+                    ? string.Join("; ", result.Notes)
+                    : "another cleanup holds the application lock of this database; wait for it to finish, or stop its process and retry Run cleanup";
+                RunReport.Insert(0, $"cleanup did not start ({result.Status}): {reason}");
+                Report($"cleanup did not start ({result.Status}): {reason}");
+                return;
+            }
+
             long deleted = result.RowsBefore - result.RowsAfter;
             int passed = result.Invariants.Count(invariant => invariant.Passed);
             RunReport.Add($"{result.Status} in {(result.FinishedAt - result.StartedAt).TotalMinutes:N1} min on {result.Database}");
@@ -4145,9 +4153,11 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             int failedInvariants = result.Invariants.Count(invariant => !invariant.Passed);
-            Report(failedInvariants == 0
+            Report(failedInvariants == 0 && result.Invariants.Count > 0
                 ? $"cleanup {result.Status}: {result.RowsAffected:N0} row(s) affected, every invariant passed"
-                : $"cleanup {result.Status}: {result.RowsAffected:N0} row(s) affected, {failedInvariants} invariant(s) FAILED, read the run report");
+                : failedInvariants > 0
+                    ? $"cleanup {result.Status}: {result.RowsAffected:N0} row(s) affected, {failedInvariants} invariant(s) FAILED, read the run report"
+                    : $"cleanup {result.Status}: no invariants were checked; read the run report");
             ConfirmExecute = false;
         }
         catch (OperationCanceledException)

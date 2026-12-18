@@ -443,7 +443,7 @@ WHERE Id = @id";
     public async Task CloseRunAsync(ICleanupDbSession session, Guid runId, string status, CancellationToken cancellationToken)
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
-        const string sql = "UPDATE _ch_cleanup_run SET Status = @status, FinishedOn = SYSDATETIME() WHERE Id = @id";
+        const string sql = "UPDATE _ch_cleanup_run SET Status = @status, FinishedOn = SYSDATETIME(), HeartbeatOn = NULL WHERE Id = @id";
         await using var command = new SqlCommand(sql, connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@status", status);
         command.Parameters.AddWithValue("@id", runId);
@@ -690,7 +690,8 @@ FROM _ch_cleanup_step WHERE RunId = '{runId}' ORDER BY StepNumber";
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         await EnsureHeartbeatColumnAsync(session, cancellationToken);
         string sql = $@"
-SELECT CASE WHEN HeartbeatOn IS NOT NULL AND DATEDIFF(second, HeartbeatOn, SYSDATETIME()) <= {CleanupJournalConstants.HeartbeatStaleSeconds}
+SELECT CASE WHEN FinishedOn IS NULL AND (APPLOCK_MODE('public', 'CreatioHelper.Cleanup', 'Session') = 'Exclusive'
+                 OR APPLOCK_TEST('public', 'CreatioHelper.Cleanup', 'Exclusive', 'Session') = 0)
             THEN 1 ELSE 0 END
 FROM _ch_cleanup_run WHERE Id = '{runId}'";
         var value = await ScalarAsync(connection, sql, cancellationToken);
@@ -1150,7 +1151,8 @@ BEGIN
              THEN ISNULL((SELECT TOP 1 ISNULL(CurrentStepAction, '') FROM _ch_cleanup_run WHERE Id = @run), '')
              ELSE ISNULL((SELECT TOP 1 ActionName FROM _ch_cleanup_step WHERE RunId = @run AND StepNumber = @closed), '') END AS ActionName,
         ISNULL((SELECT TOP 1 Phase FROM _ch_cleanup_run WHERE Id = @run), '') AS Phase,
-        ISNULL((SELECT TOP 1 CASE WHEN HeartbeatOn IS NOT NULL AND DATEDIFF(second, HeartbeatOn, SYSDATETIME()) <= {CleanupJournalConstants.HeartbeatStaleSeconds} THEN CONVERT(bit, 1) ELSE CONVERT(bit, 0) END
+        ISNULL((SELECT TOP 1 CASE WHEN FinishedOn IS NULL AND (APPLOCK_MODE('public', 'CreatioHelper.Cleanup', 'Session') = 'Exclusive'
+                          OR APPLOCK_TEST('public', 'CreatioHelper.Cleanup', 'Exclusive', 'Session') = 0) THEN CONVERT(bit, 1) ELSE CONVERT(bit, 0) END
                   FROM _ch_cleanup_run WHERE Id = @run), CONVERT(bit, 0)) AS Alive,
         ISNULL((SELECT TOP 1 CASE WHEN HeartbeatOn IS NULL THEN -1 ELSE DATEDIFF(second, HeartbeatOn, SYSDATETIME()) END
                   FROM _ch_cleanup_run WHERE Id = @run), -1) AS HeartbeatAge,
