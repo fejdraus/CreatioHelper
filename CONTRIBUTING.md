@@ -85,6 +85,9 @@ The agreement is requested automatically on your first pull request — you do n
 5. Open the pull request and describe what changes and why.
 6. Agree to the [CLA](./CLA.md) when prompted on the pull request.
 
+The release metadata used by Desktop and CLI update checks is documented in
+[Update feed](./UPDATE_FEED.md), including first rollout and verification.
+
 Changes that touch deployment behaviour (compilation chains, package installation, IIS handling) should ideally be verified against a real Creatio instance, since a green build does not prove correct behaviour there. Mention in the pull request what you tested and how.
 
 ## Reporting security issues

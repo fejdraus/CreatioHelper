@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Application.Services.Updates;
@@ -14,8 +13,6 @@ namespace CreatioHelper.Infrastructure.Services.Updates;
 
 public class UpdateService : IUpdateService, IDisposable
 {
-    private const string RepoOwner = "fejdraus";
-    private const string RepoName = "CreatioHelper";
     private const string UserAgent = "CreatioHelper-Updater";
     private static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromHours(1);
@@ -185,15 +182,8 @@ public class UpdateService : IUpdateService, IDisposable
     {
         var http = _httpFactory.CreateClient(nameof(UpdateService));
         http.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-
-        var url = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=20";
-        var json = await http.GetStringAsync(url, ct).ConfigureAwait(false);
-        var array = JsonNode.Parse(json) as JsonArray;
-        if (array is null)
-        {
-            return null;
-        }
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+        var array = await GitHubReleaseFeed.FetchAsync(http, ct).ConfigureAwait(false);
 
         var ridPattern = RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "win-x64" : "linux-x64";
 
@@ -201,6 +191,11 @@ public class UpdateService : IUpdateService, IDisposable
         foreach (var node in array)
         {
             if (node is not JsonObject obj)
+            {
+                continue;
+            }
+
+            if (obj["draft"]?.GetValue<bool>() == true)
             {
                 continue;
             }

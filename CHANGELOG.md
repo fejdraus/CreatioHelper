@@ -1,5 +1,14 @@
 # Changelog
 
+## Desktop v1.3.14 · CLI v1.2.12
+
+- Update checks read a static release feed instead of the GitHub REST API, avoiding
+  the shared IP limit of 60 unauthenticated API requests per hour.
+- Release CI publishes the feed after all archives have uploaded. Downloads still
+  use direct release asset links, preserving update channels and installed editions.
+- The feed includes all published Desktop and CLI releases instead of only the
+  latest 20 releases across components.
+
 ## Desktop v1.2.0 · CLI v1.1.0
 
 ### Common (Desktop + CLI)

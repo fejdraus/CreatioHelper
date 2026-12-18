@@ -10,8 +10,6 @@ namespace CreatioHelper.Infrastructure.Services.Updates;
 public class CliUpdateCheck : ICliUpdateCheck
 {
     private const string TagPrefix = "cli-v";
-    private const string RepoOwner = "fejdraus";
-    private const string RepoName = "CreatioHelper";
     private const string UserAgent = "CreatioHelper-Cli";
 
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(3);
@@ -57,15 +55,8 @@ public class CliUpdateCheck : ICliUpdateCheck
         var http = _httpFactory.CreateClient(nameof(CliUpdateCheck));
         http.Timeout = RequestTimeout;
         http.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-
-        var url = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases?per_page=20";
-        var json = await http.GetStringAsync(url, cancellationToken).ConfigureAwait(false);
-
-        if (JsonNode.Parse(json) is not JsonArray releases)
-        {
-            return null;
-        }
+        http.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+        var releases = await GitHubReleaseFeed.FetchAsync(http, cancellationToken).ConfigureAwait(false);
 
         NuGetVersion? best = null;
 

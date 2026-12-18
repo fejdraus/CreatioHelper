@@ -1,0 +1,25 @@
+name: Publish update feed
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  release:
+    types: [published, edited, unpublished, deleted]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-update-feed
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish public release metadata
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const publish = require('./.github/scripts/publish-update-feed.cjs');
+            await publish({ github, context, core });
