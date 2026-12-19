@@ -55,7 +55,7 @@ public partial class MainWindowViewModel : ObservableObject
     private IDisposable? _localStatusTimer;
     private readonly IUIDispatcher _uiDispatcher;
     private readonly IConnectionStringsEditor _connStringsEditor;
-    private readonly ICreatioProductReader _productReader;
+    private readonly SiteProductCache _siteProductCache;
 
     private static readonly System.Net.Http.HttpClient _healthClient = new(new System.Net.Http.HttpClientHandler
     {
@@ -126,7 +126,7 @@ public partial class MainWindowViewModel : ObservableObject
         _output = output;
         _uiDispatcher = uiDispatcher;
         _connStringsEditor = connStringsEditor;
-        _productReader = productReader;
+        _siteProductCache = new SiteProductCache(productReader, output);
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
@@ -137,6 +137,7 @@ public partial class MainWindowViewModel : ObservableObject
             if (args.PropertyName == nameof(CleanupViewModel.IsBusy))
             {
                 OnPropertyChanged(nameof(CanUseSiteTabs));
+                OnPropertyChanged(nameof(CanRefreshIisSites));
                 ScriptsVm.CanRunSiteTools = CanUseSiteTabs;
             }
         };
@@ -485,6 +486,62 @@ public partial class MainWindowViewModel : ObservableObject
 
     public bool CanUseSiteTabs => AreSiteOperationsEnabled && !CleanupVm.IsBusy;
 
+    private bool CanReadIisSites => IsWindows && IsIisMode && AreControlsEnabled && !CleanupVm.IsBusy;
+
+    public bool CanRefreshIisSites => CanReadIisSites && !IsRefreshingIisSites;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRefreshIisSites))]
+    private bool _isRefreshingIisSites;
+
+    [RelayCommand]
+    private async Task RefreshIisSitesAsync()
+    {
+        if (!CanRefreshIisSites)
+        {
+            return;
+        }
+
+        IsRefreshingIisSites = true;
+        _localStatusCts?.Cancel();
+        try
+        {
+            var sites = await _iisService.ReadCreatioSitesAsync();
+            if (!CanReadIisSites)
+            {
+                return;
+            }
+
+            var selectedName = SelectedIisSite?.Name;
+            _localStatusCts?.Cancel();
+            _siteProductCache.Invalidate();
+            IisSites.Clear();
+            foreach (var site in sites)
+            {
+                IisSites.Add(site);
+            }
+
+            SelectedIisSite = sites.FirstOrDefault(site => string.Equals(site.Name, selectedName, StringComparison.OrdinalIgnoreCase))
+                ?? sites.FirstOrDefault();
+            IisSiteText = SelectedIisSite?.Name;
+            OnPropertyChanged(nameof(HasIisSites));
+            RefreshFileDesignMode();
+            await RefreshLocalStatusAsync(fromTimer: false, checkAppHealth: false);
+            if (_localStatusCts is { } statusCts)
+            {
+                _ = RefreshIisHealthAsync(statusCts.Token);
+            }
+        }
+        catch (Exception ex)
+        {
+            _output.WriteLine($"[ERROR] Could not refresh IIS sites: {ex.Message}");
+        }
+        finally
+        {
+            IsRefreshingIisSites = false;
+        }
+    }
+
     [RelayCommand]
     private void OpenSiteUrl()
     {
@@ -540,6 +597,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private void RefreshSiteOperationsAvailability()
     {
+        OnPropertyChanged(nameof(CanRefreshIisSites));
         OnPropertyChanged(nameof(IsIisSiteTextValid));
         OnPropertyChanged(nameof(HasResolvedSite));
         OnPropertyChanged(nameof(AreSiteOperationsEnabled));
@@ -1365,16 +1423,54 @@ public partial class MainWindowViewModel : ObservableObject
         IsMsSqlSite = false;
         SiteUrl = null;
         SiteProduct = null;
-        _ = RefreshLocalStatusAsync();
+        if (!IsRefreshingIisSites)
+        {
+            _ = RefreshLocalStatusAsync();
+        }
     }
 
     internal const string AppHealthDuringOperation = "Paused during operation";
 
     public Task RefreshLocalStatusAsync() => RefreshLocalStatusAsync(fromTimer: false);
 
-    private async Task RefreshLocalStatusAsync(bool fromTimer)
+    private async Task RefreshIisHealthAsync(CancellationToken cancellationToken)
     {
-        if (fromTimer && Volatile.Read(ref _isLocalStatusRefreshing) != 0)
+        var site = SelectedIisSite;
+        if (!IsIisMode || site is null || _operationsService.IsBusy || cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        bool StillCurrent() => IsIisMode && ReferenceEquals(SelectedIisSite, site);
+        Interlocked.Increment(ref _isLocalStatusRefreshing);
+        try
+        {
+            await _uiDispatcher.InvokeAsync(() =>
+            {
+                if (!cancellationToken.IsCancellationRequested && StillCurrent())
+                {
+                    LocalAppHealth = "Checking...";
+                }
+            });
+            await ApplyWhenReady(CheckAppHealthAsync(BuildIisAppUrl(site), cancellationToken), StillCurrent,
+                health => LocalAppHealth = health, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            _output.WriteLine($"[ERROR] Failed to check site availability: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _isLocalStatusRefreshing);
+        }
+    }
+
+    private async Task RefreshLocalStatusAsync(bool fromTimer, bool checkAppHealth = true)
+    {
+        if (fromTimer && (IsRefreshingIisSites || Volatile.Read(ref _isLocalStatusRefreshing) != 0))
         {
             return;
         }
@@ -1402,7 +1498,10 @@ public partial class MainWindowViewModel : ObservableObject
                     LocalVersionText = FormatVersion(site.Version);
                     LocalPoolStatus = KeepOrChecking(LocalPoolStatus);
                     LocalSiteStatus = KeepOrChecking(LocalSiteStatus);
-                    LocalAppHealth = probeApp ? KeepOrChecking(LocalAppHealth) : AppHealthDuringOperation;
+                    if (checkAppHealth)
+                    {
+                        LocalAppHealth = probeApp ? KeepOrChecking(LocalAppHealth) : AppHealthDuringOperation;
+                    }
                 });
 
                 var siteName = site.IsVirtualApp ? site.Name.Split('/')[0] : site.Name;
@@ -1436,8 +1535,11 @@ public partial class MainWindowViewModel : ObservableObject
 
                     var iisUrl = BuildIisAppUrl(site);
                     SiteUrl = iisUrl;
-                    iisPending.Add(ApplyWhenReady(CheckAppHealthAsync(iisUrl, cancellationToken), StillCurrent,
-                        health => LocalAppHealth = health, cancellationToken));
+                    if (checkAppHealth)
+                    {
+                        iisPending.Add(ApplyWhenReady(CheckAppHealthAsync(iisUrl, cancellationToken), StillCurrent,
+                            health => LocalAppHealth = health, cancellationToken));
+                    }
                 }
 
                 await Task.WhenAll(iisPending);
@@ -1465,7 +1567,10 @@ public partial class MainWindowViewModel : ObservableObject
                     LocalRedisDb = folder.Stores.RedisDb;
                     IsMsSqlSite = IsMsSql(folder.Stores.DbType);
                     LocalServiceStatus = string.IsNullOrWhiteSpace(serviceName) ? "" : KeepOrChecking(LocalServiceStatus);
-                    LocalAppHealth = folder.AppUrl is null ? "" : probeApp ? KeepOrChecking(LocalAppHealth) : AppHealthDuringOperation;
+                    if (checkAppHealth)
+                    {
+                        LocalAppHealth = folder.AppUrl is null ? "" : probeApp ? KeepOrChecking(LocalAppHealth) : AppHealthDuringOperation;
+                    }
                     SiteUrl = folder.AppUrl;
                 });
 
@@ -1483,7 +1588,7 @@ public partial class MainWindowViewModel : ObservableObject
                     pending.Add(ApplyWhenReady(_systemServiceManager.GetServiceStateAsync(serviceName), StillCurrent,
                         state => LocalServiceStatus = string.IsNullOrWhiteSpace(state) ? "Unknown" : state, cancellationToken));
                 }
-                if (folder.AppUrl is not null && probeApp)
+                if (folder.AppUrl is not null && probeApp && checkAppHealth)
                 {
                     pending.Add(ApplyWhenReady(CheckAppHealthAsync(folder.AppUrl, cancellationToken), StillCurrent,
                         health => LocalAppHealth = health, cancellationToken));
@@ -1596,38 +1701,8 @@ public partial class MainWindowViewModel : ObservableObject
             }), TaskContinuationOptions.OnlyOnRanToCompletion);
     }
 
-    private async Task<string> ReadSiteProductAsync(string? sitePath, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(sitePath))
-        {
-            _productOfPath = ("", "");
-            return "";
-        }
-
-        if (string.Equals(_productOfPath.SitePath, sitePath, StringComparison.OrdinalIgnoreCase))
-        {
-            return _productOfPath.Product;
-        }
-
-        try
-        {
-            var info = await _productReader.ReadForSiteAsync(sitePath, cancellationToken);
-            _productOfPath = (sitePath, info.Product);
-            return info.Product;
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _output.WriteLine($"Could not read the installed product: {ex.Message}");
-            _productOfPath = (sitePath, "");
-            return "";
-        }
-    }
-
-    private (string SitePath, string Product) _productOfPath = ("", "");
+    private Task<string> ReadSiteProductAsync(string? sitePath, CancellationToken cancellationToken)
+        => _siteProductCache.ReadAsync(sitePath, cancellationToken);
 
     private DataStoreInfo ReadDataStores(string? sitePath)
     {

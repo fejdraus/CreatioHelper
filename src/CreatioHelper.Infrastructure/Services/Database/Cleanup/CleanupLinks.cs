@@ -43,7 +43,7 @@ public sealed class CleanupLinks
 
         await using var transaction = await run.Session.BeginTransactionAsync(cancellationToken);
         var suspended = holdTriggers
-            ? await _schema.SuspendUpdateTriggersAsync(run.Session, transaction, step.Table, cancellationToken)
+            ? await run.HoldUpdateTriggersAsync(_schema, transaction, step.Table, cancellationToken)
             : [];
         long changed = IsAboutAMissingRow(step)
             ? await _data.ClearDanglingReferenceAsync(run.Session, transaction, change, cancellationToken)

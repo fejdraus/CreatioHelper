@@ -463,15 +463,17 @@ public sealed class CleanupCharacterizationTests
         Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_schema_change WHERE RunId = '{run}' AND ChangeKind = 'index-restored' AND AppliedOn IS NOT NULL AND RevertedOn IS NOT NULL"));
         Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_run WHERE Id = '{run}' AND Status = 'cancelled' AND FinishedOn IS NOT NULL"));
     }
-    [SkippableFact]
-    public async Task ExecutorHoldsAContentTriggerThenEnablesItAndRecordsTheRevert()
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HoldsApprovedTrigger(bool approved)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedChildrenAsync(7);
         await db.SqlAsync($"""
             CREATE TRIGGER [{db.Trigger}] ON [{db.Child}] AFTER DELETE AS
             BEGIN
-                THROW 51000, 'Content trigger must be held', 1;
+                DELETE FROM [{db.Parent}] WHERE Id IN (SELECT ParentId FROM deleted);
             END
             """);
         var collect = db.Step(2, db.Parent, CleanupAction.ReverseGarbageCollect) with
@@ -479,12 +481,17 @@ public sealed class CleanupCharacterizationTests
             Column = "ParentId", ParentTable = db.Child, Trigger = db.Trigger
         };
 
-        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Child), collect));
+        var plan = await db.PlanAsync(db.Step(1, db.Child), collect);
+        if (approved)
+        {
+            plan = plan with { TriggerDecisions = [new(db.Trigger, db.Child, true, false, true, "explicit test permission", collect.Table)] };
+        }
+        var result = await db.ExecuteAsync(plan);
 
         Assert.Equal("done", result.Status);
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
         Assert.Equal(0, await db.NumberAsync($"SELECT is_disabled FROM sys.triggers WHERE name = '{db.Trigger}'"));
-        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_schema_change WHERE RunId = '{result.RunId}' AND ChangeKind = 'trigger-held' AND AppliedOn IS NOT NULL AND RevertedOn IS NOT NULL"));
+        Assert.Equal(approved ? 1 : 0, await db.NumberAsync($"SELECT COUNT(*) FROM _ch_cleanup_schema_change WHERE RunId = '{result.RunId}' AND ChangeKind = 'trigger-held' AND AppliedOn IS NOT NULL AND RevertedOn IS NOT NULL"));
     }
 
     [SkippableFact]

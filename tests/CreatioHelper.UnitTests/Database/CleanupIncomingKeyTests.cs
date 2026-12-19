@@ -45,7 +45,8 @@ public sealed class CleanupIncomingKeyTests
         Assert.Equal(expected, await world.DescribeAsync(result));
         if (result.Steps.Any(step => step.Table == db.Parent && step.Status == "done"))
         {
-            Assert.StartsWith(staying == 0 ? Truncated : Carried, await world.PathAsync(), StringComparison.Ordinal);
+            string path = staying == 0 ? Truncated : name.Contains("NO ACTION", StringComparison.Ordinal) ? Carried : Batched;
+            Assert.StartsWith(path, await world.PathAsync(), StringComparison.Ordinal);
             Assert.Equal(4 - staying, result.Steps.Single(step => step.Table == db.Parent).AffectedRows);
         }
 
@@ -92,7 +93,7 @@ public sealed class CleanupIncomingKeyTests
         Assert.Equal(lost, await db.NumberAsync("SELECT ISNULL(SUM(CONVERT(bigint, State)), 0) FROM _ch_cleanup_materialized WHERE Stage = 'lost'"));
         Assert.True(result.Invariants.All(invariant => invariant.Passed));
         Assert.Equal(253, result.Steps.Single(step => step.Table == db.Parent).AffectedRows);
-        Assert.StartsWith(Carried, await world.PathAsync(), StringComparison.Ordinal);
+        Assert.StartsWith(rule.Length == 0 ? Carried : Batched, await world.PathAsync(), StringComparison.Ordinal);
     }
 
     [SkippableFact]

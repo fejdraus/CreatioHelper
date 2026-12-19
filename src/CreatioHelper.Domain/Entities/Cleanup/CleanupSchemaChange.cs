@@ -10,7 +10,8 @@ public sealed record CleanupIncomingKey(
     bool IsDisabled,
     bool IsSelfReference,
     string DropScript,
-    string RestoreScript);
+    string RestoreScript,
+    bool MayDrop = true);
 
 public sealed record CleanupKeyColumn(string Child, string Parent);
 
@@ -20,7 +21,21 @@ public sealed record CleanupTableTraits(
     bool HasInsteadOfDeleteTrigger,
     bool IdMayBeEmpty,
     string? IdIndex,
-    string? OtherIdIndex);
+    string? OtherIdIndex,
+    bool HasIndexedView = false,
+    bool IsReplicated = false,
+    bool IsTrackedByCdc = false,
+    bool IsTemporal = false,
+    bool IsMemoryOptimized = false,
+    bool IsGraphOrLedger = false,
+    bool CanAlter = true,
+    bool CanDelete = true,
+    bool CannotRestoreValues = false,
+    bool HasInsertTrigger = false,
+    bool KeepIncomingKeys = false,
+    bool CanSelect = true,
+    bool CanInsert = true,
+    bool CanCreateCopy = true);
 
 public sealed record CleanupTriggerTarget(string Table, string Trigger, string Target, bool Inserts, bool Deletes);
 

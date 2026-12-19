@@ -1,0 +1,20 @@
+<Project>
+  <!-- Windows native SNI marshals object fields during TLS negotiation. Disabling
+       built-in COM makes a trimmed JIT application fail in SNIAddProviderWrapper.
+       Native AOT has its own interop restrictions; do not force COM there. -->
+  <PropertyGroup Condition="'$(PublishAot)' != 'true'">
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true' Or '$(PublishTrimmed)' == 'true'">
+    <RuntimeHostConfigurationOption Include="Switch.Microsoft.Data.SqlClient.EnableAppConfig" Value="false" Trim="true" />
+    <RuntimeHostConfigurationOption Include="Switch.Microsoft.Data.SqlClient.EnableAzureExtensionDiscovery" Value="false" Trim="true" />
+  </ItemGroup>
+
+  <!-- Keep COM client marshalling, and scope the reviewed warning exception to
+       the unused managed COM-server activation entry point on .NET 10/Windows.
+       A project that enables COM hosting must analyze that entry point normally. -->
+  <ItemGroup Condition="'$(PublishTrimmed)' == 'true' And '$(PublishAot)' != 'true' And '$(EnableComHosting)' != 'true' And '$(TargetFramework)' == 'net10.0' And $(RuntimeIdentifier.StartsWith('win-'))">
+    <_ILLinkSuppressions Include="$(MSBuildThisFileDirectory)SqlClientComInterop.Suppressions.xml" />
+  </ItemGroup>
+</Project>

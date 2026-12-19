@@ -171,12 +171,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
     private static readonly string[] AuthorColumns = { "CreatedById", "ModifiedById" };
     private const string AdminUnitTable = "SysAdminUnit";
     private const string AdminUnitTypeColumn = "SysAdminUnitTypeValue";
-    private static readonly Regex DeleteTargetPattern = new(@"DELETE\s+FROM\s+\[?(?:dbo\]?\.)?\[?(?<table>\w+)\]?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex DeletedColumnPattern = new(@"\[?DELETED\]?\.\[?(?<column>\w+)\]?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ForwardLinkPattern = new(@"DELETE\s+FROM\s+\[?(?:dbo\]?\.)?\[?(?<table>\w+)\]?(?:(?!(?:DELETE|UPDATE|INSERT|MERGE))[\s\S]){0,400}?WHERE\s+(?:\[?\w+\]?\.)*\[?(?<column>\w+)\]?\s+IN\s*\(\s*SELECT\s+\[?Id\]?\s+FROM\s+\[?deleted\]?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex ReverseLinkPattern = new(@"DELETE\s+FROM\s+\[?(?:dbo\]?\.)?\[?(?<table>\w+)\]?(?:(?!(?:DELETE|UPDATE|INSERT|MERGE))[\s\S]){0,400}?\[?DELETED\]?\.\[?(?<column>\w+)\]?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex GuardPattern = new(@"(RAISERROR|THROW)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex SideEffectPattern = new(@"\b(UPDATE|INSERT|EXEC|EXECUTE|RAISERROR|THROW|MERGE)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public CleanupPlan BuildPlan(
         SchemaIntrospectionResult introspection,
@@ -712,7 +707,6 @@ public sealed class CleanupPlanner : ICleanupPlanner
             warnings.Add($"records of {link.ParentTable} that kept rows of {link.Table} point at stay too, without their data: {WhyTheLinkStays(link, guardNames)}. A dry run says how many");
         }
 
-        var triggerDecisions = BuildTriggerDecisions(introspection, deleteSet, tableByName, warnings);
         if (triggerLinks.Unparsed.Count > 0)
         {
             warnings.Add($"{triggerLinks.Unparsed.Count} delete trigger(s) delete from another table in a shape this planner does not parse, so their rows are not covered: {string.Join(", ", triggerLinks.Unparsed.Take(5))}");
@@ -1005,11 +999,20 @@ public sealed class CleanupPlanner : ICleanupPlanner
         }
 
         var filtered = ApplyRowFilters(steps, profile, decisions, keptTables, namingLinks, tableByName, warnings);
+        var triggerDecisions = BuildTriggerDecisions(introspection, filtered, warnings);
         if (!anyAccountIsKept)
         {
             warnings.Add("no account is kept, so a row that must point at an account has nothing to be moved to: such rows are deleted with their account, and where such a row is kept, the account it names stays too, without its data");
         }
         warnings.Add($"the plan is built for {engine.Describe()}");
+        foreach (var tool in CleanupToolCatalog.Tools)
+        {
+            warnings.Add($"cleanup tool {tool.Name}: {tool.Requirements}. Cost: {tool.Cost}");
+        }
+        if (CleanupToolCatalog.WhyUnsupported(engine) is { } unsupported)
+        {
+            warnings.Add($"cleanup tools unavailable: {unsupported}");
+        }
 
         return new CleanupPlan(
             introspection.Database,
@@ -1361,18 +1364,15 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
     private static List<CleanupTriggerDecision> BuildTriggerDecisions(
         SchemaIntrospectionResult introspection,
-        HashSet<string> deleteSet,
-        Dictionary<string, CleanupTableInfo> tableByName,
+        IReadOnlyList<CleanupPlanStep> steps,
         List<string> warnings)
     {
         var decisions = new List<CleanupTriggerDecision>();
-        foreach (var trigger in introspection.Triggers.Where(t => t.FiresOnDelete && deleteSet.Contains(t.Table)))
+        var tables = steps.Where(step => CleanupSurvivors.DecidesWhatGoes(step.Action)).Select(step => step.Table).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var trigger in introspection.Triggers.Where(t => t.FiresOnDelete && tables.Contains(t.Table)))
         {
-            var targets = DeleteTargetPattern.Matches(trigger.Definition)
-                .Select(m => m.Groups["table"].Value)
-                .Where(t => !string.Equals(t, trigger.Table, StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            var body = CleanupTriggerSql.Read(trigger.Definition);
+            var targets = body.Links.Select(link => link.Table).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
             if (trigger.IsInsteadOf)
             {
@@ -1390,19 +1390,16 @@ public sealed class CleanupPlanner : ICleanupPlanner
                 continue;
             }
 
-            var sideEffects = SideEffectPattern.Matches(trigger.Definition)
-                .Select(m => m.Value.ToUpperInvariant())
-                .Distinct()
-                .ToList();
-            if (sideEffects.Count > 0)
+            if (body.Refusal is not null)
             {
                 decisions.Add(new CleanupTriggerDecision(trigger.Name, trigger.Table, true, false, false,
-                    "never disable: the body does more than delete (" + string.Join(", ", sideEffects) + ")",
+                    "never disable: " + body.Refusal,
                     string.Empty));
                 continue;
             }
 
-            var missing = targets.Where(t => !deleteSet.Contains(t)).ToList();
+            var missing = body.Links.Where(link => !CleanupTriggerSql.Covers(trigger, link, steps))
+                .Select(link => $"{link.Table}.{link.Column} <- {trigger.Table}").ToList();
             if (missing.Count > 0)
             {
                 decisions.Add(new CleanupTriggerDecision(trigger.Name, trigger.Table, true, false, false,
@@ -1412,7 +1409,7 @@ public sealed class CleanupPlanner : ICleanupPlanner
             }
 
             decisions.Add(new CleanupTriggerDecision(trigger.Name, trigger.Table, true, false, true,
-                "delete-only body and every target is covered by the plan; disabling allowed once a human has read the body",
+                "every DELETE predicate is covered by the same column and parent link in this plan",
                 string.Join(", ", targets)));
         }
 
@@ -1527,61 +1524,34 @@ public sealed class CleanupPlanner : ICleanupPlanner
 
         foreach (var trigger in introspection.Triggers.Where(t => t.FiresOnDelete))
         {
-            var targets = DeleteTargetPattern.Matches(trigger.Definition)
-                .Select(m => m.Groups["table"].Value)
-                .Where(t => !string.Equals(t, trigger.Table, StringComparison.OrdinalIgnoreCase))
-                .Where(tableByName.ContainsKey)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (targets.Count == 0)
+            var body = CleanupTriggerSql.Read(trigger.Definition);
+            if (body.Refusal is not null && body.HasDelete)
             {
-                continue;
+                unparsed.Add(trigger.Name + ": " + body.Refusal);
             }
-
-            var matched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match match in ForwardLinkPattern.Matches(trigger.Definition))
+            foreach (var link in body.Links)
             {
-                string target = match.Groups["table"].Value;
-                string column = match.Groups["column"].Value;
+                string target = link.Table;
+                string column = link.Column;
                 if (!tableByName.ContainsKey(target) || string.Equals(target, trigger.Table, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
-                if (!knownColumns.Contains(target + "." + column))
+                string holder = link.Reverse ? trigger.Table : target;
+                if ((!link.Reverse && string.Equals(column, "Id", StringComparison.OrdinalIgnoreCase))
+                    || !knownColumns.Contains(holder + "." + column))
                 {
-                    unparsed.Add(trigger.Name + " -> " + target + "." + column + " (no such reference column)");
+                    unparsed.Add(trigger.Name + " -> " + holder + "." + column + " (not a known reference column)");
                     continue;
                 }
-                matched.Add(target);
-                if (seen.Add("f:" + target + "." + column + "->" + trigger.Table))
+                if (!link.Reverse && seen.Add("f:" + target + "." + column + "->" + trigger.Table))
                 {
                     forward.Add(new ReferenceEdge(target, column, trigger.Table, nullable.Contains(target + "." + column), false, false));
                 }
-            }
-
-            foreach (Match match in ReverseLinkPattern.Matches(trigger.Definition))
-            {
-                string target = match.Groups["table"].Value;
-                string column = match.Groups["column"].Value;
-                if (!tableByName.ContainsKey(target) || string.Equals(column, "Id", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-                if (!knownColumns.Contains(trigger.Table + "." + column))
-                {
-                    unparsed.Add(trigger.Name + " -> " + target + " via " + trigger.Table + "." + column + " (no such pointer column)");
-                    continue;
-                }
-                matched.Add(target);
-                if (seen.Add("r:" + target + "<-" + trigger.Table + "." + column))
+                if (link.Reverse && seen.Add("r:" + target + "<-" + trigger.Table + "." + column))
                 {
                     reverse.Add(new ReverseLink(target, column, trigger.Table, trigger.Name));
                 }
-            }
-
-            foreach (var target in targets.Where(t => !matched.Contains(t)))
-            {
-                unparsed.Add(trigger.Name + " -> " + target);
             }
         }
 

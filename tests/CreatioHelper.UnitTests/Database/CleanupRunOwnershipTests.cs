@@ -15,6 +15,28 @@ namespace CreatioHelper.Tests.Database;
 
 public sealed class CleanupRunOwnershipTests
 {
+    [Theory]
+    [InlineData("Microsoft SQL Server", "12.0")]
+    [InlineData("Microsoft SQL Server", "unknown")]
+    [InlineData("PostgreSQL", "17.0")]
+    [InlineData("unknown", "unknown")]
+    public async Task RejectsUnsupportedSession(string engine, string version)
+    {
+        var session = new Mock<ICleanupDbSession>();
+        session.SetupGet(s => s.Database).Returns("A");
+        session.SetupGet(s => s.Engine).Returns(engine == "unknown" ? CleanupEngineCapabilities.Unknown : new CleanupEngineCapabilities(engine, version, "test"));
+        var sessions = new Mock<ICleanupSessionFactory>();
+        sessions.Setup(s => s.OpenAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(session.Object);
+        var journal = new Mock<ICleanupJournalRepository>(MockBehavior.Strict);
+        var schema = new Mock<ICleanupSchemaRepository>(MockBehavior.Strict);
+        var executor = new CleanupExecutor(null, journal.Object, schema.Object, sessions.Object,
+            Mock.Of<ICleanupWorkingSetRepository>(), Mock.Of<ICleanupDataRepository>(), Mock.Of<ICleanupDbErrors>());
+        var result = await executor.ExecuteAsync("unused", Introspection(), Plan(), Profile(), false, false, false, CancellationToken.None);
+        Assert.Equal(CleanupRunStatus.UnsupportedEngine, result.Status);
+        journal.VerifyNoOtherCalls();
+        schema.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task OwningTheLockContinuesDespiteAFreshHeartbeat()
     {
@@ -22,6 +44,7 @@ public sealed class CleanupRunOwnershipTests
         var schema = new Mock<ICleanupSchemaRepository>();
         var sessions = new Mock<ICleanupSessionFactory>();
         var session = Mock.Of<ICleanupDbSession>(s => s.Database == "A");
+        Mock.Get(session).SetupGet(s => s.Engine).Returns(CleanupEngineCapabilities.ForMsSql("16.0", "test"));
         sessions.Setup(s => s.OpenAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(session);
         schema.Setup(s => s.TakeRunLockAsync(session, It.IsAny<TimeSpan>(), It.IsAny<Action<string>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Mock.Of<ICleanupRunLock>(l => l.Held));

@@ -71,6 +71,10 @@ ORDER BY t.name, i.index_id";
 
         string serverVersion = connection.ServerVersion ?? "unknown";
         var engine = await ReadEngineAsync(connection, serverVersion, cancellationToken);
+        if (CleanupToolCatalog.WhyUnsupported(engine) is { } unsupported)
+        {
+            throw new NotSupportedException(unsupported);
+        }
         string fingerprint = Convert.ToString(await ScalarAsync(connection, CleanupFingerprint.Sql, cancellationToken)) ?? string.Empty;
         var lookups = await ReadLookupSchemasAsync(connection, cancellationToken);
         progress?.Report(4);

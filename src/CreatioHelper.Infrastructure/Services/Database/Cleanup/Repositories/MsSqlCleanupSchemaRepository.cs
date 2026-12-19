@@ -43,7 +43,8 @@ SELECT fk.name, OBJECT_SCHEMA_NAME(fk.parent_object_id), OBJECT_NAME(fk.parent_o
        fk.delete_referential_action_desc, fk.update_referential_action_desc,
        fk.is_disabled, fk.is_not_trusted, fk.is_not_for_replication,
        COL_NAME(fkc.parent_object_id, fkc.parent_column_id), COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id),
-       CONVERT(bit, CASE WHEN fk.parent_object_id = fk.referenced_object_id THEN 1 ELSE 0 END)
+       CONVERT(bit, CASE WHEN fk.parent_object_id = fk.referenced_object_id THEN 1 ELSE 0 END),
+       CONVERT(bit, ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(OBJECT_SCHEMA_NAME(fk.parent_object_id)) + '.' + QUOTENAME(OBJECT_NAME(fk.parent_object_id)), 'OBJECT', 'ALTER'), 0))
 FROM sys.foreign_keys fk
 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
 WHERE fk.referenced_object_id = OBJECT_ID(@table)
@@ -69,7 +70,8 @@ ORDER BY fk.object_id, fkc.constraint_column_id";
                     reader.GetBoolean(7),
                     reader.GetBoolean(12),
                     $"ALTER TABLE {child} DROP CONSTRAINT {Quote(name)};",
-                    $"IF OBJECT_ID(N'{(Quote(reader.GetString(1)) + "." + Quote(name)).Replace("'", "''")}', 'F') IS NULL"),
+                    $"IF OBJECT_ID(N'{(Quote(reader.GetString(1)) + "." + Quote(name)).Replace("'", "''")}', 'F') IS NULL",
+                    reader.GetBoolean(13)),
                 child,
                 Quote(reader.GetString(3)) + "." + Quote(reader.GetString(4)),
                 actions,
@@ -143,13 +145,7 @@ FROM sys.triggers tr
 WHERE tr.parent_id = @id AND tr.is_disabled = 0
   AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'DELETE')
   AND tr.name NOT IN ({string.Join(", ", heldTriggers.Select(name => "N'" + name.Replace("'", "''") + "'").DefaultIfEmpty("N''"))});
-SELECT CASE
-    WHEN EXISTS (SELECT 1 FROM @live) THEN 'a live delete trigger has to see every row that goes'
-    WHEN EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d JOIN sys.views v ON v.object_id = d.referencing_id JOIN sys.indexes i ON i.object_id = v.object_id WHERE d.referenced_id = @id) THEN 'an indexed view reads the table'
-    WHEN t.is_published = 1 OR t.is_merge_published = 1 OR t.is_schema_published = 1 OR t.is_replicated = 1 THEN 'the table is replicated'
-    WHEN t.is_tracked_by_cdc = 1 THEN 'change data capture reads the table'
-    WHEN t.temporal_type <> 0 THEN 'the table keeps its history'
-    END,
+SELECT CAST(NULL AS nvarchar(1)),
     CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM @live) THEN 1 ELSE 0 END),
     CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM @live WHERE IsInsteadOf = 1) THEN 1 ELSE 0 END),
     ISNULL(id.is_nullable, 0),
@@ -161,7 +157,24 @@ SELECT CASE
      FROM sys.indexes i
      JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal = 1 AND ic.column_id = id.column_id
      WHERE i.object_id = @id AND i.type = 2 AND i.is_disabled = 0 AND i.has_filter = 0 AND i.is_hypothetical = 0
-     ORDER BY i.is_unique DESC, i.index_id)
+     ORDER BY i.is_unique DESC, i.index_id),
+    CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM sys.sql_expression_dependencies d JOIN sys.views v ON v.object_id = d.referencing_id JOIN sys.indexes i ON i.object_id = v.object_id WHERE d.referenced_id = @id) THEN 1 ELSE 0 END),
+    CONVERT(bit, CASE WHEN t.is_published = 1 OR t.is_merge_published = 1 OR t.is_schema_published = 1 OR t.is_replicated = 1 THEN 1 ELSE 0 END),
+    t.is_tracked_by_cdc,
+    CONVERT(bit, CASE WHEN t.temporal_type <> 0 THEN 1 ELSE 0 END),
+    t.is_memory_optimized,
+    CONVERT(bit, CASE WHEN {StorageFilter(connection.ServerVersion)} THEN 1 ELSE 0 END),
+    CONVERT(bit, ISNULL(HAS_PERMS_BY_NAME(@table, 'OBJECT', 'ALTER'), 0)),
+    CONVERT(bit, ISNULL(HAS_PERMS_BY_NAME(@table, 'OBJECT', 'DELETE'), 0)),
+    CONVERT(bit, CASE WHEN EXISTS (SELECT 1 FROM sys.columns c WHERE c.object_id = @id AND (c.system_type_id = 189 OR c.generated_always_type <> 0)) THEN 1 ELSE 0 END),
+    CONVERT(bit, CASE WHEN EXISTS (
+        SELECT 1 FROM sys.triggers tr WHERE tr.parent_id = @id AND tr.is_disabled = 0
+          AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'INSERT')
+          AND tr.name NOT IN ({string.Join(", ", heldTriggers.Select(name => "N'" + name.Replace("'", "''") + "'").DefaultIfEmpty("N''"))})
+    ) THEN 1 ELSE 0 END),
+    CONVERT(bit, ISNULL(HAS_PERMS_BY_NAME(@table, 'OBJECT', 'SELECT'), 0)),
+    CONVERT(bit, ISNULL(HAS_PERMS_BY_NAME(@table, 'OBJECT', 'INSERT'), 0)),
+    CONVERT(bit, CASE WHEN HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE') = 1 AND HAS_PERMS_BY_NAME(OBJECT_SCHEMA_NAME(@id), 'SCHEMA', 'ALTER') = 1 THEN 1 ELSE 0 END)
 FROM sys.tables t
 LEFT JOIN sys.columns id ON id.object_id = t.object_id AND id.name = 'Id'
 WHERE t.object_id = @id";
@@ -175,7 +188,18 @@ WHERE t.object_id = @id";
             reader.GetBoolean(2),
             reader.GetBoolean(3),
             reader.IsDBNull(4) ? null : reader.GetString(4),
-            reader.IsDBNull(5) ? null : reader.GetString(5));
+            reader.IsDBNull(5) ? null : reader.GetString(5),
+            reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8), reader.GetBoolean(9),
+            reader.GetBoolean(10), reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13),
+            reader.GetBoolean(14), reader.GetBoolean(15), false,
+            reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18));
+    }
+
+    private static string StorageFilter(string version)
+    {
+        var engine = CleanupEngineCapabilities.ForMsSql(version, "unknown");
+        return CleanupToolCatalog.Supports(engine, CleanupSqlFeature.LedgerMetadata) ? "t.is_node = 1 OR t.is_edge = 1 OR t.ledger_type <> 0"
+            : CleanupToolCatalog.Supports(engine, CleanupSqlFeature.GraphMetadata) ? "t.is_node = 1 OR t.is_edge = 1" : "1 = 0";
     }
 
     public async Task<IReadOnlyList<CleanupTriggerTarget>> ReadTriggerTargetsAsync(ICleanupDbSession session, CancellationToken cancellationToken = default)
@@ -425,28 +449,29 @@ WHERE r.session_id = @id AND r.percent_complete > 0";
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public async Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
-    {
-        var names = await ReadTriggerNamesAsync(session, transaction, table, @"
-  AND tr.is_instead_of_trigger = 0
-  AND OBJECT_DEFINITION(tr.object_id) NOT LIKE '%RAISERROR%'
-  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'UPDATE')", cancellationToken);
-        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
-        return names;
-    }
-
-    public async Task<IReadOnlyList<string>> SuspendInsertTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
-    {
-        var names = await ReadTriggerNamesAsync(session, transaction, table, @"
-  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'INSERT')", cancellationToken);
-        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
-        return names;
-    }
-
     public async Task<IReadOnlyList<string>> ReadEnabledTriggersAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default)
     {
         var names = await ReadTriggerNamesAsync(session, null, table, string.Empty, cancellationToken);
         return names.Where(name => triggers.Contains(name, StringComparer.OrdinalIgnoreCase)).ToList();
+    }
+
+    public async Task<IReadOnlyList<string>> SuspendInsertTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
+    {
+        var names = await ReadTriggerNamesAsync(session, transaction, table,
+            " AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'INSERT')", cancellationToken);
+        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
+        return names;
+    }
+
+    public async Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default)
+    {
+        var names = await ReadTriggerNamesAsync(session, transaction, table, @"
+  AND tr.is_instead_of_trigger = 0
+  AND UPPER(OBJECT_DEFINITION(tr.object_id)) NOT LIKE '%RAISERROR%'
+  AND UPPER(OBJECT_DEFINITION(tr.object_id)) NOT LIKE '%THROW%'
+  AND EXISTS (SELECT 1 FROM sys.trigger_events e WHERE e.object_id = tr.object_id AND e.type_desc = 'UPDATE')", cancellationToken);
+        await SuspendTriggersAsync(session, transaction, table, names, cancellationToken);
+        return names;
     }
 
     private static async Task<List<string>> ReadTriggerNamesAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, string condition, CancellationToken cancellationToken)

@@ -24,5 +24,7 @@ public static class CleanupRunStatus
 
     public const string DatabaseBusy = "database-busy";
 
+    public const string UnsupportedEngine = "unsupported-engine";
+
     public const string KeepConflict = "keep-conflict";
 }

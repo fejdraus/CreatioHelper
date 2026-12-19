@@ -43,15 +43,14 @@ public sealed class CleanupTableEmptier
 
     public async Task<CleanupEmptiedTable> EmptyAsync(CleanupRunContext run, CleanupTableStay stay, IReadOnlyList<int> steps, CleanupTableRows rows, long deletedEarlier, CancellationToken cancellationToken)
     {
-        var held = run.ContentTriggersOf(stay.Table);
-        await _borrowed.HoldTriggersAsync(run.Session, run.RunId, stay.Table, held, cancellationToken);
+        var held = run.DeleteTriggersOf(stay.Table);
         var traits = await _schema.ReadTableTraitsAsync(run.Session, stay.Table, held, cancellationToken);
         var keys = await _schema.ReadKeysPointingAtAsync(run.Session, stay.Table, cancellationToken);
-        string? whyBatches = _onlyBatches.GetValueOrDefault(stay.Table) ?? WhyBatches(rows, traits);
-        if (whyBatches is null && stay.RowsAbove > 0)
-        {
-            whyBatches = "a row that stays still points at a row of the same table that goes, so the rows go from the leaves of the hierarchy and the rows above one that stays stay too";
-        }
+        traits = traits with { KeepIncomingKeys = keys.Any(key => !key.IsSelfReference && !key.MayDrop) };
+        var choice = CleanupToolCatalog.Choose(run.Engine, rows, stay, traits, _onlyBatches.GetValueOrDefault(stay.Table), BatchSizeFor(run, stay.Table), _refusedByTrigger.Contains(stay.Table));
+        await LogToolAsync(run, stay.Table, steps, choice, cancellationToken);
+        await _borrowed.HoldTriggersAsync(run.Session, run.RunId, stay.Table, held, cancellationToken);
+        string? whyBatches = choice.Strategy == CleanupStrategy.Batches ? choice.Describe() : null;
 
         var way = CleanupStrategy.Batches;
         long removed = -1;
@@ -59,6 +58,8 @@ public sealed class CleanupTableEmptier
         {
             if (await RowsThatStayPointAtRowsThatGoAsync(run, stay, rows, keys, cancellationToken))
             {
+                await LogToolAsync(run, stay.Table, steps,
+                    choice with { Strategy = CleanupStrategy.Batches, Reason = $"preliminary DELETE so incoming foreign-key actions run; then re-evaluate {choice.Strategy}" }, cancellationToken);
                 keys = await LetKeysActAsync(run, stay, steps, rows, keys, deletedEarlier, cancellationToken);
                 var left = await _data.CountTableRowsAsync(run.Session, null, stay, cancellationToken);
                 run.Notes.Add($"{stay.Table}: {rows.Going - left.Going:N0} row(s) that rows of other tables still pointed at were deleted first, with the foreign keys on, so each key did what its delete rule says");
@@ -66,41 +67,54 @@ public sealed class CleanupTableEmptier
                 rows = left;
             }
 
-            keys = await DropKeysAsync(run, keys, key => !key.IsSelfReference, cancellationToken);
-            way = rows.Standing == rows.Going ? CleanupStrategy.Truncate : CleanupStrategy.Carry;
-            try
+            choice = CleanupToolCatalog.Choose(run.Engine, rows, stay, traits, batchSize: BatchSizeFor(run, stay.Table), triggerRefused: _refusedByTrigger.Contains(stay.Table));
+            way = choice.Strategy;
+            await LogToolAsync(run, stay.Table, steps, choice, cancellationToken);
+            if (way == CleanupStrategy.Batches)
             {
-                removed = way == CleanupStrategy.Truncate
-                    ? await TruncateAsync(run, stay, steps, rows, deletedEarlier, cancellationToken)
-                    : await CarryAsync(run, stay, steps, rows, deletedEarlier, cancellationToken);
-                whyBatches = "the rows that were put back were not the rows that were carried out";
+                whyBatches = choice.Describe();
             }
-            catch (Exception refused) when (IsRefusal(refused, cancellationToken))
+            else
             {
-                whyBatches = refused.Message;
-            }
+                keys = await DropKeysAsync(run, keys, key => !key.IsSelfReference, cancellationToken);
+                try
+                {
+                    removed = way == CleanupStrategy.Truncate
+                        ? await TruncateAsync(run, stay, steps, rows, deletedEarlier, cancellationToken)
+                        : await CarryAsync(run, stay, steps, rows, deletedEarlier, cancellationToken);
+                    whyBatches = "the rows that were put back were not the rows that were carried out";
+                }
+                catch (Exception refused) when (IsRefusal(refused, cancellationToken))
+                {
+                    whyBatches = refused.Message;
+                }
 
-            if (removed < 0)
-            {
-                _refused++;
-                way = CleanupStrategy.Batches;
-                run.Notes.Add($"{stay.Table}: the rows are deleted in batches, because the server refused the faster way and nothing was changed by it: {whyBatches}");
+                if (removed < 0)
+                {
+                    _refused++;
+                    way = CleanupStrategy.Batches;
+                    run.Notes.Add($"{stay.Table}: the rows are deleted in batches, because the server refused the faster way and nothing was changed by it: {whyBatches}");
+                    _onlyBatches[stay.Table] = $"{choice.Strategy} refused by server: {whyBatches}";
+                    choice = CleanupToolCatalog.Choose(run.Engine, rows, stay, traits, _onlyBatches[stay.Table], BatchSizeFor(run, stay.Table), _refusedByTrigger.Contains(stay.Table));
+                    await LogToolAsync(run, stay.Table, steps, choice, cancellationToken);
+                    whyBatches = choice.Describe();
+                }
             }
         }
 
         if (removed < 0)
         {
-            _onlyBatches[stay.Table] = whyBatches!;
-            removed = await DeleteInBatchesAsync(run, stay, steps, rows, traits, keys, whyBatches!, deletedEarlier, cancellationToken);
+            removed = await DeleteInBatchesAsync(run, stay, steps, rows, traits, keys, whyBatches!, choice, deletedEarlier, cancellationToken);
         }
 
         await _borrowed.ReleaseTriggersAsync(run.Session, run.RunId, stay.Table, held, cancellationToken);
         return new CleanupEmptiedTable(removed, way);
     }
 
-    private static string? WhyBatches(CleanupTableRows rows, CleanupTableTraits traits)
+    private async Task LogToolAsync(CleanupRunContext run, string table, IReadOnlyList<int> steps, CleanupToolChoice choice, CancellationToken cancellationToken)
     {
-        return traits.WhyOnlyBatches ?? ((rows.Standing - rows.Going) * 2 > rows.Standing ? "more than half of the rows stay" : null);
+        await _journal.SaveToolAsync(run.Session, run.RunId, steps, choice, false, cancellationToken);
+        await _journal.AppendRunLogAsync(run.Session, run.RunId, [$"{table}: {choice.Describe()}"], cancellationToken);
     }
 
     private static bool IsTheHierarchy(CleanupIncomingKey key, string? hierarchy)
@@ -173,7 +187,7 @@ public sealed class CleanupTableEmptier
 
     private async Task<IReadOnlyList<CleanupIncomingKey>> DropKeysAsync(CleanupRunContext run, IReadOnlyList<CleanupIncomingKey> keys, Func<CleanupIncomingKey, bool> goes, CancellationToken cancellationToken)
     {
-        var going = keys.Where(goes).ToList();
+        var going = keys.Where(key => key.MayDrop && goes(key)).ToList();
         foreach (var key in going)
         {
             await _borrowed.DropKeyAsync(run.Session, run.RunId, key, cancellationToken);
@@ -231,6 +245,7 @@ public sealed class CleanupTableEmptier
         CleanupTableTraits traits,
         IReadOnlyList<CleanupIncomingKey> keys,
         string why,
+        CleanupToolChoice choice,
         long deletedEarlier,
         CancellationToken cancellationToken)
     {
@@ -239,7 +254,7 @@ public sealed class CleanupTableEmptier
         await DropKeysAsync(run, keys, key => !key.IsDisabled && LosesRowsLater(run, key, rows, batchSize, hierarchy), cancellationToken);
 
         bool severalBatches = rows.Going > batchSize;
-        string? index = traits.IdIndex ?? (_refusedByTrigger.Contains(stay.Table) ? traits.OtherIdIndex : null);
+        string? index = choice.IdIndex;
         var walk = WalkAlong(severalBatches ? index : null);
         CleanupIdWalk? WalkAlong(string? along)
         {
@@ -258,6 +273,8 @@ public sealed class CleanupTableEmptier
                 }
 
                 walk = WalkAlong(traits.OtherIdIndex);
+                choice = CleanupToolCatalog.Choose(run.Engine, left, stay, traits, why, batchSize, triggerRefused: true);
+                await LogToolAsync(run, stay.Table, steps, choice, cancellationToken);
             }
 
             return await DeleteInOrderOfIdAsync(run, stay, steps, left, traits, walk!, why, deleted, removedNow, last, cancellationToken);
@@ -300,7 +317,7 @@ public sealed class CleanupTableEmptier
             cancellationToken.ThrowIfCancellationRequested();
             await using var pointing = await run.Session.BeginTransactionAsync(cancellationToken);
             var held = _holdsUpdateTriggers
-                ? await _schema.SuspendUpdateTriggersAsync(run.Session, pointing, stay.Table, cancellationToken)
+                ? await run.HoldUpdateTriggersAsync(_schema, pointing, stay.Table, cancellationToken)
                 : [];
             changed = await _data.PointLoopRowsAtAsync(run.Session, pointing, stay, hierarchy, last, batchSize, cancellationToken);
             await _schema.ResumeTriggersAsync(run.Session, pointing, stay.Table, held, cancellationToken);
@@ -518,6 +535,6 @@ public sealed class CleanupTableEmptier
     private bool IsRefusal(Exception error, CancellationToken cancellationToken)
     {
         return !cancellationToken.IsCancellationRequested
-            && _errors.Classify(error) is not (CleanupDbFailure.NotFromDatabase or CleanupDbFailure.Transient);
+            && _errors.Classify(error) is not (CleanupDbFailure.NotFromDatabase or CleanupDbFailure.Transient or CleanupDbFailure.UnsupportedSql);
     }
 }

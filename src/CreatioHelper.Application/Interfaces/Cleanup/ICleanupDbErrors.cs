@@ -6,7 +6,8 @@ public enum CleanupDbFailure
     Other,
     Transient,
     ReferenceConflict,
-    SetOptionsConflict
+    SetOptionsConflict,
+    UnsupportedSql
 }
 
 public interface ICleanupDbErrors

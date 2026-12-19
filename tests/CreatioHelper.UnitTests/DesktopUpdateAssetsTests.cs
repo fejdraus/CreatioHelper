@@ -46,7 +46,7 @@ public class DesktopUpdateAssetsTests
     [InlineData("linux-x64")]
     public void TheVersionInTheFieldCannotSeeTheEditionRelease(string rid)
     {
-        Assert.Empty(EditionRelease.Where(name => TheMatcherShippedIn1220(name, rid)));
+        Assert.DoesNotContain(EditionRelease, name => TheMatcherShippedIn1220(name, rid));
     }
 
     [Theory]

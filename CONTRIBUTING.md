@@ -54,6 +54,8 @@ Desktop, CLI and Agent are versioned and released independently.
 - The codebase is kept **free of comments**; prefer clear names and small methods over explanatory comments.
 - Always use braces `{ }` in `if` statements, including single-line bodies.
 - Match the style of the surrounding code.
+- Use PascalCase for types and members, camelCase for parameters and locals, and `_camelCase` for private fields.
+- Prefer 2–4 meaningful words and roughly 10–30 characters for most methods and types. These are review guidelines, not hard limits. Remove context already supplied by the containing type; keep full words instead of obscure abbreviations. Review names over 40 characters for redundancy, and names over 60 for naming or responsibility problems. Test names may be longer when the scenario needs it.
 
 ## Commit messages
 

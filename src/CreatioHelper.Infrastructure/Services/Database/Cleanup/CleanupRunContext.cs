@@ -68,6 +68,8 @@ public sealed class CleanupRunContext
 
     public IReadOnlyDictionary<string, CleanupTableStay> Stays { get; }
 
+    public CleanupEngineCapabilities Engine => Session.Engine ?? CleanupEngineCapabilities.Unknown;
+
     public Guid? Supervisor { get; }
 
     public Guid? SupervisorUnit { get; }
@@ -124,13 +126,21 @@ public sealed class CleanupRunContext
         return _nullable.Contains(table + "." + column);
     }
 
-    public IReadOnlyList<string> ContentTriggersOf(string table)
+    public IReadOnlyList<string> DeleteTriggersOf(string table)
     {
-        return Plan.Steps
-            .Where(step => step.Action == CleanupAction.ReverseGarbageCollect && step.Trigger is not null && Names.Equals(step.ParentTable, table))
-            .Select(step => step.Trigger!)
+        return Introspection.Triggers
+            .Where(trigger => Names.Equals(trigger.Table, table) && trigger.FiresOnDelete && !trigger.IsDisabled
+                && CleanupToolCatalog.MaySuspendTrigger(table, trigger.Name, Plan.TriggerDecisions)
+                && CleanupTriggerSql.Covers(trigger, Plan.Steps))
+            .Select(trigger => trigger.Name)
             .Distinct(Names)
             .ToList();
+    }
+
+    public async Task<IReadOnlyList<string>> HoldUpdateTriggersAsync(ICleanupSchemaRepository schema,
+        ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken)
+    {
+        return await schema.SuspendUpdateTriggersAsync(Session, transaction, table, cancellationToken);
     }
 
     private static int WhereTheSecondPassStarts(IReadOnlyList<CleanupPlanStep> steps)

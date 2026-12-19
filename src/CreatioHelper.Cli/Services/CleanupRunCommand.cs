@@ -160,7 +160,7 @@ public static class CleanupRunCommand
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             (stored.LogTables ?? new List<string>()).ToList(),
             null,
-            !stored.Options.TryGetValue("CountOrphansAroundTheRun", out var counting) || counting != "0");
+            stored.Options is null || !stored.Options.TryGetValue("CountOrphansAroundTheRun", out var counting) || counting != "0");
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))

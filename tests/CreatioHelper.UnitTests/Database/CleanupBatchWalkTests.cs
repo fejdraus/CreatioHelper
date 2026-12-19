@@ -32,7 +32,7 @@ public sealed class CleanupBatchWalkTests
     [InlineData("another clustered index", "Id uniqueidentifier NOT NULL PRIMARY KEY NONCLUSTERED", "CREATE CLUSTERED INDEX CX ON [{0}] (Number)", false)]
     [InlineData("clustered with Id second", "Id uniqueidentifier NOT NULL PRIMARY KEY NONCLUSTERED", "CREATE CLUSTERED INDEX CX ON [{0}] (Number, Id)", false)]
     [InlineData("no index on Id", "Id uniqueidentifier NOT NULL", "", false)]
-    public async Task BatchesGoOnFromWhereTheyStoppedOnlyAlongAClusteredIndexOnId(string shape, string column, string after, bool goesOn)
+    public async Task UsesAvailableIdIndex(string shape, string column, string after, bool goesOn)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         db.BatchSize = 100;
@@ -251,7 +251,7 @@ public sealed class CleanupBatchWalkTests
     [InlineData("nothing is refused", "PRIMARY KEY NONCLUSTERED", "", false, 0)]
     [InlineData("no index begins with Id", "", "AND Number > 600", false, 400)]
     [InlineData("the only index on Id has a filter", "INDEX IX NONCLUSTERED WHERE Id IS NOT NULL", "AND Number > 600", false, 400)]
-    public async Task AHeapGoesOnInOrderOfIdOnceATriggerRefusesRows(string name, string key, string condition, bool goesOn, int left)
+    public async Task HeapUsesFallbackIndex(string name, string key, string condition, bool goesOn, int left)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         db.BatchSize = 100;

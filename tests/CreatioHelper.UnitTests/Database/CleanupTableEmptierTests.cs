@@ -1,5 +1,7 @@
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
+using CreatioHelper.Application.Interfaces.Cleanup;
+using Microsoft.Data.SqlClient;
 using Xunit;
 
 namespace CreatioHelper.Tests.Database;
@@ -10,6 +12,74 @@ public sealed class CleanupTableEmptierTests
     private const string Truncated = "emptied in one operation";
     private const string Carried = "emptied by carrying the surviving rows out and back";
     private const string Batched = "deleted in batches";
+
+    [SkippableFact]
+    public async Task RollsBackInsertSuspension()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SqlAsync($"CREATE TRIGGER [{db.Trigger}] ON [{db.Parent}] AFTER INSERT AS INSERT INTO [{db.Audit}] (Changed) SELECT COUNT(*) FROM inserted");
+        var data = CleanupBreakingCall<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), nameof(ICleanupDataRepository.PutRowsBackAsync), 1);
+        var plan = await db.PlanAsync(db.Step(1, db.Parent));
+        var profile = db.Profile(await IdsAsync(db, db.Parent, 1));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => db.ExecuteAsync(plan, profile, executor: db.Executor(data: data)));
+        Assert.Equal("1,2,3", await NumbersAsync(db, db.Parent));
+        Assert.Equal(0, await db.NumberAsync($"SELECT is_disabled FROM sys.triggers WHERE name='{db.Trigger}'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}]"));
+    }
+
+    [SkippableFact]
+    public async Task UnsupportedSqlStopsRun()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        var error = await Assert.ThrowsAsync<SqlException>(() => db.SqlAsync("SELECT CH_CLEANUP_UNSUPPORTED_FUNCTION(1)"));
+        int batches = 0;
+        var data = CleanupWatchedCalls<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), (call, _) =>
+        {
+            if (call == nameof(ICleanupDataRepository.CopyStayingRowsAsync))
+            {
+                throw error;
+            }
+            if (call is nameof(ICleanupDataRepository.DeleteGoingRowsAsync) or nameof(ICleanupDataRepository.DeleteNextGoingRowsAsync))
+            {
+                batches++;
+            }
+        });
+        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Parent)),
+            db.Profile(await IdsAsync(db, db.Parent, 1)), executor: db.Executor(data: data));
+        Assert.Equal("failed", result.Status);
+        Assert.Equal(0, batches);
+        Assert.Equal("1,2,3", await NumbersAsync(db, db.Parent));
+        Assert.Contains("CH_CLEANUP_UNSUPPORTED_FUNCTION", await MessageAsync(db, 1), StringComparison.Ordinal);
+    }
+
+    [SkippableTheory]
+    [InlineData("AFTER")]
+    [InlineData("INSTEAD OF")]
+    public async Task RestoresInsertTrigger(string timing)
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SqlAsync($"CREATE TRIGGER [{db.Trigger}] ON [{db.Parent}] {timing} INSERT AS INSERT INTO [{db.Audit}] (Changed) SELECT COUNT(*) FROM inserted");
+        var result = await EmptyParentsAsync(db, 1);
+        AssertDone(result);
+        Assert.Equal("1", await NumbersAsync(db, db.Parent));
+        Assert.StartsWith(Carried, await MessageAsync(db, 1), StringComparison.Ordinal);
+        Assert.Equal(0, await db.NumberAsync($"SELECT is_disabled FROM sys.triggers WHERE name = '{db.Trigger}'"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}]"));
+    }
+
+    [SkippableFact]
+    public async Task CopiesQuotedColumns()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SqlAsync($"ALTER TABLE [{db.Parent}] ADD [odd]] name] nvarchar(50) NULL");
+        await db.SqlAsync($"UPDATE [{db.Parent}] SET [odd]] name] = N'kept value' WHERE Number = 1");
+        var result = await EmptyParentsAsync(db, 1);
+        AssertDone(result);
+        Assert.StartsWith(Carried, await MessageAsync(db, 1), StringComparison.Ordinal);
+        Assert.Equal("kept value", await db.ScalarAsync($"SELECT [odd]] name] FROM [{db.Parent}] WHERE Number = 1"));
+        Assert.Equal(1, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_step WHERE StepNumber = 1 AND Strategy = 'Carry'"));
+        Assert.True(await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_run_log WHERE Line LIKE '%preflight%Carry:%'") > 0);
+    }
 
     [SkippableTheory]
     [InlineData(0, Truncated)]

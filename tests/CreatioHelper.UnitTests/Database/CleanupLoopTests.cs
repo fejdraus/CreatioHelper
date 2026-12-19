@@ -54,7 +54,7 @@ public sealed class CleanupLoopTests
     [InlineData(false, 249, "PRIMARY KEY")]
     [InlineData(true, 0, "PRIMARY KEY NONCLUSTERED")]
     [InlineData(false, 249, "PRIMARY KEY NONCLUSTERED")]
-    public async Task ManyLoopsGoInBatchesAndUpdateTriggersAreHeldLikeInTheLinkSteps(bool held, int seen, string key)
+    public async Task HonorsUpdateTriggerSetting(bool held, int seen, string key)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         db.BatchSize = 100;

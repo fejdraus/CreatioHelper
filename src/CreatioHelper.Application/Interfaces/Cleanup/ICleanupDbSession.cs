@@ -1,7 +1,11 @@
+using CreatioHelper.Domain.Entities.Cleanup;
+
 namespace CreatioHelper.Application.Interfaces.Cleanup;
 
 public interface ICleanupDbSession : IAsyncDisposable
 {
+    CleanupEngineCapabilities Engine { get; }
+
     string Database { get; }
 
     string ConnectionString { get; }

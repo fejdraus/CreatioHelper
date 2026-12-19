@@ -277,9 +277,11 @@ public static class CrashLogger
 
     private static string? OwnFilePath(Assembly assembly)
     {
-        if (!string.IsNullOrEmpty(assembly.Location))
+        if (assembly == Assembly.GetEntryAssembly()
+            && Environment.ProcessPath is { } processPath
+            && !string.Equals(Path.GetFileNameWithoutExtension(processPath), "dotnet", StringComparison.OrdinalIgnoreCase))
         {
-            return assembly.Location;
+            return processPath;
         }
 
         var name = assembly.GetName().Name;

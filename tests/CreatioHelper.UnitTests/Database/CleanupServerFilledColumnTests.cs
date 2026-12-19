@@ -15,7 +15,7 @@ public sealed class CleanupServerFilledColumnTests
     [SkippableTheory]
     [InlineData("identity", "Filled int IDENTITY(5, 3) NOT NULL", "SELECT 1", true)]
     [InlineData("identity key", "Filled bigint IDENTITY(1, 1) NOT NULL UNIQUE", "SELECT 1", true)]
-    [InlineData("rowversion", "Filled rowversion NOT NULL", "SELECT 1", false)]
+    [InlineData("rowversion", "Filled rowversion NOT NULL", "SELECT 1", true)]
     [InlineData("computed", "Filled AS Number * 2", "SELECT 1", true)]
     [InlineData("computed and stored, with an index", "Filled AS Number * 2 PERSISTED", "CREATE INDEX [{1}] ON [{0}] (Filled)", true)]
     [InlineData("computed, with an index", "Filled AS CONCAT(Number, '-', Number)", "CREATE INDEX [{1}] ON [{0}] (Filled)", true)]
@@ -33,7 +33,8 @@ public sealed class CleanupServerFilledColumnTests
             var result = await EmptyAsync(db, [table], staying);
 
             AssertDone(result);
-            Assert.StartsWith(staying == 0 ? Truncated : Carried, await MessageAsync(db, 1), StringComparison.Ordinal);
+            bool needsDelete = staying > 0 && column.Contains("rowversion", StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(staying == 0 ? Truncated : needsDelete ? Batched : Carried, await MessageAsync(db, 1), StringComparison.Ordinal);
             Assert.Equal(staying, await db.NumberAsync($"SELECT COUNT(*) FROM [{table}]"));
             if (staying == 1)
             {
@@ -158,7 +159,10 @@ public sealed class CleanupServerFilledColumnTests
         Assert.Equal(before, atTheFirstBatch);
         Assert.StartsWith(Batched, await MessageAsync(db, 1), StringComparison.Ordinal);
         Assert.StartsWith(staying == 0 ? Truncated : Carried, await MessageAsync(db, 2), StringComparison.Ordinal);
-        Assert.Contains(result.Notes, note => note.StartsWith($"{table}: the rows are deleted in batches, because the server refused the faster way and nothing was changed by it: {(staying == 0 ? "Parameter 3 is incorrect" : "The INSERT statement conflicted with the CHECK constraint")}", StringComparison.Ordinal));
+        string prefix = $"{table}: the rows are deleted in batches, because the server refused the faster way and nothing was changed by it: ";
+        var refusal = Assert.Single(result.Notes, note => note.StartsWith(prefix, StringComparison.Ordinal));
+        Assert.True(refusal.Length > prefix.Length + 5, refusal);
+        Assert.True(await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_run_log WHERE Line LIKE '%refused by server:%'") > 0);
         Assert.Equal(staying, await db.NumberAsync($"SELECT COUNT(*) FROM [{table}]"));
         Assert.True(staying == 1 || await IdentityAsync(db, table) == "255", why);
     }

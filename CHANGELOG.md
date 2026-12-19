@@ -1,5 +1,16 @@
 # Changelog
 
+## Desktop v1.3.15 · CLI v1.2.13
+
+- The cleanup chooses how to empty each table by the table, the permissions and the
+  SQL Server version, and records the choice with its reasons in the journal.
+- A delete trigger that only repeats what the plan deletes is held while its table is
+  emptied, so such a table no longer has to go row by row. Aliases in trigger bodies
+  are resolved.
+- The cleanup requires SQL Server 2016 or later and refuses older or unknown versions
+  before it changes anything.
+- Desktop: a button reloads the IIS sites with their product, version and status.
+
 ## Desktop v1.3.14 · CLI v1.2.12
 
 - Update checks read a static release feed instead of the GitHub REST API, avoiding

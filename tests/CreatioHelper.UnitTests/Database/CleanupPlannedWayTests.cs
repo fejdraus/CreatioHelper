@@ -11,6 +11,29 @@ public sealed class CleanupPlannedWayTests
 {
     private static readonly string[] OldNames = ["truncate:", "reload", "batched delete", "one delete statement", "one statement", "would break the key", "parent set"];
 
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("INSERT INTO Audit(Id) SELECT Id FROM deleted;", false)]
+    [InlineData("THROW 51000, 'guard', 1;", false)]
+    public void ChecksTriggerReplacement(string extra, bool mayDisable)
+    {
+        var introspection = new SchemaIntrospectionResult("TestDb", "13.0", DateTimeOffset.UnixEpoch, "fingerprint",
+            CreatioProductInfo.Unknown, null,
+            [new("Contact", 100, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true),
+             new("SysImage", 100, 1, true, false, false, true, true, true, DateTime.UnixEpoch, true)],
+            [], [new("FK_Photo", "Contact", "PhotoId", "SysImage", "Id", "NO_ACTION", false, false, true, false)],
+            [new("TR_Photo", "Contact", false, false, false, true, false,
+                $"DELETE FROM SysImage WHERE Id IN (SELECT deleted.PhotoId FROM deleted); {extra}")],
+            [new("Contact", "PhotoId", true, "SysImage", GuidColumnResolution.ForeignKey)], [], [],
+            new(0, 0, 0, 0), new(0, 0, 0, 0), [], CleanupEngineCapabilities.ForMsSql("13.0", "Enterprise"));
+        var profile = new CleanupProfile("test", ["Contact"], new Dictionary<string, IReadOnlyList<string>>(),
+            new Dictionary<string, IReadOnlyList<string>>(), new Dictionary<string, CleanupTableOverride>(), false, false, false, 0);
+        var plan = new CleanupPlanner().BuildPlan(introspection,
+            [new("Contact", CleanupTableClass.Business, "test", "root"), new("SysImage", CleanupTableClass.Platform, "test", "images")], profile, null);
+        Assert.Contains(plan.Steps, step => step.Action == CleanupAction.ReverseGarbageCollect && step.Trigger == "TR_Photo");
+        Assert.Equal(mayDisable, Assert.Single(plan.TriggerDecisions, trigger => trigger.Trigger == "TR_Photo").MayBeDisabled);
+    }
+
     [Fact]
     public void ThePlanSaysTheWayIsChosenAtRunTimeAndNamesNoOldMethod()
     {

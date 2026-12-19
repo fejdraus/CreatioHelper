@@ -1,0 +1,13 @@
+<linker>
+  <assembly fullname="System.Private.CoreLib">
+    <type fullname="Internal.Runtime.InteropServices.ComActivator">
+      <method name="GetClassFactoryForTypeInternal">
+        <attribute fullname="System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessageAttribute">
+          <argument>Trimming</argument>
+          <argument>IL2026</argument>
+          <property name="Justification">These executables do not expose managed COM servers. Native SqlClient SNI requires built-in COM object marshalling during TLS negotiation, but never uses the managed COM class-factory activation entry point. The published MSSQL product probe exercises this connection path.</property>
+        </attribute>
+      </method>
+    </type>
+  </assembly>
+</linker>

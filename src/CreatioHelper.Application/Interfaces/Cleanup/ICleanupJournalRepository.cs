@@ -28,6 +28,8 @@ public interface ICleanupJournalRepository
 
     Task MarkStepsAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, Guid runId, IReadOnlyCollection<int> stepNumbers, string status, long planned, long affected, string? message, CancellationToken cancellationToken = default);
 
+    Task SaveToolAsync(ICleanupDbSession session, Guid runId, IReadOnlyCollection<int> stepNumbers, CleanupToolChoice choice, bool preliminary, CancellationToken cancellationToken = default);
+
     Task SetPhaseAsync(ICleanupDbSession session, Guid runId, string phase, CancellationToken cancellationToken = default);
 
     Task SaveBeforeAsync(ICleanupDbSession session, Guid runId, CleanupSnapshot before, CancellationToken cancellationToken = default);

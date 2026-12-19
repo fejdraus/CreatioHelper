@@ -37,7 +37,13 @@ public sealed class CleanupStaySearchTests
 
         await db.SqlAsync("SET STATISTICS IO OFF;");
         Assert.True(result.Tables[wide].StayingRows is >= 9 and <= 11, $"{result.Tables[wide].StayingRows} row(s) stay");
-        long pages = read.Where(line => line.Contains($"'{wide}'", StringComparison.Ordinal)).Sum(line => long.Parse(Regex.Match(line, "logical reads (\\d+)").Groups[1].Value));
+        long pages = read.Where(line => line.Contains($"'{wide}'", StringComparison.Ordinal) || line.Contains($"\"{wide}\"", StringComparison.Ordinal))
+            .Sum(line =>
+            {
+                var count = Regex.Match(line, @"(?:logical reads\s+|логических операций чтения:\s*)(\d+)");
+                Assert.True(count.Success, line);
+                return long.Parse(count.Groups[1].Value);
+            });
         Assert.True(pages is > 0 and < WideRows / 10, $"{pages} page(s) of the child table were read, one row a page, and it holds {WideRows} row(s)");
     }
 

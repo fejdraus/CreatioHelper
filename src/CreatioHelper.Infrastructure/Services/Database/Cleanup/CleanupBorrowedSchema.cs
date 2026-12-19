@@ -111,6 +111,10 @@ public sealed class CleanupBorrowedSchema
 
     public async Task DropKeyAsync(ICleanupDbSession session, Guid runId, CleanupIncomingKey key, CancellationToken cancellationToken)
     {
+        if (!key.MayDrop)
+        {
+            throw new InvalidOperationException($"{key.Name}: ALTER permission on {key.ChildTable} is required to drop and restore this foreign key");
+        }
         await _journal.RecordSchemaChangeAsync(session, runId, key.ChildTable + "." + key.Name, CleanupSchemaChangeKind.KeyDropped, key.RestoreScript, cancellationToken);
         await _schema.RunSchemaScriptAsync(session, key.DropScript, cancellationToken);
     }

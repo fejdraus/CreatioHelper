@@ -2,7 +2,7 @@
 
 Strip a copy of a production Creatio database down to the rows you still need — for a demo stand, a developer machine, or a support reproduction that has to carry real data without carrying all of it.
 
-The cleanup is available in the Desktop application (**Cleanup** tab) and in the CLI (three `cleanup-*` commands). It is written for **MS SQL Server only**.
+The cleanup is available in the Desktop application (**Cleanup** tab) and in the CLI (three `cleanup-*` commands). Its current executor supports **MS SQL Server 2016 (13.x) and later**. Other engines and unknown/older versions are refused before execution. The [tool catalog and selection rules](DATABASE_CLEANUP_TOOLS.md) describe the supported methods and their restrictions.
 
 > **It deletes rows for good. There is no undo.** Work on a restored copy, or on a database you have a backup you can return to. Nothing in this tool restores what it deleted.
 
@@ -304,15 +304,17 @@ The cleanup stores its own state in tables prefixed `_ch_`:
 
 The `_ch_stay_*` tables go when a run finishes and every check passes. They stay after a dry run and after a failed run so they can be looked at, and the next run replaces them.
 
-A run decides everything before the first delete. Then it empties the tables one by one, children before parents: in one operation when nothing stays, by carrying the rows that stay out and back when up to half of them stay, and in batches otherwise or when a delete trigger has to see the rows. Foreign keys that stand in the way are dropped and put back when the last table is done. If rows that stay still point at rows that go, those are deleted first with the keys on, so a key that cascades, empties the link or refuses the delete still does so.
+A run decides which rows go before the first delete and records a provisional tool choice. Before each table, it checks the current counts and restrictions again. It empties the tables one by one, children before parents: in one operation when nothing stays, by carrying the rows that stay out and back when up to half of them stay, and in batches otherwise or when a delete trigger has to see the rows. Foreign keys that stand in the way are dropped and put back when the last table is done. If rows that stay still point at rows that go, those are deleted first with the keys on, so a key that cascades, empties the link or refuses the delete still does so.
 
-Rows that are put back keep their values, the numbers of an identity column included, and the next number is the one that would have come after an ordinary delete. A `rowversion` column gets a new value.
+Rows that are put back keep their values, the numbers of an identity column included, and the next number is the one that would have come after an ordinary delete. Tables with `rowversion` or generated values that cannot be restored exactly use DELETE when survivors must be preserved.
 
 A table whose rows point at each other through a mandatory or protected column is emptied from the last row of each chain up when a row that stays hangs on one that goes: the rows above it stay too. Rows that go and point at themselves or at each other are freed by changing that column, or deleted in one statement where a trigger protects it.
 
 If rows that should have gone are left in some table, because a trigger keeps them or the server refuses the delete, the run goes through all the other tables, ends as failed, and the report lists those tables with the number of rows left.
 
-Batches go through a table that is clustered by `Id` in that order: each one starts where the one before it ended, so the last batch takes about as long as the first. Any other table is searched from its start for every batch, so later batches take longer. If a trigger that replaces the delete keeps some of the rows, such a table goes on in the order of `Id` along another index, so the rows behind the kept ones are still reached. The run report says so.
+Batches prefer an enabled unfiltered clustered index whose first key is `Id`. Each batch advances from the previous range; otherwise DELETE TOP starts from the beginning. A nonclustered Id index is a fallback only after a trigger refuses to delete rows. A single batch avoids the extra range-discovery query. Required DELETE triggers remain enabled. INSERT triggers are suspended transactionally while survivors are restored; the UPDATE trigger setting applies during reference changes, except for INSTEAD OF and validation triggers containing RAISERROR or THROW.
+
+The ordered tool catalog checks every restriction and selects the first eligible method: TRUNCATE, survivor copy with TRUNCATE, DELETE by Id ranges, then DELETE TOP. After survivor preparation the journal contains a provisional choice for each table, using the plan's total-row estimate. Before execution it is rechecked with exact counts and live metadata. Strategy and rejection reasons are stored immediately in `_ch_cleanup_step` and `_ch_cleanup_run_log`; batch progress preserves the message. A server refusal is logged before falling back. Unsupported SQL syntax/functions stop the step instead of silently starting a slow delete.
 
 The `_ch_cleanup_*` tables are left behind on purpose: they record what was done and they stop a second run from starting on top of a half-finished one. Two ways to get rid of them: `--remove-journal` on a CLI run, or **Manage ▾ → Remove the cleanup tables…** in the Desktop.
 

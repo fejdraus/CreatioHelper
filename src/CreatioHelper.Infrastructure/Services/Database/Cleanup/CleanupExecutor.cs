@@ -137,6 +137,12 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 status, 0, 0, 0, 0, stepResults, invariants, [.. notes, reason]);
         }
 
+        var executionEngine = session.Engine ?? CleanupEngineCapabilities.Unknown;
+        if (CleanupToolCatalog.WhyUnsupported(executionEngine) is { } unsupportedEngine)
+        {
+            return Refuse(CleanupRunStatus.UnsupportedEngine, unsupportedEngine);
+        }
+
         await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, notes.Add, cancellationToken);
         if (!ownership.Held)
         {
@@ -287,6 +293,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             await _journal.ReadLostRowsAsync(session, runId, cancellationToken),
             notes);
         bool finished = true;
+        await PlanToolsAsync(run, present, alreadyDone, cancellationToken);
         if (dryRun)
         {
             await CountStepsAsync(run, present, alreadyDone, stepResults, cancellationToken);
@@ -380,7 +387,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
 
     private async Task<SchemaIntrospectionResult> AsItWasFoundAsync(ICleanupDbSession session, Guid runId, SchemaIntrospectionResult introspection, CancellationToken cancellationToken)
     {
-        var suspended = (await _journal.ReadPendingSchemaChangesAsync(session, runId, cancellationToken))
+        var changes = await _journal.ReadPendingSchemaChangesAsync(session, runId, cancellationToken);
+        var suspended = changes
             .Where(change => change.ChangeKind == CleanupSchemaChangeKind.CascadeSuspended)
             .Select(change => change.ObjectName)
             .ToHashSet(Names);
@@ -388,7 +396,9 @@ public sealed class CleanupExecutor : ICleanupExecutor
         {
             ForeignKeys = introspection.ForeignKeys
                 .Select(key => suspended.Contains(key.ParentTable + "." + key.Name) ? key with { IsDisabled = false } : key)
-                .ToList()
+                .ToList(),
+            Triggers = introspection.Triggers.Select(trigger => changes.Any(change => change.ChangeKind == CleanupSchemaChangeKind.TriggerHeld
+                && Names.Equals(change.ObjectName, trigger.Table + "." + trigger.Name)) ? trigger with { IsDisabled = false } : trigger).ToList()
         };
     }
 
@@ -511,6 +521,31 @@ public sealed class CleanupExecutor : ICleanupExecutor
 
         results.Add(ResultOf(step, 0, 0, "skipped", "nothing to do"));
         await _journal.MarkStepAsync(run.Session, null, run.RunId, step.Order, "skipped", 0, 0, "nothing to do", cancellationToken);
+    }
+
+    private async Task PlanToolsAsync(CleanupRunContext run, HashSet<string> present, HashSet<int> done, CancellationToken cancellationToken)
+    {
+        await _journal.SetPhaseAsync(run.Session, run.RunId, "selecting cleanup tools before execution", cancellationToken);
+        var lines = new List<string>();
+        foreach (var group in run.Plan.Steps.Where(step => !done.Contains(step.Order) && present.Contains(step.Table)
+                     && CleanupSurvivors.DecidesWhatGoes(step.Action)).GroupBy(step => step.Table, Names))
+        {
+            var stay = run.StayOf(group.Key);
+            if (stay.Kind == CleanupStayKind.EverythingStays)
+            {
+                continue;
+            }
+            var traits = await _schema.ReadTableTraitsAsync(run.Session, group.Key, run.DeleteTriggersOf(group.Key), cancellationToken);
+            var keys = await _schema.ReadKeysPointingAtAsync(run.Session, group.Key, cancellationToken);
+            traits = traits with { KeepIncomingKeys = keys.Any(key => !key.IsSelfReference && !key.MayDrop) };
+            long surviving = stay.Kind == CleanupStayKind.NothingStays ? 0 : stay.StayingRows ?? 0;
+            long standing = Math.Max(group.First().TableRows, surviving);
+            var choice = CleanupToolCatalog.Choose(run.Engine, new(standing, standing - surviving), stay, traits);
+            await _journal.SaveToolAsync(run.Session, run.RunId, group.Select(step => step.Order).ToList(), choice, true, cancellationToken);
+            lines.Add($"preflight {group.Key}: {surviving:N0} row(s) stay; total estimate {standing:N0}; {choice.Describe()}");
+        }
+        await _journal.AppendRunLogAsync(run.Session, run.RunId, lines, cancellationToken);
+        await _journal.SetPhaseAsync(run.Session, run.RunId, string.Empty, cancellationToken);
     }
 
     private async Task EmptyTableAsync(CleanupRunContext run, CleanupTableEmptier emptier, CleanupPlanStep step, HashSet<string> present, HashSet<int> done, List<CleanupStepResult> results, CancellationToken cancellationToken)

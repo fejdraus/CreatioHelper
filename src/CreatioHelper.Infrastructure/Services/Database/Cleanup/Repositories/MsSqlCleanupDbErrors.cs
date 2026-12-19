@@ -5,7 +5,7 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 
 public sealed class MsSqlCleanupDbErrors : ICleanupDbErrors
 {
-    private const string ReferenceMarker = "REFERENCE constraint \"";
+    private const string ReferenceMarker = "REFERENCE";
 
     public CleanupDbFailure Classify(Exception error)
     {
@@ -24,7 +24,12 @@ public sealed class MsSqlCleanupDbErrors : ICleanupDbErrors
             return CleanupDbFailure.SetOptionsConflict;
         }
 
-        if (sql.Number == 547 && sql.Message.Contains("REFERENCE constraint", StringComparison.OrdinalIgnoreCase))
+        if (sql.Number is 102 or 195 or 207 or 208)
+        {
+            return CleanupDbFailure.UnsupportedSql;
+        }
+
+        if (sql.Number == 547 && sql.Message.Contains(ReferenceMarker, StringComparison.OrdinalIgnoreCase))
         {
             return CleanupDbFailure.ReferenceConflict;
         }
@@ -55,7 +60,12 @@ public sealed class MsSqlCleanupDbErrors : ICleanupDbErrors
             return null;
         }
 
-        start += ReferenceMarker.Length;
+        start = error.Message.IndexOf('"', start + ReferenceMarker.Length);
+        if (start < 0)
+        {
+            return null;
+        }
+        start++;
         int end = error.Message.IndexOf('"', start);
         return end > start ? error.Message[start..end] : null;
     }

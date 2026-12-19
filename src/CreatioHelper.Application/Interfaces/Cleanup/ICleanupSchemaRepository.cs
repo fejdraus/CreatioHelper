@@ -53,11 +53,11 @@ public interface ICleanupSchemaRepository
 
     Task<double?> ReadRollbackProgressAsync(ICleanupDbSession session, int databaseSessionId, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<string>> ReadEnabledTriggersAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<string>> SuspendInsertTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default);
 
-    Task<IReadOnlyList<string>> ReadEnabledTriggersAsync(ICleanupDbSession session, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
+    Task<IReadOnlyList<string>> SuspendUpdateTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken = default);
 
     Task SuspendTriggersAsync(ICleanupDbSession session, ICleanupDbTransaction? transaction, string table, IReadOnlyCollection<string> triggers, CancellationToken cancellationToken = default);
 

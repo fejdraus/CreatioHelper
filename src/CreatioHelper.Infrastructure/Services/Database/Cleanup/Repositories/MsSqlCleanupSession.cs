@@ -1,4 +1,5 @@
 using CreatioHelper.Application.Interfaces.Cleanup;
+using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Infrastructure.Services.Database;
 using Microsoft.Data.SqlClient;
 
@@ -22,6 +23,9 @@ public sealed class MsSqlCleanupSession : ICleanupDbSession
     public string ConnectionString { get; }
 
     public string Database => Connection.Database;
+
+    public CleanupEngineCapabilities Engine =>
+        CleanupEngineCapabilities.ForMsSql(Connection.ServerVersion, "read from the execution connection");
 
     public static MsSqlCleanupSession Wrap(SqlConnection connection, string connectionString)
     {

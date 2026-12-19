@@ -516,7 +516,7 @@ public sealed class CleanupSurvivorsOnlyTests
     }
 
     [SkippableFact]
-    public async Task PuttingAKeptRowBackFiresNoInsertTriggerAndLeavesItEnabled()
+    public async Task CopyDoesNotRepeatInsertEffects()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedParentsAsync(5000);
@@ -534,6 +534,7 @@ public sealed class CleanupSurvivorsOnlyTests
         Assert.Equal("done", result.Status);
         Assert.Equal("1", await NumbersAsync(db, db.Parent));
         Assert.NotEqual(keyBefore, await KeyObjectIdAsync(db, await db.ForeignKeyNameAsync()));
+        Assert.Contains(result.Steps, step => step.Table == db.Parent && step.Strategy == "Carry");
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}]"));
         Assert.Equal(0, await db.NumberAsync($"SELECT is_disabled FROM sys.triggers WHERE name = '{db.Trigger}'"));
     }

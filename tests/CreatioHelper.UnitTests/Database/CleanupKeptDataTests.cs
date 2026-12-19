@@ -29,7 +29,7 @@ public sealed class CleanupKeptDataTests
 
         var result = await MatrixDatabase.Executor().ExecuteAsync(db.ConnectionString, introspection, plan, profile, false, false, false, CancellationToken.None);
 
-        Assert.Equal("done", result.Status);
+        Assert.True(result.Status == "done", string.Join("; ", result.Steps.Where(step => step.Status == "failed").Select(step => $"{step.Table}: {step.Message}").Concat(result.Notes)));
         var step = plan.Steps.Single(step => step.Table == "SysAdminUnit" && step.Column == "ContactId" && step.Action is CleanupAction.DeleteOrphans or CleanupAction.ClearOrphanReference);
         Assert.Equal((action, "SysAdminUnitTypeValue", "4"), (step.Action, step.FilterColumn, step.FilterValue));
         Assert.Equal(left, (await db.TextsAsync("SELECT ISNULL(STRING_AGG(CONCAT(Number, IIF(ContactId IS NULL, '>-', '')), ',') WITHIN GROUP (ORDER BY Number), '') FROM [SysAdminUnit] WHERE Number IN (5, 50)")).Single());

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Avalonia.Threading;
 using CreatioHelper.Application.Interfaces;
 using CreatioHelper.Shared.Utils;
@@ -81,8 +82,7 @@ public class IisService
         {
             try
             {
-                var sites = await _reader.ReadSitesAsync().ConfigureAwait(false);
-                var results = CollectCreatioSites(sites);
+                var results = await ReadCreatioSitesAsync().ConfigureAwait(false);
 
                 Dispatcher.UIThread.Post(() =>
                 {
@@ -106,6 +106,20 @@ public class IisService
                     onCompletion(false);
                 });
             }
+        });
+    }
+
+    public Task<List<IisSiteInfo>> ReadCreatioSitesAsync()
+    {
+        return Task.Run(async () =>
+        {
+            if (!IsIisAvailable())
+            {
+                throw new InvalidOperationException("IIS is not available.");
+            }
+
+            var sites = await _reader.ReadSitesAsync().ConfigureAwait(false);
+            return CollectCreatioSites(sites);
         });
     }
 

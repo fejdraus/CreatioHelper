@@ -382,7 +382,7 @@ SET Status = @status,
     AffectedRows = @affected,
     StartedOn = ISNULL(StartedOn, SYSDATETIME()),
     FinishedOn = CASE WHEN @status IN ('done', 'failed', 'skipped', 'cancelled') THEN SYSDATETIME() ELSE NULL END,
-    Message = @message
+    Message = COALESCE(@message, Message)
 WHERE RunId = @run AND StepNumber IN ({string.Join(", ", stepNumbers)})";
         await using var command = new SqlCommand(sql, connection, sqlTransaction) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@status", status);
@@ -390,6 +390,22 @@ WHERE RunId = @run AND StepNumber IN ({string.Join(", ", stepNumbers)})";
         command.Parameters.AddWithValue("@affected", affected);
         command.Parameters.AddWithValue("@message", message ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("@run", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task SaveToolAsync(ICleanupDbSession session, Guid runId, IReadOnlyCollection<int> stepNumbers, CleanupToolChoice choice, bool preliminary, CancellationToken cancellationToken = default)
+    {
+        if (stepNumbers.Count == 0)
+        {
+            return;
+        }
+        string sql = $@"UPDATE _ch_cleanup_step SET Strategy = @strategy, Message = @message
+WHERE RunId = @run AND StepNumber IN ({string.Join(", ", stepNumbers)})
+  AND Status NOT IN ('done', 'skipped', 'failed', 'cancelled')";
+        await using var command = new SqlCommand(sql, MsSqlCleanupSession.ConnectionOf(session)) { CommandTimeout = 0 };
+        command.Parameters.AddWithValue("@run", runId);
+        command.Parameters.AddWithValue("@strategy", choice.Strategy.ToString());
+        command.Parameters.AddWithValue("@message", (preliminary ? "preflight estimate; rechecked before execution: " : "selected before execution: ") + choice.Describe());
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

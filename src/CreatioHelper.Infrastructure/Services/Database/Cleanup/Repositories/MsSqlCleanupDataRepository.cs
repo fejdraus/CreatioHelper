@@ -368,11 +368,22 @@ END CATCH";
     private static async Task<string> ReadWritableColumnsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, string table, CancellationToken cancellationToken)
     {
         await using var command = CommandFor(session, transaction, @"
-SELECT STRING_AGG(CONVERT(nvarchar(max), QUOTENAME(c.name)), ', ') WITHIN GROUP (ORDER BY c.column_id)
+SELECT c.name
 FROM sys.columns c
-WHERE c.object_id = OBJECT_ID(@table) AND c.is_computed = 0 AND c.is_column_set = 0 AND c.system_type_id <> 189");
+WHERE c.object_id = OBJECT_ID(@table) AND c.is_computed = 0 AND c.is_column_set = 0 AND c.system_type_id <> 189
+ORDER BY c.column_id");
         command.Parameters.AddWithValue("@table", Quote(table));
-        return (string)(await command.ExecuteScalarAsync(cancellationToken))!;
+        var columns = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            columns.Add(Quote(reader.GetString(0)));
+        }
+        if (columns.Count == 0)
+        {
+            throw new InvalidOperationException($"{table}: no writable columns were found");
+        }
+        return string.Join(", ", columns);
     }
 
     public async Task<bool> StayingRowPointsAtGoingRowAsync(ICleanupDbSession session, CleanupTableStay rows, CleanupIncomingKey key, CleanupTableStay parent, CancellationToken cancellationToken = default)

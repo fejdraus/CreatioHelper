@@ -82,12 +82,15 @@ public sealed class CleanupCarryingOnTests
         await db.SqlAsync($"""
             CREATE TRIGGER [{db.Trigger}] ON [{db.Child}] AFTER DELETE AS
             BEGIN
-                THROW 51000, 'Content trigger must be held', 1;
+                DELETE FROM [{db.Parent}] WHERE Id IN (SELECT ParentId FROM deleted);
             END
             """);
         var collect = db.Step(2, db.Parent, CleanupAction.ReverseGarbageCollect) with { Column = "ParentId", ParentTable = db.Child, Trigger = db.Trigger };
-        var plan = await db.PlanAsync(db.Step(1, db.Child), collect);
-        var breaking = db.Executor(schema: CleanupBreakingCall<ICleanupSchemaRepository>.Over(db.Schema, nameof(ICleanupSchemaRepository.ReadTableTraitsAsync), 1));
+        var plan = await db.PlanAsync(db.Step(1, db.Child), collect) with
+        {
+            TriggerDecisions = [new(db.Trigger, db.Child, true, false, true, "explicit test permission", collect.Table)]
+        };
+        var breaking = db.Executor(data: CleanupBreakingCall<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), nameof(ICleanupDataRepository.TruncateTableAsync), 1));
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await db.ExecuteAsync(plan, executor: breaking));
         Assert.Equal(1, await db.NumberAsync($"SELECT is_disabled FROM sys.triggers WHERE name = '{db.Trigger}'"));
 
