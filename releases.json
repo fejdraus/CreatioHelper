@@ -288,6 +288,29 @@
     ]
   },
   {
+    "tag_name": "cli-v1.2.14",
+    "prerelease": false,
+    "html_url": "https://github.com/fejdraus/CreatioHelper/releases/tag/cli-v1.2.14",
+    "assets": [
+      {
+        "name": "creatio-helper-cli-AOT-Edition-linux-x64-1.2.14.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/cli-v1.2.14/creatio-helper-cli-AOT-Edition-linux-x64-1.2.14.zip"
+      },
+      {
+        "name": "creatio-helper-cli-AOT-Edition-win-x64-1.2.14.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/cli-v1.2.14/creatio-helper-cli-AOT-Edition-win-x64-1.2.14.zip"
+      },
+      {
+        "name": "creatio-helper-cli-linux-x64-1.2.14.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/cli-v1.2.14/creatio-helper-cli-linux-x64-1.2.14.zip"
+      },
+      {
+        "name": "creatio-helper-cli-win-x64-1.2.14.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/cli-v1.2.14/creatio-helper-cli-win-x64-1.2.14.zip"
+      }
+    ]
+  },
+  {
     "tag_name": "cli-v1.2.14-beta.18",
     "prerelease": true,
     "html_url": "https://github.com/fejdraus/CreatioHelper/releases/tag/cli-v1.2.14-beta.18",
