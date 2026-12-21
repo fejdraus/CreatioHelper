@@ -1204,6 +1204,29 @@
     ]
   },
   {
+    "tag_name": "desktop-v1.3.15-beta.13",
+    "prerelease": true,
+    "html_url": "https://github.com/fejdraus/CreatioHelper/releases/tag/desktop-v1.3.15-beta.13",
+    "assets": [
+      {
+        "name": "CreatioHelper-AOT-Edition-Desktop-linux-x64-1.3.15-beta.13.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/desktop-v1.3.15-beta.13/CreatioHelper-AOT-Edition-Desktop-linux-x64-1.3.15-beta.13.zip"
+      },
+      {
+        "name": "CreatioHelper-AOT-Edition-Desktop-win-x64-1.3.15-beta.13.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/desktop-v1.3.15-beta.13/CreatioHelper-AOT-Edition-Desktop-win-x64-1.3.15-beta.13.zip"
+      },
+      {
+        "name": "CreatioHelper-Desktop-linux-x64-1.3.15-beta.13.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/desktop-v1.3.15-beta.13/CreatioHelper-Desktop-linux-x64-1.3.15-beta.13.zip"
+      },
+      {
+        "name": "CreatioHelper-Desktop-win-x64-1.3.15-beta.13.zip",
+        "browser_download_url": "https://github.com/fejdraus/CreatioHelper/releases/download/desktop-v1.3.15-beta.13/CreatioHelper-Desktop-win-x64-1.3.15-beta.13.zip"
+      }
+    ]
+  },
+  {
     "tag_name": "desktop-v1.3.2",
     "prerelease": false,
     "html_url": "https://github.com/fejdraus/CreatioHelper/releases/tag/desktop-v1.3.2",
