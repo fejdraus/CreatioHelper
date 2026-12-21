@@ -16,7 +16,12 @@ public interface ICleanupExecutor
         bool dryRun,
         bool removeJournal,
         bool resume,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        Action<string>? report = null);
+
+    Task<CleanupMaintenanceResult> MaintainAsync(string connectionString, CleanupAfterRun afterRun, CleanupBrokerChoice broker, Action<string> report, CancellationToken cancellationToken, Action<double>? percent = null);
+
+    Task<CleanupBrokerState> ReadBrokerStateAsync(string connectionString, CancellationToken cancellationToken);
 
     Task<string> CancelOpenRunAsync(string connectionString, CancellationToken cancellationToken);
 

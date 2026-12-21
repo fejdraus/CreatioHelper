@@ -71,6 +71,7 @@ public static class ServiceCollectionExtensions
         services.AddTransient<ICleanupWorkingSetRepository, MsSqlCleanupWorkingSetRepository>();
         services.AddTransient<ICleanupDbErrors, MsSqlCleanupDbErrors>();
         services.AddTransient<ICleanupDataRepository, MsSqlCleanupDataRepository>();
+        services.AddTransient<ICleanupMaintenanceRepository, MsSqlCleanupMaintenanceRepository>();
         services.AddSingleton<ICleanupSessionFactory, MsSqlCleanupSessionFactory>();
         services.AddTransient<ICleanupExecutor, CleanupExecutor>();
         services.AddTransient<ICleanupKeepResolver, MsSqlCleanupKeepResolver>();

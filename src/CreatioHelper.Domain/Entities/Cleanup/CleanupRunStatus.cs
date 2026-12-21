@@ -27,4 +27,6 @@ public static class CleanupRunStatus
     public const string UnsupportedEngine = "unsupported-engine";
 
     public const string KeepConflict = "keep-conflict";
+
+    public const string LogNotSimple = "log-not-simple";
 }

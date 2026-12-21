@@ -569,12 +569,12 @@ internal sealed class MatrixDatabase : IAsyncDisposable
         return (introspection, new CleanupPlanner().BuildPlan(introspection, new CleanupClassifier().Classify(introspection), profile, null));
     }
 
-    public static ICleanupExecutor Executor(ICleanupWorkingSetRepository? sets = null, ICleanupJournalRepository? journal = null, ICleanupSchemaRepository? schema = null)
+    public static ICleanupExecutor Executor(ICleanupWorkingSetRepository? sets = null, ICleanupJournalRepository? journal = null, ICleanupSchemaRepository? schema = null, ICleanupMaintenanceRepository? maintenance = null)
     {
         var settings = new Mock<IAppSettingsManager>();
         settings.Setup(manager => manager.Load()).Returns(new AppSettings { OrphanProbeLanes = 1, CleanupBatchSize = 100, SuspendUpdateTriggersOnRepoint = true });
         return new CleanupExecutor(settings.Object, journal ?? new MsSqlCleanupJournalRepository(), schema ?? new MsSqlCleanupSchemaRepository(), new MsSqlCleanupSessionFactory(),
-            sets ?? new MsSqlCleanupWorkingSetRepository(), new MsSqlCleanupDataRepository(), new MsSqlCleanupDbErrors());
+            sets ?? new MsSqlCleanupWorkingSetRepository(), new MsSqlCleanupDataRepository(), new MsSqlCleanupDbErrors(), maintenance ?? new MsSqlCleanupMaintenanceRepository());
     }
 
     public async ValueTask DisposeAsync()

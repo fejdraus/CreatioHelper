@@ -111,24 +111,6 @@ public sealed class CleanupCharacterizationTests
     }
 
     [SkippableFact]
-    public async Task ARunWithTheOrphanCountOffReportsItAsNotCheckedAndDeletesTheSameRows()
-    {
-        await using var db = await CleanupIntegrationDatabase.CreateAsync();
-        await db.SeedChildrenAsync(7);
-        var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
-
-        var result = await db.ExecuteAsync(plan, db.Profile() with { CountOrphansAroundTheRun = false });
-
-        Assert.Equal("done", result.Status);
-        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
-        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
-        var orphanCheck = result.Invariants.Single(i => i.Name.StartsWith("I3", StringComparison.Ordinal));
-        Assert.Contains("not checked", orphanCheck.Expectation, StringComparison.Ordinal);
-        Assert.Equal("not counted", orphanCheck.Observed);
-        Assert.Contains(result.Notes, note => note.Contains("does not count the rows left pointing at nothing", StringComparison.Ordinal));
-    }
-
-    [SkippableFact]
     public async Task ATableNothingPointsAtIsEmptiedInOneOperationInsteadOfBatches()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();

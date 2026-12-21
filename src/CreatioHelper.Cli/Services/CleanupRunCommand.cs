@@ -41,6 +41,8 @@ public static class CleanupRunCommand
         bool keepLogs,
         bool keepState,
         bool keepOrphans,
+        string? afterRunText,
+        string? brokerText,
         CancellationToken cancellationToken)
     {
         string? resolved = connectionString;
@@ -83,6 +85,13 @@ public static class CleanupRunCommand
         }
 
         output.WriteLine($"Decisions read from the database: {stored.Tables.Count} table(s), {stored.KeptRecords.Count} record(s) kept, {stored.ReleasedRecords.Count} released, {stored.Roots.Count} root(s)");
+
+        if (CleanupMaintenanceArgs.Resolve(afterRunText, brokerText, stored.Options, output) is not { } choices)
+        {
+            return 2;
+        }
+
+        var (afterRun, broker) = choices;
 
         var introspection = await introspector.IntrospectAsync(resolved, null, cancellationToken);
         var classes = classifier.Classify(introspection);
@@ -160,7 +169,8 @@ public static class CleanupRunCommand
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             (stored.LogTables ?? new List<string>()).ToList(),
             null,
-            stored.Options is null || !stored.Options.TryGetValue("CountOrphansAroundTheRun", out var counting) || counting != "0");
+            afterRun,
+            broker);
         var plan = planner.BuildPlan(introspection, classes, profile, null);
 
         if (!string.IsNullOrWhiteSpace(tablesOut))
@@ -184,20 +194,12 @@ public static class CleanupRunCommand
             output.WriteLine($"  warning: {warning}");
         }
 
-        if (execute)
-        {
-            string? logRisk = await executor.DescribeTransactionLogRiskAsync(resolved, cancellationToken);
-            if (logRisk is not null)
-            {
-                output.WriteLine($"[WARN] {logRisk}.");
-            }
-        }
-
         output.WriteLine(execute
             ? $"Executing the plan on {introspection.Database}: {plan.Steps.Count} steps, roots {string.Join(", ", plan.AcceptedRoots)}"
             : $"Dry run on {introspection.Database}: {plan.Steps.Count} steps, roots {string.Join(", ", plan.AcceptedRoots)}");
 
-        var result = await executor.ExecuteAsync(resolved, introspection, plan, profile, !execute, removeJournal, resume, cancellationToken);
+        var result = await executor.ExecuteAsync(resolved, introspection, plan, profile, !execute, removeJournal, resume, cancellationToken,
+            line => output.WriteLine($"  {DateTime.Now:HH:mm:ss} {line}"));
         WriteResult(result, output);
 
         if (!string.IsNullOrWhiteSpace(outputPath))
@@ -280,7 +282,7 @@ public static class CleanupRunCommand
             .Sum(g => g.Max(s => s.AffectedRows));
     }
 
-    private static string? ReadDbConnectionString(string configPath)
+    internal static string? ReadDbConnectionString(string configPath)
     {
         var document = new XmlDocument();
         document.Load(configPath);

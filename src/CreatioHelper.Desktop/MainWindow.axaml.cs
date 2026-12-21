@@ -524,6 +524,30 @@ namespace CreatioHelper
             }
         }
 
+        private async void CleanupOptions_Click(object? sender, RoutedEventArgs e)
+        {
+            if (_viewModel is null)
+            {
+                return;
+            }
+
+            var cleanup = _viewModel.CleanupVm;
+            var options = new CleanupOptionsViewModel(cleanup.EmptyLogTables, cleanup.EmptyProcessState, cleanup.CollectOrphans, cleanup.AfterRun, cleanup.Broker, cleanup.IsIdle);
+            var window = new CleanupOptionsWindow(options);
+            _ = options.LoadBrokerStateAsync(cleanup.ReadBrokerStateAsync);
+            var choice = await window.ShowDialog<CleanupOptionsChoice?>(this);
+            if (choice is null)
+            {
+                return;
+            }
+
+            cleanup.ApplyOptions(choice);
+            if (choice.RunStepsNow)
+            {
+                await cleanup.RunAfterCleanupStepsNowCommand.ExecuteAsync(null);
+            }
+        }
+
         private async void PickKeepRecords_Click(object? sender, RoutedEventArgs e)
         {
             if (_viewModel is null)

@@ -86,7 +86,7 @@ public class CleanupGeneralConditionTests
     private Task<int> RunAsync(string keepNewest, bool execute)
     {
         return CleanupRunCommand.RunAsync(_introspector.Object, Mock.Of<ICleanupClassifier>(), Mock.Of<ICleanupPlanner>(), Mock.Of<ICleanupKeepResolver>(), Mock.Of<ICleanupKeepStore>(),
-            Mock.Of<ICleanupOverrideStore>(), _executor.Object, Decisions(keepNewest), Output(), null, "connection", null, null, null, null, null, null, execute, false, false, false, false, false, false, CancellationToken.None);
+            Mock.Of<ICleanupOverrideStore>(), _executor.Object, Decisions(keepNewest), Output(), null, "connection", null, null, null, null, null, null, execute, false, false, false, false, false, false, null, null, CancellationToken.None);
     }
 
     private IOutputWriter Output()

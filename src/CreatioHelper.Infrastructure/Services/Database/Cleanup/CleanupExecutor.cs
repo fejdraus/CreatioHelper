@@ -16,6 +16,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private const int HeartbeatSeconds = 30;
     private const int CancellingHeartbeatSeconds = 5;
     private static readonly TimeSpan LockWait = TimeSpan.FromSeconds(10);
+    private const int RunCommandTimeout = 0;
+    private const int ScreenCommandTimeout = 30;
     private const int DefaultOrphanProbeLanes = 4;
     internal const string AccountTable = "Account";
     private const string SupervisorUserId = CleanupKeepProtection.SupervisorUserId;
@@ -35,10 +37,11 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private readonly ICleanupWorkingSetRepository _sets;
     private readonly ICleanupDataRepository _data;
     private readonly ICleanupDbErrors _errors;
+    private readonly ICleanupMaintenanceRepository _maintenance;
     private readonly CleanupBorrowedSchema _borrowed;
     private readonly CleanupLinks _links;
 
-    public CleanupExecutor(IAppSettingsManager? appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data, ICleanupDbErrors errors)
+    public CleanupExecutor(IAppSettingsManager? appSettings, ICleanupJournalRepository journal, ICleanupSchemaRepository schema, ICleanupSessionFactory sessions, ICleanupWorkingSetRepository sets, ICleanupDataRepository data, ICleanupDbErrors errors, ICleanupMaintenanceRepository maintenance)
     {
         _appSettings = appSettings;
         _journal = journal;
@@ -47,6 +50,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
         _sets = sets;
         _data = data;
         _errors = errors;
+        _maintenance = maintenance;
         _borrowed = new CleanupBorrowedSchema(journal, schema, errors);
         _links = new CleanupLinks(journal, schema, data);
     }
@@ -122,7 +126,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
         bool dryRun,
         bool removeJournal,
         bool resume,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? report = null)
     {
         var notes = new List<string>();
         var stepResults = new List<CleanupStepResult>();
@@ -143,6 +148,12 @@ public sealed class CleanupExecutor : ICleanupExecutor
             return Refuse(CleanupRunStatus.UnsupportedEngine, unsupportedEngine);
         }
 
+        string? logRefusal = dryRun ? null : await DescribeTransactionLogRiskAsync(session, cancellationToken);
+        if (logRefusal is not null && !await _journal.JournalExistsAsync(session, cancellationToken))
+        {
+            return Refuse(CleanupRunStatus.LogNotSimple, logRefusal);
+        }
+
         await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, notes.Add, cancellationToken);
         if (!ownership.Held)
         {
@@ -156,6 +167,22 @@ public sealed class CleanupExecutor : ICleanupExecutor
         await _borrowed.ReturnOfClosedRunsAsync(session, notes, cancellationToken);
 
         var unfinished = await _journal.ReadUnfinishedRunAsync(session, cancellationToken);
+        if (logRefusal is not null)
+        {
+            if (unfinished is null)
+            {
+                return Refuse(CleanupRunStatus.LogNotSimple, logRefusal);
+            }
+
+            notes.Add($"run {unfinished.Value} stopped halfway and cannot be carried on in this recovery model: it is closed as {CleanupRunStatus.LogNotSimple}, and the schema changes it made are put back. Rows it already deleted stay deleted; once the database is in SIMPLE recovery, build the plan again and start a new run");
+            await _borrowed.ReturnAsync(session, unfinished.Value, notes, cancellationToken);
+            notes.Add(await _sets.ReleaseAllSetsAsync(session, cancellationToken));
+            await _journal.CancelUnfinishedStepsAsync(session, unfinished.Value, cancellationToken);
+            await _journal.CloseRunAsync(session, unfinished.Value, CleanupRunStatus.LogNotSimple, cancellationToken);
+            return new CleanupRunResult(unfinished.Value, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
+                CleanupRunStatus.LogNotSimple, 0, 0, 0, 0, stepResults, invariants, [.. notes, logRefusal]);
+        }
+
 
         string liveFingerprint = await _schema.ReadFingerprintAsync(session, cancellationToken);
         if (!string.Equals(liveFingerprint, plan.SchemaFingerprint, StringComparison.OrdinalIgnoreCase))
@@ -211,13 +238,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
             profile = carried.Profile;
         }
 
-        var probes = profile.CountOrphansAroundTheRun
-            ? BuildOrphanProbes(introspection)
-            : new List<CleanupOrphanProbe>();
-        if (!profile.CountOrphansAroundTheRun)
-        {
-            notes.Add("the run does not count the rows left pointing at nothing, before or after: the owner turned that measurement off, so the report cannot say whether their number grew. Nothing else about the run changes");
-        }
+        var probes = BuildOrphanProbes(introspection);
 
         int lanes = OrphanProbeLanes;
         var runId = carried is null ? Guid.NewGuid() : unfinished!.Value;
@@ -226,9 +247,10 @@ public sealed class CleanupExecutor : ICleanupExecutor
             await _journal.InsertRunAsync(session, runId, plan, profile, dryRun, cancellationToken);
         }
 
-        string? logRisk = await DescribeTransactionLogRiskAsync(session, cancellationToken);
+        string? logRisk = dryRun ? await DescribeTransactionLogRiskAsync(session, cancellationToken) : null;
         if (logRisk is not null)
         {
+            logRisk = "WARNING: a real run of this plan is refused: " + logRisk;
             notes.Add(logRisk);
             await _journal.AppendRunLogAsync(session, runId, new List<string> { logRisk }, cancellationToken);
         }
@@ -338,12 +360,35 @@ public sealed class CleanupExecutor : ICleanupExecutor
             notes.Add("the lists of rows that stay are kept in the database because the run or one of its checks failed, so the failure can be investigated: the next run replaces them");
         }
 
-        if (removeJournal)
+        bool succeeded = !dryRun && status == CleanupRunStatus.Done && invariants.All(invariant => invariant.Passed);
+        bool shrinks = succeeded && CleanupMaintenanceChoices.Shrinks(profile.AfterRun);
+        bool journalRemoved = false;
+        if (removeJournal || shrinks)
         {
             long pending = await _journal.CountAllPendingSchemaChangesAsync(session, cancellationToken);
-            notes.Add(pending > 0
-                ? $"WARNING: the journal stays although its removal was asked for: {pending:N0} schema change(s) are still waiting to be put back, and the scripts that do it are in _ch_cleanup_schema_change"
-                : await _journal.RemoveJournalAsync(session, cancellationToken));
+            if (pending > 0)
+            {
+                string why = removeJournal ? "although its removal was asked for" : "although the shrink needs it gone";
+                notes.Add($"WARNING: the journal stays {why}: {pending:N0} schema change(s) are still waiting to be put back, and the scripts that do it are in _ch_cleanup_schema_change");
+            }
+            else
+            {
+                notes.Add(await _journal.RemoveJournalAsync(session, cancellationToken));
+                journalRemoved = true;
+            }
+        }
+
+        if (shrinks && !journalRemoved)
+        {
+            notes.Add($"WARNING: the steps after the cleanup ({CleanupMaintenanceChoices.NameOf(profile.AfterRun)}) did not run: a shrink runs only once the journal of the cleanup is removed, so that its tables are given back too. Put the schema changes back, remove the cleanup tables, then run the steps on their own");
+        }
+        else if (succeeded)
+        {
+            await RunAfterCleanupStepsAsync(session, profile.AfterRun, profile.Broker, notes, report, cancellationToken);
+        }
+        else if (!dryRun && profile.AfterRun != CleanupAfterRun.Nothing)
+        {
+            notes.Add($"the steps after the cleanup ({CleanupMaintenanceChoices.NameOf(profile.AfterRun)}) did not run because the cleanup did not finish with every check passed. Run them separately once the cleanup is done");
         }
 
         return new CleanupRunResult(
@@ -361,6 +406,270 @@ public sealed class CleanupExecutor : ICleanupExecutor
             stepResults,
             invariants,
             notes);
+    }
+
+    public async Task<CleanupMaintenanceResult> MaintainAsync(string connectionString, CleanupAfterRun afterRun, CleanupBrokerChoice broker, Action<string> report, CancellationToken cancellationToken, Action<double>? percent = null)
+    {
+        var notes = new List<string>();
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        var engine = session.Engine ?? CleanupEngineCapabilities.Unknown;
+        if (CleanupToolCatalog.WhyUnsupported(engine) is { } unsupported)
+        {
+            return new CleanupMaintenanceResult(CleanupRunStatus.UnsupportedEngine, [unsupported]);
+        }
+
+        if (await DescribeTransactionLogRiskAsync(session, cancellationToken) is { } logRefusal)
+        {
+            return new CleanupMaintenanceResult(CleanupRunStatus.LogNotSimple, [logRefusal]);
+        }
+
+        if (afterRun == CleanupAfterRun.Nothing)
+        {
+            return new CleanupMaintenanceResult(CleanupRunStatus.Done, ["nothing was chosen to run after the cleanup, so nothing ran"]);
+        }
+
+        await using var ownership = await _schema.TakeRunLockAsync(session, LockWait, notes.Add, cancellationToken);
+        if (!ownership.Held)
+        {
+            return new CleanupMaintenanceResult(CleanupRunStatus.DatabaseBusy, [.. notes, "a cleanup owns this database right now, and shrinking files or rebuilding indexes under it would fight it for the same tables. Wait for it to finish, then run the steps again"]);
+        }
+
+        bool complete = await RunAfterCleanupStepsAsync(session, afterRun, broker, notes, report, cancellationToken, connectionString, percent);
+        string status = cancellationToken.IsCancellationRequested
+            ? CleanupRunStatus.Cancelled
+            : complete ? CleanupRunStatus.Done : CleanupRunStatus.Failed;
+        return new CleanupMaintenanceResult(status, notes);
+    }
+
+    public async Task<CleanupBrokerState> ReadBrokerStateAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        var footprint = await _maintenance.ReadBrokerFootprintAsync(session, ScreenCommandTimeout, cancellationToken);
+        try
+        {
+            var counts = await _maintenance.CountConversationsByStateAsync(session, cancellationToken);
+            return new CleanupBrokerState(footprint, counts, null);
+        }
+        catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
+        {
+            return new CleanupBrokerState(footprint, null, ex.Message);
+        }
+    }
+
+    private async Task<bool> RunAfterCleanupStepsAsync(ICleanupDbSession session, CleanupAfterRun afterRun, CleanupBrokerChoice broker, List<string> notes, Action<string>? report, CancellationToken cancellationToken, string? connectionString = null, Action<double>? percent = null)
+    {
+        if (afterRun == CleanupAfterRun.Nothing)
+        {
+            return true;
+        }
+
+        void Say(string line)
+        {
+            notes.Add(line);
+            report?.Invoke(line);
+        }
+
+        void Progress(string line)
+        {
+            report?.Invoke(line);
+        }
+
+        int current = 0;
+        var steps = new List<(string Name, Func<Task<bool>> Run)>();
+
+        void StepDone(double share)
+        {
+            percent?.Invoke((current + Math.Clamp(share, 0, 1)) * 100 / steps.Count);
+        }
+
+        broker = CleanupMaintenanceChoices.EffectiveBroker(afterRun, broker);
+        if (CleanupMaintenanceChoices.Shrinks(afterRun))
+        {
+            steps.Add(("handling Service Broker", () => HandleBrokerAsync(session, broker, Say, Progress, cancellationToken)));
+            steps.Add(("shrinking the files", () => ShrinkAsync(session, "the files were shrunk", Say, Progress, StepDone, connectionString, cancellationToken)));
+        }
+
+        steps.Add(("rebuilding indexes", () => RebuildAsync(session, Say, Progress, StepDone, cancellationToken)));
+        if (afterRun == CleanupAfterRun.ShrinkRebuildShrink)
+        {
+            steps.Add(("shrinking the files again", () => ShrinkAsync(session, "the files were shrunk again after the rebuild", Say, Progress, StepDone, connectionString, cancellationToken)));
+        }
+
+        Say($"steps after the cleanup: {string.Join(", then ", steps.Select(step => step.Name))}");
+        var before = await _maintenance.ReadFilesAsync(session, cancellationToken);
+        bool complete = true;
+        for (int index = 0; index < steps.Count; index++)
+        {
+            var step = steps[index];
+            current = index;
+            StepDone(0);
+            Progress(step.Name);
+            try
+            {
+                complete &= await step.Run();
+                StepDone(1);
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                string left = string.Join(", ", steps.Skip(index).Select(item => item.Name));
+                Say($"WARNING: the steps after the cleanup were stopped, and these were left undone: {left}. The cleanup itself is done; run the steps again when there is time");
+                return false;
+            }
+            catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
+            {
+                Say($"WARNING: {step.Name} failed: {ex.Message}. The cleanup itself is done; run the steps after the cleanup again");
+                complete = false;
+            }
+        }
+
+        var after = await _maintenance.ReadFilesAsync(session, cancellationToken);
+        foreach (var file in after)
+        {
+            var was = before.FirstOrDefault(item => Names.Equals(item.Name, file.Name));
+            string from = was is null ? string.Empty : $"{was.SizeMb:N0} MB -> ";
+            Say($"{(file.IsLog ? "log" : "data")} file {file.Name}: {from}{file.SizeMb:N0} MB on disk, {file.UsedMb:N0} MB used");
+            if (file.GrowthDisabled && CleanupMaintenanceChoices.Shrinks(afterRun))
+            {
+                Say($"WARNING: {file.Name} cannot grow because its autogrowth is off, and only {file.SizeMb - file.UsedMb:N0} MB of it is free after the shrink: the database stops taking new data once that is used. Turn autogrowth on for this file");
+            }
+        }
+
+        return complete;
+    }
+
+    private async Task<bool> HandleBrokerAsync(ICleanupDbSession session, CleanupBrokerChoice broker, Action<string> say, Action<string> progress, CancellationToken cancellationToken)
+    {
+        var footprint = await _maintenance.ReadBrokerFootprintAsync(session, RunCommandTimeout, cancellationToken);
+        var started = DateTimeOffset.Now;
+        switch (broker)
+        {
+            case CleanupBrokerChoice.Reset:
+            {
+                progress("resetting Service Broker");
+                await _maintenance.ResetBrokerAsync(session, cancellationToken);
+                var reset = await _maintenance.ReadBrokerFootprintAsync(session, RunCommandTimeout, cancellationToken);
+                say($"Service Broker was reset in {DescribeDuration(DateTimeOffset.Now - started)}: its conversation tables went from {footprint.ConversationTablesMb:N0} MB to {reset.ConversationTablesMb:N0} MB, and it is {(reset.Enabled ? "enabled" : "disabled")} as before. Systems that exchanged messages with this database lost the messages they had not read and have to start new conversations");
+                return true;
+            }
+            case CleanupBrokerChoice.CloseDeadConversations:
+            {
+                progress("closing dead Service Broker conversations, this may take a very long time");
+                long next = 100000;
+                long closed = await _maintenance.CloseDeadConversationsAsync(session, total =>
+                {
+                    if (total >= next)
+                    {
+                        progress($"{total:N0} dead conversation(s) closed so far");
+                        next = total + 100000;
+                    }
+                }, cancellationToken);
+                var left = await _maintenance.ReadBrokerFootprintAsync(session, RunCommandTimeout, cancellationToken);
+                say($"{closed:N0} dead Service Broker conversation(s) closed in {DescribeDuration(DateTimeOffset.Now - started)}: the conversation tables went from {footprint.ConversationTablesMb:N0} MB to {left.ConversationTablesMb:N0} MB. Live conversations were left as they were");
+                return true;
+            }
+            default:
+            {
+                if (footprint.ConversationTablesMb > 0)
+                {
+                    say($"WARNING: Service Broker conversations take {footprint.ConversationTablesMb:N0} MB that a shrink cannot free. Choose to close the dead conversations or to reset Service Broker to free them");
+                }
+
+                return true;
+            }
+        }
+    }
+
+    private async Task<bool> ShrinkAsync(ICleanupDbSession session, string done, Action<string> say, Action<string> progress, Action<double> share, string? connectionString, CancellationToken cancellationToken)
+    {
+        var started = DateTimeOffset.Now;
+        int file = 0;
+        int files = 1;
+        int databaseSessionId = connectionString is null ? 0 : await _schema.ReadSessionIdAsync(session, cancellationToken);
+        using var stopWatching = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var watching = WatchShrinkAsync(stopWatching.Token);
+        IReadOnlyList<string> failures;
+        try
+        {
+            failures = await _maintenance.ShrinkFilesAsync(session, progress, (index, count) =>
+            {
+                file = index;
+                files = count;
+                share((double)index / count);
+            }, cancellationToken);
+        }
+        finally
+        {
+            await stopWatching.CancelAsync();
+            await watching;
+        }
+
+        async Task WatchShrinkAsync(CancellationToken token)
+        {
+            if (connectionString is null || databaseSessionId <= 0)
+            {
+                return;
+            }
+
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3), token);
+                    await using var probe = await _sessions.OpenAsync(connectionString, token);
+                    if (await _schema.ReadRollbackProgressAsync(probe, databaseSessionId, token) is { } complete)
+                    {
+                        share((file + complete / 100) / files);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex) when (_errors.Classify(ex) != CleanupDbFailure.NotFromDatabase)
+                {
+                    progress($"the share of the shrink done so far cannot be read, so it is not shown any more; the shrink goes on: {ex.Message}");
+                    return;
+                }
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            say($"WARNING: {failures.Count:N0} file(s) were not shrunk: {string.Join("; ", failures)}");
+            return false;
+        }
+
+        say($"{done} in {DescribeDuration(DateTimeOffset.Now - started)}");
+        return true;
+    }
+
+    private async Task<bool> RebuildAsync(ICleanupDbSession session, Action<string> say, Action<string> progress, Action<double> share, CancellationToken cancellationToken)
+    {
+        var started = DateTimeOffset.Now;
+        var rebuild = await _maintenance.RebuildFragmentedIndexesAsync(session, progress, share, cancellationToken);
+        say($"{rebuild.Rebuilt:N0} index(es) of {rebuild.Megabytes:N0} MB rebuilt and the statistics updated in {DescribeDuration(DateTimeOffset.Now - started)}");
+        if (rebuild.Failures.Count > 0)
+        {
+            say($"WARNING: {rebuild.Failures.Count:N0} index(es) were not rebuilt: {string.Join("; ", rebuild.Failures)}");
+            return false;
+        }
+
+        return true;
+    }
+
+    private static string DescribeDuration(TimeSpan elapsed)
+    {
+        if (elapsed.TotalSeconds < 90)
+        {
+            return $"{elapsed.TotalSeconds:N0} second(s)";
+        }
+
+        if (elapsed.TotalMinutes < 90)
+        {
+            return $"{elapsed.TotalMinutes:N0} minute(s)";
+        }
+
+        return $"{elapsed.TotalHours:N1} hour(s)";
     }
 
     private static string? WhyItCannotCarryOn(CleanupResumeState? carried, string liveFingerprint)
@@ -783,6 +1092,11 @@ public sealed class CleanupExecutor : ICleanupExecutor
         }
 
         await using var session = await _sessions.OpenAsync(connectionString, cancellationToken);
+        if (!await _journal.JournalExistsAsync(session, cancellationToken))
+        {
+            return;
+        }
+
         await _journal.AppendRunLogAsync(session, runId, lines, cancellationToken);
     }
 
@@ -893,12 +1207,17 @@ public sealed class CleanupExecutor : ICleanupExecutor
     private async Task<string?> DescribeTransactionLogRiskAsync(ICleanupDbSession session, CancellationToken cancellationToken)
     {
         string? model = await _schema.ReadRecoveryModelAsync(session, cancellationToken);
-        if (model is null || string.Equals(model, "SIMPLE", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(model, "SIMPLE", StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
-        return $"{session.Database} keeps its transaction log in {model.ToUpperInvariant()} recovery: every row this cleanup deletes stays in the log until a log backup takes it out. A cleanup of this size fills the log and stops halfway unless log backups run for the whole time it runs. In SIMPLE recovery the log reuses its own space and this cannot happen";
+        if (model is null)
+        {
+            return $"the recovery model of {session.Database} could not be read, so nothing shows the transaction log can take a cleanup: in FULL or BULK_LOGGED recovery every deleted row stays in the log and fills it. Check that the database is in SIMPLE recovery and that this login may read it, then start the cleanup again";
+        }
+
+        return $"{session.Database} keeps its transaction log in {model.ToUpperInvariant()} recovery: every row a cleanup deletes stays in the log until a log backup takes it out, so the log fills and the cleanup stops halfway. Switch the database to SIMPLE recovery and start the cleanup again";
     }
 
     internal static List<string> KeptWithDataIds(CleanupProfile profile, string table)
@@ -1007,7 +1326,6 @@ public sealed class CleanupExecutor : ICleanupExecutor
     {
         bool sameSchema = string.Equals(before.Fingerprint, after.Fingerprint, StringComparison.OrdinalIgnoreCase);
         long notPutBack = await _journal.CountPendingSchemaChangesAsync(run.Session, run.RunId, cancellationToken);
-        bool counted = run.Profile.CountOrphansAroundTheRun;
         return
         [
             new("I1 unfinished process state",
@@ -1022,10 +1340,8 @@ public sealed class CleanupExecutor : ICleanupExecutor
                 notPutBack > 0 ? $"{notPutBack:N0} schema change(s) of this run were not put back" : sameSchema ? "identical" : "fingerprint differs"),
             new("I3 no new orphans by foreign key",
                 after.Orphans <= before.Orphans,
-                counted
-                    ? $"orphan rows do not grow, counted across every foreign key including the disabled ones and across references resolved from platform metadata (before {before.Orphans})"
-                    : "not checked: counting the rows left pointing at nothing is turned off for this run, so nothing is known about their number",
-                counted ? $"{after.Orphans} after the run" : "not counted"),
+                $"orphan rows do not grow, counted across every foreign key including the disabled ones and across references resolved from platform metadata (before {before.Orphans})",
+                $"{after.Orphans} after the run"),
             dryRun
                 ? new CleanupInvariantResult(StayingRowsCheck, true, "not checked in a dry run: nothing was deleted", "nothing was deleted")
                 : await CheckStayingRowsAsync(run, cancellationToken)

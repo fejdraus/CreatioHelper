@@ -2,7 +2,7 @@
 
 Strip a copy of a production Creatio database down to the rows you still need — for a demo stand, a developer machine, or a support reproduction that has to carry real data without carrying all of it.
 
-The cleanup is available in the Desktop application (**Cleanup** tab) and in the CLI (three `cleanup-*` commands). Its current executor supports **MS SQL Server 2016 (13.x) and later**. Other engines and unknown/older versions are refused before execution. The [tool catalog and selection rules](DATABASE_CLEANUP_TOOLS.md) describe the supported methods and their restrictions.
+The cleanup is available in the Desktop application (**Cleanup** tab) and in the CLI (four `cleanup-*` commands). Its current executor supports **MS SQL Server 2016 (13.x) and later**. Other engines and unknown/older versions are refused before execution. The [tool catalog and selection rules](DATABASE_CLEANUP_TOOLS.md) describe the supported methods and their restrictions.
 
 > **It deletes rows for good. There is no undo.** Work on a restored copy, or on a database you have a backup you can return to. Nothing in this tool restores what it deleted.
 
@@ -37,6 +37,7 @@ A plan is bound to the database it was built from and refuses to run anywhere el
 
 - **MS SQL Server.** A site on PostgreSQL is refused with a message, and so is a site whose `db` connection string carries `Port`, `Host`, `Username`, `SSL Mode` or `Pooling Mode` — those read as a PostgreSQL string. In the Desktop the **Cleanup** tab is not shown at all for a site that is not MS SQL.
 - **A copy, or a backup.** See the warning above.
+- **The SIMPLE recovery model.** A real run, and the steps after the cleanup on their own, are refused when the database is in `FULL` or `BULK_LOGGED` recovery or its recovery model cannot be read: the log would keep every deleted row until a log backup, and a shrink could not give that space back. Switch the copy to `SIMPLE` first (`ALTER DATABASE … SET RECOVERY SIMPLE`). A dry run is still allowed. A run that stopped halfway is not carried on in that state either: it is closed as `log-not-simple` and the schema changes it made are put back, so a new run has to be planned once the database is in `SIMPLE`.
 - **Administrator rights**, when you work through an IIS site: reading the IIS configuration needs them, and without them the command refuses rather than working on a live database.
 - **The site will be stopped.** Both *Build plan* and *Run cleanup* stop the site and its application pool (or the service, in Folder mode) and wait until it is fully stopped — a running site writes rows the plan cannot see. They leave it stopped when they finish, so start it by hand once the database is the way you want it. If nothing of this machine is selected to serve the database, nothing is stopped and you are told so: stop every node that serves it by hand.
 
@@ -63,11 +64,17 @@ The list is every section registered in `SysModule`, with its table, its row cou
 - **Planned** (read-only) — the plan deletes the data of this section, either because it is a root or because it is reached through links.
 - **In this plan** — in words: root of this plan, emptied whole, reached through links, or not reached.
 
-Three switches above the list apply whatever the chosen sections are:
+While the search box is empty, the list shows only sections that hold rows. A search looks through every section, empty ones too.
+
+**Options…** opens the cleanup options. The first group applies whatever the chosen sections are:
 
 - **empty journals** — empty every table classified as a journal.
 - **empty process state** — empty every table holding the state of process instances.
 - **collect orphans** — repair references that were already broken before this cleanup: delete rows whose parent is gone, clear dangling references, and move the author of orphaned rows to the chosen target.
+
+The rows that point at nothing are always counted before and after the run, for invariant I3; there is no switch for it any more.
+
+The other two groups are the [steps after the cleanup](#steps-after-the-cleanup).
 
 ### 2. Records to keep
 
@@ -129,21 +136,47 @@ Three output tabs record what happened, and each can mirror itself to a file nex
 | **Execution log** | `cleanup-log.txt` |
 | **Run report** | `cleanup-report.txt` |
 
+### Steps after the cleanup
+
+A cleanup frees space inside the files but does not give it back to the disk, and it leaves indexes fragmented. The **After the cleanup** group in **Options…** chooses what the tool does once the run has finished:
+
+| Choice | What runs |
+|---|---|
+| **nothing** | Nothing. The default. |
+| **rebuild indexes** | Rebuilds every index of at least 1,000 pages that is at least 10 % fragmented, smallest first, then updates the statistics. Waits at most 60 seconds for a lock on a table; an index it cannot rebuild is reported and the rest go on. |
+| **shrink, then rebuild indexes** | Shrinks the data and log files, then rebuilds the indexes the shrink fragmented. Every index ends whole, but the rebuild takes part of the freed space back. |
+| **shrink, rebuild indexes, shrink again** | The same, then one more shrink to give back the space the rebuild used. The smallest files, but the last shrink moves pages from the end of the file to its start and fragments some indexes again, and they stay that way. |
+
+On a 38 GB test copy, after the same cleanup, the data file ended at 38.5 GB with *rebuild indexes* (nothing shrunk, no fragmented index left), at 27.5 GB with *shrink, then rebuild indexes* (no fragmented index left), and at 25.1 GB with *shrink, rebuild indexes, shrink again* (32 indexes of 476 MB fragmented again). Choose the second for a database that will be worked on, the third for one that has to be as small as possible.
+
+The steps run only after a real run that finished with every invariant passed: not after a dry run, a refused run, a stopped run or a failed one. When a shrink is chosen, the run first removes its journal, the `_ch_cleanup_*` tables, so that their space is given back too, as `--remove-journal` does; the run can then no longer be inspected or loaded from the database. If the journal has to stay because schema changes still wait to be put back, the steps do not run and the report says so. A step that fails is reported and the next one runs; the cleanup itself keeps its status. The report gives the time of each step and the size of every file before and after.
+
+**Service Broker.** Its conversation tables are not freed by a shrink. With a shrink chosen, the **Service Broker** group decides what happens to them first, and shows how large they are and how many conversations there are in each state:
+
+| Choice | What runs |
+|---|---|
+| **leave as is, warn about its size** | Nothing; the report warns when the conversation tables hold any space. |
+| **close dead conversations** | Ends every closed, disconnected or failed conversation one by one. Live conversations stay. On millions of conversations this may take a very long time. |
+| **reset it (NEW_BROKER)** | Removes every conversation at once, live ones too, and rolls back open transactions of other connections to this database. A system that exchanges messages with it, such as a listener of table changes, loses the messages it has not read yet and has to start new conversations. Service Broker stays enabled or disabled as it was. |
+
+**Run after-cleanup steps now**, in the same window, runs the chosen steps on the database without a cleanup — for example after they failed or were stopped. **Stop after-cleanup steps** on the toolbar stops them; the steps left undone are listed. While they run, the progress bar shows the share of all the chosen steps done: a shrink moves it by the percentage SQL Server reports for `DBCC SHRINKFILE`, read every 3 seconds; a rebuild moves it after each index by its size, so one large index holds the bar still until it is done. When they end, **Run report** lists how long each step took, the indexes rebuilt and every file's size before and after. These steps do not stop the site: stop it yourself first, a running site holds locks the rebuild has to wait for.
+
 ### Settings profiles
 
-A profile holds what you filled in by hand: the sections to delete, the three switches, the declared journals, and the decisions on tables and records. **Manage ▾** saves a profile, deletes it, exports it to a file you can carry to another computer, or imports one. **Apply** replaces the settings on screen with a profile's and builds the plan again.
+A profile holds what you filled in by hand: the sections to delete, the cleanup options, the declared journals, and the decisions on tables and records. **Manage ▾** saves a profile, deletes it, exports it to a file you can carry to another computer, or imports one. **Apply** replaces the settings on screen with a profile's and builds the plan again.
 
 **Remove the cleanup tables…**, in the same menu, drops every table this tool keeps in the database. The data of Creatio is not touched.
 
 ## CLI walkthrough
 
-Three commands, and nothing is deleted until the last one — and even then only with `--execute`.
+Three commands for the cleanup, and nothing is deleted until the last of them — and even then only with `--execute`. A fourth runs the steps after the cleanup on their own.
 
 | Command | What it does |
 |---|---|
 | `cleanup-introspect` | Reads the schema: tables, references, triggers, identifier anomalies. Only reads, and leaves the site alone. |
 | `cleanup-plan` | Builds the plan and the two decision files. Changes nothing in the database. |
 | `cleanup-run` | Runs the plan. A dry run unless `--execute` is given. |
+| `cleanup-maintain` | Runs only the [steps after the cleanup](#steps-after-the-cleanup), without a cleanup. Needs `--after-run`, or a choice stored with the settings. |
 
 **Options** (all three commands):
 
@@ -169,8 +202,12 @@ Three commands, and nothing is deleted until the last one — and even then only
 | `--keep-state` | Do not empty process state tables |
 | `--resume` | Continue the run left open by an interrupted process: steps already finished are skipped |
 | `--cancel-open-run` | Close a run left open by an interrupted process, so a new run can start. Works on its own, without `--execute` |
+| `--after-run <choice>` | What runs after a finished run: `nothing`, `rebuild-indexes`, `shrink-then-rebuild`, `shrink-rebuild-shrink`. Also taken by `cleanup-maintain` |
+| `--broker <choice>` | With a shrink only: `leave`, `close-dead-conversations`, `reset`. Also taken by `cleanup-maintain` |
 
-`cleanup-plan` and `cleanup-run` stop the IIS site and its application pool before they start and leave them stopped when they finish.
+`cleanup-plan` and `cleanup-run` stop the IIS site and its application pool before they start and leave them stopped when they finish. `cleanup-maintain` does not stop the site: stop it yourself first.
+
+A real run and `cleanup-maintain` exit with an error when the database is not in the `SIMPLE` recovery model.
 
 ### The three-step conversation
 
@@ -212,6 +249,12 @@ creatio-helper-cli cleanup-run --site C:\Site --cancel-open-run
 
 # Hand over a clean database with no sign of the tool in it
 creatio-helper-cli cleanup-run --site C:\Site --execute --remove-journal
+
+# Give the freed space back to the disk and leave every index whole
+creatio-helper-cli cleanup-run --site C:\Site --execute --after-run shrink-then-rebuild
+
+# The steps after the cleanup failed or were stopped: run them again on their own
+creatio-helper-cli cleanup-maintain --site C:\Site --after-run shrink-then-rebuild --broker leave
 ```
 
 ## The two decision files

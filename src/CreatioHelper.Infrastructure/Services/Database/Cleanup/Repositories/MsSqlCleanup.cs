@@ -14,6 +14,7 @@ public static class MsSqlCleanup
             new MsSqlCleanupSessionFactory(),
             new MsSqlCleanupWorkingSetRepository(),
             new MsSqlCleanupDataRepository(),
-            new MsSqlCleanupDbErrors());
+            new MsSqlCleanupDbErrors(),
+            new MsSqlCleanupMaintenanceRepository());
     }
 }

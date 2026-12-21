@@ -253,12 +253,12 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
     public int BatchSize { get; set; } = 20000;
     public bool SuspendUpdateTriggersOnRepoint { get; set; } = true;
 
-    public ICleanupExecutor Executor(ICleanupDataRepository? data = null, ICleanupSchemaRepository? schema = null, ICleanupJournalRepository? journal = null)
+    public ICleanupExecutor Executor(ICleanupDataRepository? data = null, ICleanupSchemaRepository? schema = null, ICleanupJournalRepository? journal = null, ICleanupMaintenanceRepository? maintenance = null)
     {
         var settings = new Mock<IAppSettingsManager>();
         settings.Setup(x => x.Load()).Returns(new AppSettings { OrphanProbeLanes = 1, CleanupBatchSize = BatchSize, SuspendUpdateTriggersOnRepoint = SuspendUpdateTriggersOnRepoint });
         return new CleanupExecutor(settings.Object, journal ?? Journal, schema ?? Schema, new MsSqlCleanupSessionFactory(), Sets,
-            data ?? new CleanupSyntheticDataRepository { OwnCompany = OwnCompany }, new MsSqlCleanupDbErrors());
+            data ?? new CleanupSyntheticDataRepository { OwnCompany = OwnCompany }, new MsSqlCleanupDbErrors(), maintenance ?? new MsSqlCleanupMaintenanceRepository());
     }
 
     public async Task<CleanupRunResult> ExecuteAsync(CleanupPlan plan, CleanupProfile? profile = null, bool nullable = true, ICleanupExecutor? executor = null, bool dryRun = false)

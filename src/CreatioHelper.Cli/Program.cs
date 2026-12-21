@@ -7,6 +7,7 @@ using ConsoleOutputWriter = CreatioHelper.Cli.Services.ConsoleOutputWriter;
 using CleanupIntrospectCommand = CreatioHelper.Cli.Services.CleanupIntrospectCommand;
 using CleanupPlanCommand = CreatioHelper.Cli.Services.CleanupPlanCommand;
 using CleanupRunCommand = CreatioHelper.Cli.Services.CleanupRunCommand;
+using CleanupMaintainCommand = CreatioHelper.Cli.Services.CleanupMaintainCommand;
 using CreatioHelper.Domain.Entities;
 using CreatioHelper.Infrastructure.Extensions;
 using CreatioHelper.Infrastructure.Services;
@@ -77,6 +78,7 @@ internal static class CliEntryPoint
                 "cleanup-introspect" => await RunCleanupIntrospectAsync(provider, cli, output, cts.Token),
                 "cleanup-plan" => await RunCleanupPlanAsync(provider, cli, output, cts.Token),
                 "cleanup-run" => await RunCleanupRunAsync(provider, cli, output, cts.Token),
+                "cleanup-maintain" => await RunCleanupMaintainAsync(provider, cli, output, cts.Token),
                 _ => await RunDeployAsync(provider, settings, cli, output, cts.Token)
             };
         }
@@ -443,6 +445,26 @@ internal static class CliEntryPoint
             cli.HasFlag("keep-logs"),
             cli.HasFlag("keep-state"),
             cli.HasFlag("keep-orphans"),
+            cli.Get("after-run"),
+            cli.Get("broker"),
+            ct);
+    }
+
+    private static async Task<int> RunCleanupMaintainAsync(IServiceProvider provider, CliArgs cli, IOutputWriter output, CancellationToken ct)
+    {
+        if (!CleanupDatabaseIsSupported(provider, cli, output))
+        {
+            return 2;
+        }
+
+        return await CleanupMaintainCommand.RunAsync(
+            provider.GetRequiredService<ICleanupExecutor>(),
+            provider.GetRequiredService<ICleanupDecisionStore>(),
+            output,
+            cli.Get("site"),
+            cli.Get("connection"),
+            cli.Get("after-run"),
+            cli.Get("broker"),
             ct);
     }
 
@@ -861,6 +883,7 @@ internal static class CliEntryPoint
         Console.WriteLine("  creatio-helper-cli cleanup-introspect [options]         Read the database schema: tables, references, triggers, identifier anomalies");
         Console.WriteLine("  creatio-helper-cli cleanup-plan [options]               Build the cleanup plan and the two decision files, change nothing");
         Console.WriteLine("  creatio-helper-cli cleanup-run [options]                Run the cleanup plan (dry run unless --execute is given)");
+        Console.WriteLine("  creatio-helper-cli cleanup-maintain [options]           Shrink the files and rebuild indexes without a cleanup");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --settings <path>            Load AppSettings from JSON (same format as Desktop settings.json)");
@@ -914,6 +937,12 @@ internal static class CliEntryPoint
         Console.WriteLine("  --keep-state                 Do not empty process state tables");
         Console.WriteLine("  --resume                     Continue the run left open by an interrupted process: steps already finished are skipped");
         Console.WriteLine("  --cancel-open-run            Close a run left open by an interrupted process, so a new run can start");
+        Console.WriteLine("  --after-run <choice>         After a finished run: nothing, rebuild-indexes, shrink-then-rebuild, shrink-rebuild-shrink");
+        Console.WriteLine("                                    (default: the choice saved with the decisions, else nothing)");
+        Console.WriteLine("  --broker <choice>            With a shrink only: leave, close-dead-conversations, reset (NEW_BROKER drops every conversation)");
+        Console.WriteLine();
+        Console.WriteLine("cleanup-maintain options (--connection or --site, --after-run, --broker):");
+        Console.WriteLine("  Runs the after-run steps alone, without a cleanup, for example after they failed or were interrupted");
         Console.WriteLine();
         Console.WriteLine("lic load options:");
         Console.WriteLine("  --lic-file <path>            Path to the license response file (.lic)");

@@ -1,0 +1,59 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:CreatioHelper.ViewModels"
+        x:Class="CreatioHelper.CleanupOptionsWindow"
+        x:DataType="vm:CleanupOptionsViewModel"
+        Title="Cleanup options"
+        Width="620" SizeToContent="Height"
+        CanResize="False"
+        WindowStartupLocation="CenterOwner">
+    <StackPanel Margin="14" Spacing="6">
+        <TextBlock Text="Beyond the selected sections" FontWeight="SemiBold"/>
+        <TextBlock Text="Applied by Run cleanup only" FontSize="11" Opacity="0.7"/>
+        <CheckBox Content="empty journals" IsChecked="{Binding EmptyJournals, Mode=TwoWay}"
+                  ToolTip.Tip="Empty every table classified as a journal, whatever the chosen sections are. See the Class and Rule columns on the Tables tab"/>
+        <CheckBox Content="empty process state" IsChecked="{Binding EmptyProcessState, Mode=TwoWay}"
+                  ToolTip.Tip="Empty every table that holds the state of process instances, whatever the chosen sections are"/>
+        <CheckBox Content="collect orphans" IsChecked="{Binding CollectOrphans, Mode=TwoWay}"
+                  ToolTip.Tip="Repair references that were already broken before this cleanup: delete rows whose parent is gone, clear dangling references and move the author of orphaned rows to the chosen target"/>
+
+        <Border BorderBrush="#E0E0E0" BorderThickness="1" CornerRadius="4" Padding="10" Margin="0,10,0,0">
+            <StackPanel Spacing="6">
+                <TextBlock Text="Steps after the cleanup" FontWeight="SemiBold"/>
+                <TextBlock Text="Run after every finished cleanup, or now with the button below" FontSize="11" Opacity="0.7"/>
+
+                <TextBlock Text="After the cleanup" FontWeight="SemiBold" Margin="0,6,0,0"/>
+                <RadioButton GroupName="AfterRun" Content="nothing" IsChecked="{Binding AfterNothing, Mode=TwoWay}"/>
+                <RadioButton GroupName="AfterRun" Content="rebuild indexes" IsChecked="{Binding AfterRebuild, Mode=TwoWay}"
+                             ToolTip.Tip="Rebuild every index of at least 1,000 pages that is at least 10 % fragmented, smallest first, then update the statistics"/>
+                <RadioButton GroupName="AfterRun" Content="shrink, then rebuild indexes" IsChecked="{Binding AfterShrinkThenRebuild, Mode=TwoWay}"
+                             ToolTip.Tip="Give the freed space back to the disk, then rebuild the indexes the shrink fragmented. The rebuild takes some of the space back"/>
+                <RadioButton GroupName="AfterRun" Content="shrink, rebuild indexes, shrink again" IsChecked="{Binding AfterShrinkRebuildShrink, Mode=TwoWay}"
+                             ToolTip.Tip="Shrink, rebuild the fragmented indexes, then shrink once more to give back the space the rebuild used. The smallest files, at the cost of the longest run"/>
+                <TextBlock TextWrapping="Wrap" FontSize="11" Opacity="0.8" Margin="24,0,0,0" IsVisible="{Binding AfterShrinkRebuildShrink}"
+                           Text="The last shrink moves pages from the end of the file to its start and fragments some indexes again, so they are left fragmented. Choose shrink, then rebuild indexes to keep every index whole at the cost of somewhat larger files."/>
+
+                <TextBlock Text="Service Broker" FontWeight="SemiBold" Margin="0,10,0,0"/>
+                <TextBlock Text="Only with a shrink: the conversation tables are not freed by it" FontSize="11" Opacity="0.7"
+                           IsVisible="{Binding !BrokerChoiceEnabled}"/>
+                <StackPanel Spacing="6" IsEnabled="{Binding BrokerChoiceEnabled}">
+                    <RadioButton GroupName="Broker" Content="leave as is, warn about its size" IsChecked="{Binding BrokerLeave, Mode=TwoWay}"/>
+                    <RadioButton GroupName="Broker" Content="close dead conversations (may take a very long time)" IsChecked="{Binding BrokerCloseDead, Mode=TwoWay}"
+                                 ToolTip.Tip="End every closed, disconnected or failed conversation one by one. Live conversations stay. On millions of conversations this may take a very long time"/>
+                    <RadioButton GroupName="Broker" Content="reset it (NEW__BROKER)" IsChecked="{Binding BrokerReset, Mode=TwoWay}"/>
+                    <TextBlock TextWrapping="Wrap" FontSize="11" Opacity="0.8" Margin="24,0,0,0" IsVisible="{Binding BrokerReset}"
+                               Text="Removes every conversation at once, live ones too, and rolls back open transactions of other connections to this database. A system that exchanges messages with this database, such as a listener of table changes, loses the messages it has not read yet and has to start new conversations. Service Broker stays enabled or disabled as it was."/>
+                </StackPanel>
+                <TextBlock Text="{Binding BrokerStateText}" TextWrapping="Wrap" FontSize="11" Opacity="0.8"/>
+
+                <Button Content="Run after-cleanup steps now" Click="RunNowButton_Click" IsEnabled="{Binding CanRunStepsNow}" Margin="0,8,0,0"
+                        ToolTip.Tip="Keep these options and run the chosen steps after the cleanup on this database now, without a cleanup. The checkboxes above the frame are not applied"/>
+            </StackPanel>
+        </Border>
+
+        <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,14,0,0">
+            <Button Content="OK" Click="OkButton_Click" IsDefault="True"/>
+            <Button Content="Cancel" Click="CancelButton_Click" IsCancel="True"/>
+        </StackPanel>
+    </StackPanel>
+</Window>

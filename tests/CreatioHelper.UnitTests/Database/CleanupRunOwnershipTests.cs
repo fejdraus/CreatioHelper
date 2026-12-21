@@ -30,7 +30,7 @@ public sealed class CleanupRunOwnershipTests
         var journal = new Mock<ICleanupJournalRepository>(MockBehavior.Strict);
         var schema = new Mock<ICleanupSchemaRepository>(MockBehavior.Strict);
         var executor = new CleanupExecutor(null, journal.Object, schema.Object, sessions.Object,
-            Mock.Of<ICleanupWorkingSetRepository>(), Mock.Of<ICleanupDataRepository>(), Mock.Of<ICleanupDbErrors>());
+            Mock.Of<ICleanupWorkingSetRepository>(), Mock.Of<ICleanupDataRepository>(), Mock.Of<ICleanupDbErrors>(), Mock.Of<ICleanupMaintenanceRepository>());
         var result = await executor.ExecuteAsync("unused", Introspection(), Plan(), Profile(), false, false, false, CancellationToken.None);
         Assert.Equal(CleanupRunStatus.UnsupportedEngine, result.Status);
         journal.VerifyNoOtherCalls();
@@ -49,13 +49,14 @@ public sealed class CleanupRunOwnershipTests
         schema.Setup(s => s.TakeRunLockAsync(session, It.IsAny<TimeSpan>(), It.IsAny<Action<string>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(Mock.Of<ICleanupRunLock>(l => l.Held));
         schema.Setup(s => s.ReadFingerprintAsync(session, It.IsAny<CancellationToken>())).ReturnsAsync("fingerprint");
+        schema.Setup(s => s.ReadRecoveryModelAsync(session, It.IsAny<CancellationToken>())).ReturnsAsync("SIMPLE");
         var run = Guid.NewGuid();
         journal.Setup(j => j.ReadUnfinishedRunAsync(session, It.IsAny<CancellationToken>())).ReturnsAsync(run);
         journal.Setup(j => j.IsRunAliveAsync(session, run, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         journal.Setup(j => j.ReadClosedRunsWithPendingSchemaChangesAsync(session, It.IsAny<CancellationToken>())).ReturnsAsync(Array.Empty<Guid>());
         journal.Setup(j => j.ReadPlanOfRunAsync(session, run, It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("continuation reached"));
         var executor = new CleanupExecutor(null, journal.Object, schema.Object, sessions.Object,
-            Mock.Of<ICleanupWorkingSetRepository>(), Mock.Of<ICleanupDataRepository>(), Mock.Of<ICleanupDbErrors>());
+            Mock.Of<ICleanupWorkingSetRepository>(), Mock.Of<ICleanupDataRepository>(), Mock.Of<ICleanupDbErrors>(), Mock.Of<ICleanupMaintenanceRepository>());
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => executor.ExecuteAsync("unused", Introspection(), Plan(), Profile(), false, false, true, CancellationToken.None));
 
@@ -68,7 +69,7 @@ public sealed class CleanupRunOwnershipTests
     public async Task ARefusedRunDoesNotReportSuccess(string status)
     {
         var fixture = new Desktop();
-        fixture.Executor.Setup(e => e.ExecuteAsync(It.IsAny<string>(), It.IsAny<SchemaIntrospectionResult>(), It.IsAny<CleanupPlan>(), It.IsAny<CleanupProfile>(), false, false, It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+        fixture.Executor.Setup(e => e.ExecuteAsync(It.IsAny<string>(), It.IsAny<SchemaIntrospectionResult>(), It.IsAny<CleanupPlan>(), It.IsAny<CleanupProfile>(), false, false, It.IsAny<bool>(), It.IsAny<CancellationToken>(), It.IsAny<Action<string>?>()))
             .ReturnsAsync(new CleanupRunResult(Guid.Empty, "A", "profile", false, DateTimeOffset.Now, DateTimeOffset.Now, status, 0, 0, 0, 0, [], [], ["another cleanup holds the cleanup lock; wait for it to finish"]));
 
         await fixture.ViewModel.RunCleanupCommand.ExecuteAsync(null);

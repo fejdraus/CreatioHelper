@@ -526,6 +526,10 @@
                                 ToolTip.Tip="Ask the run to stop. It stops between steps, so a statement already running in the database finishes first, and on a table of tens of millions of rows that can take a long time. The rows already deleted stay deleted"/>
                         <Button Content="Load plan" Command="{Binding ContinueCleanupCommand}" IsVisible="{Binding CanContinueCleanup}"
                                 ToolTip.Tip="Take the plan the last run was executed with from the journal of this database, instead of walking the schema again. An unfinished run carries on from the step it stopped at; a finished one starts over"/>
+                        <Button Content="Options..." Click="CleanupOptions_Click" IsEnabled="{Binding IsIdle}"
+                                ToolTip.Tip="What the cleanup empties beyond the chosen sections, what runs after it (shrink, index rebuild) and what happens to Service Broker"/>
+                        <Button Content="Stop after-cleanup steps" Command="{Binding RunAfterCleanupStepsNowCancelCommand}" IsVisible="{Binding RunAfterCleanupStepsNowCommand.IsRunning}"
+                                ToolTip.Tip="Ask the steps after the cleanup to stop. A shrink or a rebuild already running in the database is stopped where it is; what already finished stays done"/>
                         <Button Content="Cancel cleanup" Command="{Binding ResetRunStateCommand}" IsVisible="{Binding CanResetRun}"
                                 ToolTip.Tip="The database still holds a run that no one is executing: mark it as cancelled so a new run can start from the beginning. Use it after the application died mid-run"/>
                         <CheckBox Content="I understand the risk" ToolTip.Tip="The cleanup deletes rows for good: there is no undo, so the database must be a copy or have a backup you can return to." IsChecked="{Binding ConfirmExecute, Mode=TwoWay}" IsEnabled="{Binding IsIdle}" VerticalAlignment="Center"/>
@@ -585,23 +589,10 @@
                     <TabControl Grid.Row="1" Padding="0" SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}">
                         <TabItem Header="Sections">
                             <Grid Margin="0,4,0,0" RowDefinitions="Auto,*">
-                                <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,*">
+                                <Grid Grid.Row="0" Margin="0,0,0,6" ColumnDefinitions="Auto,*">
                                     <TextBox Grid.Column="0" Width="200" PlaceholderText="search sections"
-                                             Text="{Binding SectionFilter, Mode=TwoWay}" VerticalAlignment="Center"/>
-                                    <CheckBox Grid.Column="1" Margin="8,0" Content="only sections that hold rows"
-                                              IsChecked="{Binding ShowOnlySectionsWithRows, Mode=TwoWay}" VerticalAlignment="Center"/>
-                                    <CheckBox Grid.Column="2" Margin="8,0" Content="empty journals"
-                                              IsChecked="{Binding EmptyLogTables, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
-                                              ToolTip.Tip="Empty every table classified as a journal, whatever the chosen sections are. See the Class and Rule columns on the Tables tab"/>
-                                    <CheckBox Grid.Column="3" Margin="8,0" Content="empty process state"
-                                              IsChecked="{Binding EmptyProcessState, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
-                                              ToolTip.Tip="Empty every table that holds the state of process instances, whatever the chosen sections are"/>
-                                    <CheckBox Grid.Column="4" Margin="8,0" Content="collect orphans"
-                                              IsChecked="{Binding CollectOrphans, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
-                                              ToolTip.Tip="Repair references that were already broken before this cleanup: delete rows whose parent is gone, clear dangling references and move the author of orphaned rows to the chosen target"/>
-                                    <CheckBox Grid.Column="5" Margin="8,0" Content="count orphans before and after"
-                                              IsChecked="{Binding CountOrphansAroundTheRun, Mode=TwoWay}" VerticalAlignment="Center" IsEnabled="{Binding IsIdle}"
-                                              ToolTip.Tip="Count the rows left pointing at nothing before the run starts and after it ends, so the report can say whether their number grew. This reads every foreign key across the whole database twice and takes hours on a large one. Turning it off changes nothing else about the run"/>
+                                             Text="{Binding SectionFilter, Mode=TwoWay}" VerticalAlignment="Center"
+                                             ToolTip.Tip="Sections without rows are shown only while searching"/>
                                 </Grid>
                                 <Border Grid.Row="1" BorderBrush="#D4D4D4" BorderThickness="1" CornerRadius="5" Padding="5">
                                     <DataGrid x:Name="SectionsGrid" ItemsSource="{Binding VisibleSectionRows}" SelectedItem="{Binding SelectedSection, Mode=TwoWay}" AutoGenerateColumns="False" IsReadOnly="False" CanUserSortColumns="True" CanUserResizeColumns="True">

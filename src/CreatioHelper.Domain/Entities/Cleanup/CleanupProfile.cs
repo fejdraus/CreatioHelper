@@ -15,4 +15,5 @@ public sealed record CleanupProfile(
     IReadOnlyDictionary<string, string>? RepointTargets = null,
     IReadOnlyList<string>? DeclaredLogTables = null,
     Guid? SettingsProfileId = null,
-    bool CountOrphansAroundTheRun = true);
+    CleanupAfterRun AfterRun = CleanupAfterRun.Nothing,
+    CleanupBrokerChoice Broker = CleanupBrokerChoice.Leave);

@@ -125,8 +125,6 @@ public sealed partial class CleanupViewModel : ObservableObject
     [ObservableProperty]
     private int _untouchedSystemTables;
 
-    [ObservableProperty]
-    private bool _showOnlySectionsWithRows = true;
 
     [ObservableProperty]
     private string _sectionFilter = string.Empty;
@@ -253,6 +251,15 @@ public sealed partial class CleanupViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(ProgressValue))]
     private double _runProgress;
 
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowProgressBar))]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
+    private bool _isMaintaining;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ProgressValue))]
+    private double _maintenanceProgress;
+
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanRunCleanup))]
@@ -307,15 +314,21 @@ public sealed partial class CleanupViewModel : ObservableObject
     }
 
     [ObservableProperty]
-    private bool _countOrphansAroundTheRun = true;
+    private CleanupAfterRun _afterRun = CleanupAfterRun.Nothing;
 
-    partial void OnCountOrphansAroundTheRunChanged(bool value)
+    [ObservableProperty]
+    private CleanupBrokerChoice _broker = CleanupBrokerChoice.Leave;
+
+    partial void OnAfterRunChanged(CleanupAfterRun value)
     {
-        MarkOptionTouched("CountOrphansAroundTheRun");
-        MarkDecisionsChanged();
-        Report(value
-            ? "the run counts the rows left pointing at nothing before it starts and after it ends, so the report can say whether their number grew: on a large database this reads every foreign key twice and can take hours"
-            : "the run does not count the rows left pointing at nothing: it starts sooner and ends sooner, and the report cannot say whether their number grew");
+        MarkOptionTouched(CleanupMaintenanceChoices.AfterRunOption);
+        Report($"after the cleanup: {CleanupMaintenanceChoices.NameOf(value)}");
+    }
+
+    partial void OnBrokerChanged(CleanupBrokerChoice value)
+    {
+        MarkOptionTouched(CleanupMaintenanceChoices.BrokerOption);
+        Report($"Service Broker after the cleanup: {CleanupMaintenanceChoices.NameOf(value)}");
     }
 
     [ObservableProperty]
@@ -336,9 +349,9 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public ObservableCollection<string> ExecutionLog { get; } = new();
 
-    public bool ShowProgressBar => IsBuilding || IsRunning || HasLiveRunElsewhere;
+    public bool ShowProgressBar => IsBuilding || IsRunning || IsMaintaining || HasLiveRunElsewhere;
 
-    public double ProgressValue => IsBuilding ? BuildProgress : RunProgress;
+    public double ProgressValue => IsBuilding ? BuildProgress : IsMaintaining ? MaintenanceProgress : RunProgress;
 
     public IReadOnlyList<string> KeepChoices { get; } = CleanupKeepText.Choices;
 
@@ -763,7 +776,7 @@ public sealed partial class CleanupViewModel : ObservableObject
         }
 
         _sectionsStale = false;
-        var wanted = (ShowOnlySectionsWithRows && string.IsNullOrWhiteSpace(SectionFilter)
+        var wanted = (string.IsNullOrWhiteSpace(SectionFilter)
                 ? SectionRows.Where(r => r.Rows > 0)
                 : SectionRows)
             .Where(r => Matches(SectionFilter, r.Table, r.Captions, r.Marks, r.Reach))
@@ -2209,7 +2222,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             ["EmptyLogTables"] = EmptyLogTables ? "1" : "0",
             ["EmptyProcessState"] = EmptyProcessState ? "1" : "0",
             ["CollectOrphans"] = CollectOrphans ? "1" : "0",
-            ["CountOrphansAroundTheRun"] = CountOrphansAroundTheRun ? "1" : "0",
+            [CleanupMaintenanceChoices.AfterRunOption] = CleanupMaintenanceChoices.NameOf(AfterRun),
+            [CleanupMaintenanceChoices.BrokerOption] = CleanupMaintenanceChoices.NameOf(Broker),
             [ChosenProfileOption] = _appliedProfileId == Guid.Empty ? string.Empty : _appliedProfileId.ToString()
         };
         if (CleanupRowFilter.FromOptions(_rememberedOptions) is not null)
@@ -2240,9 +2254,14 @@ public sealed partial class CleanupViewModel : ObservableObject
             EmptyProcessState = state == "1";
         }
 
-        if (options.TryGetValue("CountOrphansAroundTheRun", out var counting))
+        if (options.TryGetValue(CleanupMaintenanceChoices.AfterRunOption, out var afterRun) && CleanupMaintenanceChoices.ParseAfterRun(afterRun) is { } storedAfterRun)
         {
-            CountOrphansAroundTheRun = counting != "0";
+            AfterRun = storedAfterRun;
+        }
+
+        if (options.TryGetValue(CleanupMaintenanceChoices.BrokerOption, out var broker) && CleanupMaintenanceChoices.ParseBroker(broker) is { } storedBroker)
+        {
+            Broker = storedBroker;
         }
 
         if (options.TryGetValue("CollectOrphans", out var orphans))
@@ -2356,11 +2375,6 @@ public sealed partial class CleanupViewModel : ObservableObject
 
     public IReadOnlyList<string> DateConditions => CleanupRowFilterText.Operators;
 
-
-    partial void OnShowOnlySectionsWithRowsChanged(bool value)
-    {
-        RefreshVisibleSections();
-    }
 
     partial void OnSectionFilterChanged(string value)
     {
@@ -3890,7 +3904,8 @@ public sealed partial class CleanupViewModel : ObservableObject
         EmptyLogTables = false;
         EmptyProcessState = false;
         CollectOrphans = false;
-        CountOrphansAroundTheRun = true;
+        AfterRun = CleanupAfterRun.Nothing;
+        Broker = CleanupBrokerChoice.Leave;
         GeneralConditionWarning = null;
         SelectedSettingsProfile = null;
         SettingsProfiles.Clear();
@@ -3924,6 +3939,95 @@ public sealed partial class CleanupViewModel : ObservableObject
         Report(added == 0
             ? "nothing added: those records are already on the keep list"
             : $"{added} record(s) added to the keep list; build the plan again to hold them back");
+    }
+
+    public async Task<CleanupBrokerState?> ReadBrokerStateAsync()
+    {
+        string? connectionString = TryGetConnectionString(true);
+        if (connectionString is null)
+        {
+            return null;
+        }
+
+        return await _executor.ReadBrokerStateAsync(connectionString, CancellationToken.None);
+    }
+
+    public void ApplyOptions(CleanupOptionsChoice choice)
+    {
+        EmptyLogTables = choice.EmptyJournals;
+        EmptyProcessState = choice.EmptyProcessState;
+        CollectOrphans = choice.CollectOrphans;
+        AfterRun = choice.AfterRun;
+        Broker = choice.Broker;
+    }
+
+    [RelayCommand(IncludeCancelCommand = true)]
+    private async Task RunAfterCleanupStepsNowAsync(CancellationToken cancellationToken)
+    {
+        if (IsBusy || IsRunning || IsPreparing)
+        {
+            return;
+        }
+
+        string? connectionString = TryGetConnectionString();
+        if (connectionString is null)
+        {
+            return;
+        }
+
+        if (AfterRun == CleanupAfterRun.Nothing)
+        {
+            Report("nothing is chosen to run after the cleanup: pick a step in Options first");
+            return;
+        }
+
+        IsBusy = true;
+        MaintenanceProgress = 0;
+        IsMaintaining = true;
+        RunReport.Clear();
+        var started = DateTimeOffset.Now;
+        try
+        {
+            var broker = CleanupMaintenanceChoices.EffectiveBroker(AfterRun, Broker);
+            Report($"running the steps after the cleanup on {DatabaseName}: {CleanupMaintenanceChoices.NameOf(AfterRun)}, Service Broker: {CleanupMaintenanceChoices.NameOf(broker)}");
+            var result = await _executor.MaintainAsync(connectionString, AfterRun, broker, Report, cancellationToken,
+                value => Avalonia.Threading.Dispatcher.UIThread.Post(() => MaintenanceProgress = value));
+            RunReport.Add($"steps after the cleanup on {DatabaseName}: {result.Status} in {(DateTimeOffset.Now - started).TotalMinutes:N1} min");
+            RunReport.Add(string.Empty);
+            foreach (string note in result.Notes)
+            {
+                RunReport.Add(note);
+            }
+
+            if (result.Status is CleanupRunStatus.LogNotSimple or CleanupRunStatus.DatabaseBusy or CleanupRunStatus.UnsupportedEngine)
+            {
+                string reason = string.Join("; ", result.Notes);
+                Report($"the steps after the cleanup did not start ({result.Status}): {reason}");
+                if (result.Status == CleanupRunStatus.LogNotSimple)
+                {
+                    await _dialogs.ErrorAsync("The database is not in SIMPLE recovery", reason + ".");
+                }
+
+                return;
+            }
+
+            Report($"the steps after the cleanup finished: {result.Status}");
+        }
+        catch (OperationCanceledException)
+        {
+            Report("the steps after the cleanup were stopped by the owner; what already ran stays done");
+            RunReport.Add("the steps after the cleanup were stopped by the owner; what already ran stays done, the Execution log shows how far they got");
+        }
+        catch (Exception ex)
+        {
+            Report("the steps after the cleanup stopped: " + ex.Message);
+            RunReport.Add("the steps after the cleanup stopped: " + ex.Message);
+        }
+        finally
+        {
+            IsMaintaining = false;
+            IsBusy = false;
+        }
     }
 
     [RelayCommand(IncludeCancelCommand = true)]
@@ -4004,16 +4108,10 @@ public sealed partial class CleanupViewModel : ObservableObject
             string? logRisk = await _executor.DescribeTransactionLogRiskAsync(connectionString, cancellationToken);
             if (logRisk is not null)
             {
-                Report(logRisk);
-                bool carryOn = await _dialogs.ConfirmAsync(
-                    "The transaction log can fill up",
-                    logRisk + ". Start the cleanup anyway? Switch the database to SIMPLE recovery, or make sure log backups run while the cleanup runs, and start it again.");
-                if (!carryOn)
-                {
-                    Report("the cleanup did not start: switch the database to SIMPLE recovery, or keep log backups running, then run it again");
-                    ConfirmExecute = false;
-                    return;
-                }
+                Report($"cleanup did not start ({CleanupRunStatus.LogNotSimple}): {logRisk}");
+                ConfirmExecute = false;
+                await _dialogs.ErrorAsync("The database is not in SIMPLE recovery", logRisk + ".");
+                return;
             }
 
             if (!await StopSiteAsync())
@@ -4100,7 +4198,8 @@ public sealed partial class CleanupViewModel : ObservableObject
             CleanupRunResult result;
             try
             {
-                result = await _executor.ExecuteAsync(connectionString, _introspection, _plan, _profile, false, false, resume, cancellationToken);
+                var profile = _profile with { AfterRun = AfterRun, Broker = CleanupMaintenanceChoices.EffectiveBroker(AfterRun, Broker) };
+                result = await _executor.ExecuteAsync(connectionString, _introspection, _plan, profile, false, false, resume, cancellationToken, Report);
             }
             finally
             {
@@ -4118,10 +4217,17 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
 
             await FlushRunLogAsync(true);
-            HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict);
+            if (result.Status != CleanupRunStatus.LogNotSimple)
+            {
+                HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict);
+            }
+            else if (result.RunId != Guid.Empty)
+            {
+                HasOpenRun = false;
+            }
             ConfirmExecute = false;
 
-            if (result.Status is CleanupRunStatus.RunInProgress or CleanupRunStatus.DatabaseBusy)
+            if (result.Status is CleanupRunStatus.RunInProgress or CleanupRunStatus.DatabaseBusy or CleanupRunStatus.LogNotSimple)
             {
                 string reason = result.Notes.Count > 0
                     ? string.Join("; ", result.Notes)
@@ -4537,7 +4643,8 @@ public sealed partial class CleanupViewModel : ObservableObject
                 .ToDictionary(group => group.Key, group => group.First().Id.ToString(), StringComparer.OrdinalIgnoreCase),
             _declaredLogs.ToList(),
             _appliedProfileId == Guid.Empty ? null : _appliedProfileId,
-            CountOrphansAroundTheRun);
+            AfterRun,
+            CleanupMaintenanceChoices.EffectiveBroker(AfterRun, Broker));
     }
 }
 
