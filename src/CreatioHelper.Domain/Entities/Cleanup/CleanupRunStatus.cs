@@ -29,4 +29,6 @@ public static class CleanupRunStatus
     public const string KeepConflict = "keep-conflict";
 
     public const string LogNotSimple = "log-not-simple";
+
+    public const string KeyBlocksDelete = "key-blocks-delete";
 }

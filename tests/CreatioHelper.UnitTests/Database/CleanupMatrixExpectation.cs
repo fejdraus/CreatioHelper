@@ -278,7 +278,7 @@ internal sealed class MatrixExpectation
             return (string?)row.Source.Extra[link.KindColumn] == link.Parent;
         }
 
-        return table != "SysAdminUnit" || link.Column != "ContactId" || (int)row.Source.Extra["SysAdminUnitTypeValue"]! == 4;
+        return table != "SysAdminUnit" || link.Column != "ContactId" || (int)row.Source.Extra["SysAdminUnitTypeValue"]! is 4 or 5;
     }
 
     private void Calculate()
@@ -563,7 +563,7 @@ internal sealed class MatrixExpectation
 
     private bool IsTakenWhole(string table, MatrixExpectedRow row)
     {
-        return EmptiedWhole.Contains(table) && (table != "SysAdminUnit" || IsRoot(table) || _settings.ActionOf(table) == CleanupOverrideAction.Empty || (int)row.Source.Extra["SysAdminUnitTypeValue"]! == 4);
+        return EmptiedWhole.Contains(table) && (table != "SysAdminUnit" || IsRoot(table) || _settings.ActionOf(table) == CleanupOverrideAction.Empty || (int)row.Source.Extra["SysAdminUnitTypeValue"]! is 4 or 5);
     }
 
     private bool HangsOnAParentWithoutItsData(MatrixTable table, MatrixExpectedRow row)

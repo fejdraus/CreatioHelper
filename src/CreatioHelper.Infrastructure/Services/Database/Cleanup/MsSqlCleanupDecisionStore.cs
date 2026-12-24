@@ -11,6 +11,7 @@ namespace CreatioHelper.Infrastructure.Services.Database.Cleanup;
 
 public sealed class MsSqlCleanupDecisionStore : ICleanupDecisionStore
 {
+    private const int ReasonLength = 1000;
     private const string Schema = @"
 IF OBJECT_ID('_ch_cleanup_decision') IS NULL
 CREATE TABLE _ch_cleanup_decision (
@@ -362,11 +363,16 @@ VALUES (@table, @id, @name, @reason, @keep, @released, @target, SYSDATETIME());"
         command.Parameters.AddWithValue("@table", table);
         command.Parameters.AddWithValue("@id", id);
         command.Parameters.AddWithValue("@name", (object?)name ?? DBNull.Value);
-        command.Parameters.AddWithValue("@reason", (object?)reason ?? DBNull.Value);
+        command.Parameters.AddWithValue("@reason", (object?)FitReason(reason) ?? DBNull.Value);
         command.Parameters.AddWithValue("@keep", keepLinkedData);
         command.Parameters.AddWithValue("@released", released);
         command.Parameters.AddWithValue("@target", repointTarget);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string? FitReason(string? reason)
+    {
+        return reason is { Length: > ReasonLength } ? reason[..(ReasonLength - 1)] + "…" : reason;
     }
 
     private static async Task<SqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)

@@ -142,6 +142,11 @@ internal sealed class CleanupSyntheticDataRepository : ICleanupDataRepository
         return _inner.CountDanglingReferencesAsync(session, change, cancellationToken);
     }
 
+    public Task<long> CountStayingRowsPointingAtGoingRowsAsync(ICleanupDbSession session, string table, CleanupTableStay? rows, string column, CleanupTableStay parent, CancellationToken cancellationToken = default)
+    {
+        return _inner.CountStayingRowsPointingAtGoingRowsAsync(session, table, rows, column, parent, cancellationToken);
+    }
+
     public Task<(long Deleted, long WereStaying)> DeleteRowsPointingAtGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay rows, string column, CleanupTableStay parent, IReadOnlyList<string> sparedIds, CancellationToken cancellationToken = default)
     {
         return _inner.DeleteRowsPointingAtGoingRowsAsync(session, transaction, rows, column, parent, sparedIds, cancellationToken);

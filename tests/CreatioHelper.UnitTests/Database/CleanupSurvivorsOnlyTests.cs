@@ -244,15 +244,18 @@ public sealed class CleanupSurvivorsOnlyTests
         var plan = await db.PlanAsync(db.Step(1, db.Child) with { RowFilter = filter, HasCreatedOnColumn = true }, db.Step(2, db.Parent));
         if (stopped)
         {
-            var breaking = db.Executor(data: CleanupBreakingCall<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), nameof(ICleanupDataRepository.CountTableRowsAsync), 1));
+            var breaking = db.Executor(data: CleanupBreakingCall<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), nameof(ICleanupDataRepository.CountStayingRowsPointingAtGoingRowsAsync), 1));
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await db.ExecuteAsync(plan, executor: breaking));
         }
 
-        await db.ExecuteAsync(plan);
+        var result = await db.ExecuteAsync(plan);
 
-        Assert.Equal("2", await NumbersAsync(db, db.Child));
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal("1,2", await NumbersAsync(db, db.Child));
+        Assert.Equal("1,2,3", await NumbersAsync(db, db.Parent));
         Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] c JOIN [{db.Parent}] p ON p.Id = c.ParentId AND p.Number = 2"));
         Assert.Equal(0, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_materialized WHERE Stage = 'lost'"));
+        Assert.Contains(result.Notes, note => note.Contains($"{db.Child}.ParentId -> {db.Parent}: 1 row(s)", StringComparison.Ordinal));
     }
 
     [SkippableFact]

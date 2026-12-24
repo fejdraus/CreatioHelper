@@ -211,7 +211,7 @@ public sealed class CleanupLoopTests
     [SkippableTheory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ARowOfAnotherTableThatPointsAtALoopIsResolvedLikeAnyConflict(bool isProtected)
+    public async Task ARowOfAnotherTableThatPointsAtALoopStopsTheRunLikeAnyConflict(bool isProtected)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         string chain = await CreateAsync(db, "1>2,2>2,3>3,4>5,5>4,6>4", true);
@@ -225,9 +225,10 @@ public sealed class CleanupLoopTests
 
         var result = await EmptyAsync(db, chain, "1");
 
-        Assert.True(result.Status == "done", string.Join("; ", result.Steps.Select(step => step.Message).Concat(result.Notes)));
-        Assert.Equal("1>2,2>2", await LinksAsync(db, chain));
-        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{holder}] WHERE Number IN (1, 4)"));
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal("1>2,2>2,3>3,4>5,5>4,6>4", await LinksAsync(db, chain));
+        Assert.Equal(3, await db.NumberAsync($"SELECT COUNT(*) FROM [{holder}]"));
+        Assert.Contains(result.Notes, note => note.Contains($"{holder}.ChainId -> {chain}: 1 row(s)", StringComparison.Ordinal));
     }
 
     [SkippableTheory]
@@ -243,7 +244,7 @@ public sealed class CleanupLoopTests
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         string chain = await CreateAsync(db, "1>2,2>,3>,4>3", false);
-        string holder = await AddHolderAsync(db, chain, nullable, rule, nullable == "NULL" ? "1>1,2>2,3>3,5>" : "1>1,2>2,3>3");
+        string holder = await AddHolderAsync(db, chain, nullable, rule, nullable == "NULL" ? "1>1,2>2,3>3,5>" : rule.Length == 0 ? "1>1,2>2" : "1>1,2>2,3>3");
         var kept = new Dictionary<string, IReadOnlyList<string>> { [chain] = [await IdAsync(db, chain, 1)] };
         if (action == CleanupAction.DeleteLinkedRows)
         {
@@ -293,7 +294,7 @@ public sealed class CleanupLoopTests
     }
 
     [SkippableFact]
-    public async Task LoopsAKeptRowOfAnotherTableHoldsAreKeptAndCountedAndTheNextTableIsCleaned()
+    public async Task LoopsAKeptRowOfAnotherTableHoldsRefuseTheRunBeforeAnyTableIsCleaned()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         string chain = await CreateAsync(db, "1>2,2>2,3>3,4>5,5>4,6>4", true);
@@ -302,6 +303,7 @@ public sealed class CleanupLoopTests
         string owner = db.Extra("owner");
         await db.SqlAsync($"CREATE TABLE [{owner}] (Id uniqueidentifier NOT NULL PRIMARY KEY, Number int NOT NULL); INSERT INTO [{owner}] (Id, Number) VALUES (NEWID(), 1); ALTER TABLE [{holder}] ADD OwnerId uniqueidentifier NULL REFERENCES [{owner}](Id);");
         await db.SqlAsync($"UPDATE [{holder}] SET OwnerId = (SELECT Id FROM [{owner}]) WHERE Number = 9");
+        long parents = await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]");
 
         var result = await db.ExecuteAsync(
             await db.PlanAsync(
@@ -311,11 +313,11 @@ public sealed class CleanupLoopTests
                 db.Step(4, db.Parent)),
             db.Profile(new Dictionary<string, IReadOnlyList<string>> { [chain] = [await IdAsync(db, chain, 1)], [holder] = [await IdAsync(db, holder, 4)] }));
 
-        Assert.Equal("failed", result.Status);
-        Assert.Equal("1>2,2>2,3>3,4>5,5>4", await LinksAsync(db, chain));
-        Assert.Equal("4>4", await HoldersAsync(db, holder, chain));
-        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
-        Assert.Contains(result.Notes, note => note.StartsWith($"WARNING: rows that should have gone are left in 1 table(s): {chain}: 3 row(s)", StringComparison.Ordinal));
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal("1>2,2>2,3>3,4>5,5>4,6>4", await LinksAsync(db, chain));
+        Assert.Equal("4>4,9>1", await HoldersAsync(db, holder, chain));
+        Assert.Equal(parents, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Contains(result.Notes, note => note.Contains($"{holder}.ChainId -> {chain}: 1 row(s)", StringComparison.Ordinal));
         Assert.Equal(0, await db.NumberAsync("SELECT COUNT(*) FROM sys.foreign_keys WHERE is_not_trusted = 1 OR is_disabled = 1"));
     }
 

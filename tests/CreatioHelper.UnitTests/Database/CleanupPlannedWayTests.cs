@@ -2,6 +2,7 @@ using CreatioHelper.Domain.Entities;
 using CreatioHelper.Domain.Entities.Cleanup;
 using CreatioHelper.Domain.Enums;
 using CreatioHelper.Infrastructure.Services.Database.Cleanup;
+using CreatioHelper.Infrastructure.Services.Database.Cleanup.Repositories;
 using Xunit;
 
 namespace CreatioHelper.Tests.Database;
@@ -47,6 +48,79 @@ public sealed class CleanupPlannedWayTests
         Assert.All(deletes.Where(step => !step.Reason.StartsWith("a second pass", StringComparison.Ordinal)), step => Assert.Contains("the way the table is emptied is chosen when the run reaches it, by the share of rows that stay", step.Reason, StringComparison.Ordinal));
         Assert.All(plan.Steps, step => Assert.DoesNotContain(OldNames, name => step.Reason.Contains(name, StringComparison.OrdinalIgnoreCase)));
         Assert.All(plan.Warnings, warning => Assert.DoesNotContain(OldNames, name => warning.Contains(name, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    [Theory]
+    [InlineData("one column")]
+    [InlineData("two columns")]
+    [InlineData("cascade")]
+    public void AKeyWithoutAStepIsNamedForWhatTheRunDoesWithIt(string key)
+    {
+        List<CleanupForeignKeyInfo> keys = key switch
+        {
+            "one column" => [new("FK_InvoicePart_Invoice", "InvoicePart", "InvoiceId", "Invoice", "Id", "NO_ACTION", false, false, false, false)],
+            "two columns" =>
+            [
+                new("FK_InvoicePart_Invoice", "InvoicePart", "InvoiceId", "Invoice", "Id", "NO_ACTION", false, false, false, false),
+                new("FK_InvoicePart_Invoice", "InvoicePart", "InvoiceNumber", "Invoice", "Number", "NO_ACTION", false, false, false, false)
+            ],
+            _ => [new("FK_InvoicePart_Invoice", "InvoicePart", "InvoiceId", "Invoice", "Id", "CASCADE", false, false, false, false)]
+        };
+        var introspection = new SchemaIntrospectionResult("TestDb", "16.0", DateTimeOffset.UnixEpoch, "fingerprint",
+            CreatioProductInfo.Unknown, null,
+            [new("Invoice", 10, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true),
+             new("InvoicePart", 10, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true)],
+            [], keys,
+            [], [new("InvoicePart", "InvoiceId", false, "Invoice", GuidColumnResolution.ForeignKey)], [], [],
+            new(0, 0, 0, 0), new(0, 0, 0, 0), [], CleanupEngineCapabilities.ForMsSql("16.0", "Enterprise"));
+        var profile = new CleanupProfile("test", ["Invoice"], new Dictionary<string, IReadOnlyList<string>>(),
+            new Dictionary<string, IReadOnlyList<string>>(),
+            new Dictionary<string, CleanupTableOverride> { ["InvoicePart"] = new("InvoicePart", null, CleanupOverrideAction.Keep) },
+            false, false, false, 0);
+
+        var plan = new CleanupPlanner().BuildPlan(introspection,
+            [new("Invoice", CleanupTableClass.Business, "test", "root"), new("InvoicePart", CleanupTableClass.Business, "test", "a part")], profile, null);
+
+        var named = plan.Warnings.Where(warning => warning.Contains("InvoicePart.InvoiceId -> Invoice", StringComparison.Ordinal)).ToList();
+        Assert.All(plan.Warnings, warning => Assert.DoesNotContain("NOT EXECUTABLE", warning, StringComparison.Ordinal));
+        switch (key)
+        {
+            case "one column":
+                string checkedKey = Assert.Single(named);
+                Assert.Equal($"1 enabled foreign key(s) point at records this run deletes and no step of the plan covers them. The run checks them against the data before anything is deleted: if rows that stay point at records that go, nothing is deleted and the run is refused with {CleanupRunStatus.KeyBlocksDelete}: InvoicePart.InvoiceId -> Invoice", checkedKey);
+                break;
+            case "two columns":
+                string uncheckedKey = Assert.Single(named);
+                Assert.Equal("WARNING: 1 enabled foreign key column(s) point at records this run deletes and no step of the plan covers them, and they are not checked before the run because the key has several columns: if rows that stay point at records that go, the server refuses the delete during the run and the run stops halfway. Keep the records these rows point at, or mark the tables these rows are in to be cleaned, then build the plan again: InvoicePart.InvoiceId -> Invoice", uncheckedKey);
+                break;
+            default:
+                Assert.Empty(named);
+                break;
+        }
+    }
+
+    [Fact]
+    public void AKeyCoveredOnlyByStepsTheRunDoesNotCountAsCoveringIsNamedAsChecked()
+    {
+        var introspection = new SchemaIntrospectionResult("TestDb", "16.0", DateTimeOffset.UnixEpoch, "fingerprint",
+            CreatioProductInfo.Unknown, null,
+            [new("Contact", 10, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true),
+             new("SysAdminUnit", 10, 1, true, false, true, true, true, true, DateTime.UnixEpoch, true)],
+            [], [new("FK_SysAdminUnit_Contact", "SysAdminUnit", "ContactId", "Contact", "Id", "NO_ACTION", false, false, true, false)],
+            [new("TR_SysAdminUnit_Guard", "SysAdminUnit", false, false, true, false, false, "IF UPDATE(ContactId) RAISERROR('the contact must not change', 16, 1)")],
+            [new("SysAdminUnit", "ContactId", true, "Contact", GuidColumnResolution.ForeignKey)], [], [],
+            new(0, 0, 0, 0), new(0, 0, 0, 0), [], CleanupEngineCapabilities.ForMsSql("16.0", "Enterprise"));
+        var profile = new CleanupProfile("test", ["Contact"], new Dictionary<string, IReadOnlyList<string>>(),
+            new Dictionary<string, IReadOnlyList<string>>(), new Dictionary<string, CleanupTableOverride> { ["SysAdminUnit"] = new("SysAdminUnit", null, CleanupOverrideAction.Clean) }, false, false, false, 0);
+
+        var plan = new CleanupPlanner().BuildPlan(introspection,
+            [new("Contact", CleanupTableClass.Business, "test", "root"), new("SysAdminUnit", CleanupTableClass.Business, "test", "users")], profile, null);
+
+        var onTheKey = plan.Steps.Where(step => step.Table == "SysAdminUnit" && step.Column == "ContactId").ToList();
+        Assert.NotEmpty(onTheKey);
+        Assert.All(onTheKey, step => Assert.NotNull(step.FilterColumn));
+        Assert.Contains(plan.Warnings, warning => warning.StartsWith("1 enabled foreign key(s) point at records this run deletes", StringComparison.Ordinal)
+            && warning.EndsWith(": SysAdminUnit.ContactId -> Contact", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -97,6 +171,23 @@ public sealed class CleanupPlannedWayTests
         Assert.NotNull(stored);
         Assert.Equal(["SingleStatement", "ChosenAtRunTime", "ChosenAtRunTime"], stored!.Plan.Steps.Select(step => step.Strategy.ToString()));
         Assert.Equal(1, await db.NumberAsync("SELECT COUNT(*) FROM _ch_cleanup_run WHERE ProfileJson LIKE '%ReloadMaxSurvivorRows%'"));
+    }
+
+    [SkippableFact]
+    public async Task APlanStoredInAJournalWithoutTheTableOfPreparedSetsIsRead()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        var plan = await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent));
+        await db.Executor().StorePlanAsync(db.ConnectionString, plan, db.Profile(), db.Token);
+        await db.SqlAsync("DROP TABLE _ch_cleanup_materialized");
+        var journal = new MsSqlCleanupJournalRepository();
+
+        var stored = await db.Executor().ReadLastPlanAsync(db.ConnectionString, db.Token);
+
+        Assert.NotNull(stored);
+        Assert.Equal(2, stored!.Plan.Steps.Count);
+        Assert.Empty(await journal.ReadLostRowsAsync(db.Session, stored.RunId, db.Token));
+        Assert.Empty(await journal.ReadTableStaysAsync(db.Session, stored.RunId, db.Token));
     }
 
     [SkippableFact]

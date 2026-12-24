@@ -28,6 +28,7 @@ public sealed class CleanupSurvivors
         CleanupPlan plan,
         CleanupProfile profile,
         SchemaIntrospectionResult introspection,
+        bool nothingDeletedYet,
         CancellationToken cancellationToken)
     {
         var notes = new List<string>();
@@ -162,6 +163,11 @@ public sealed class CleanupSurvivors
             }
 
             await _sets.ReleaseSetAsync(session, CleanupSetKind.KeepWithoutData, string.Empty, cancellationToken);
+            refusal = nothingDeletedYet ? await KeyThatBlocksAsync(session, plan, introspection, present, stays, cancellationToken) : null;
+            if (refusal is not null)
+            {
+                notes.Add(refusal.Reason);
+            }
         }
 
         if (searchedFromParents > 0)
@@ -172,6 +178,49 @@ public sealed class CleanupSurvivors
         var size = await _sets.MeasureStaySetsAsync(session, cancellationToken);
         notes.Add(Describe(stays.Values, size));
         return new CleanupSurvivorsResult(stays, size.Rows, notes, refusal);
+    }
+
+    private async Task<CleanupRefusal?> KeyThatBlocksAsync(
+        ICleanupDbSession session,
+        CleanupPlan plan,
+        SchemaIntrospectionResult introspection,
+        IReadOnlySet<string> present,
+        IReadOnlyDictionary<string, CleanupTableStay> stays,
+        CancellationToken cancellationToken)
+    {
+        var covered = CleanupCoveredKeys.Of(plan.Steps);
+        var composite = introspection.ForeignKeys
+            .GroupBy(fk => fk.ParentTable + "|" + fk.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(columns => columns.Count() > 1)
+            .Select(columns => columns.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var blocking = new List<string>();
+        foreach (var key in introspection.ForeignKeys
+            .Where(fk => !fk.IsDisabled
+                && string.Equals(fk.DeleteAction, "NO_ACTION", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(fk.ReferencedColumn, "Id", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(fk.ParentTable, fk.ReferencedTable, StringComparison.OrdinalIgnoreCase)
+                && !composite.Contains(fk.ParentTable + "|" + fk.Name)
+                && present.Contains(fk.ParentTable)
+                && !covered.Contains(CleanupCoveredKeys.Key(fk.ParentTable, fk.ParentColumn, fk.ReferencedTable)))
+            .DistinctBy(fk => (fk.ParentTable.ToUpperInvariant(), fk.ParentColumn.ToUpperInvariant(), fk.ReferencedTable.ToUpperInvariant())))
+        {
+            if (!stays.TryGetValue(key.ReferencedTable, out var parent) || parent.Kind == CleanupStayKind.EverythingStays)
+            {
+                continue;
+            }
+
+            long holding = await _data.CountStayingRowsPointingAtGoingRowsAsync(session, key.ParentTable, stays.GetValueOrDefault(key.ParentTable), key.ParentColumn, parent, cancellationToken);
+            if (holding > 0)
+            {
+                blocking.Add($"{key.ParentTable}.{key.ParentColumn} -> {key.ReferencedTable}: {holding:N0} row(s)");
+            }
+        }
+
+        return blocking.Count == 0
+            ? null
+            : new CleanupRefusal(CleanupRunStatus.KeyBlocksDelete,
+                $"nothing was deleted: enabled foreign keys that no step of the plan covers are held by rows that stay and point at records this run deletes, so the server would refuse those deletes halfway through the run: {string.Join("; ", blocking)}. Keep the records these rows point at, or mark the tables these rows are in to be cleaned so their rows go with those records, then build the plan again");
     }
 
     private async Task ProtectAsync(

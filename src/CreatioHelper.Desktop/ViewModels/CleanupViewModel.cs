@@ -2454,10 +2454,6 @@ public sealed partial class CleanupViewModel : ObservableObject
             .Where(table => !_keptBySection.Contains(table))
             .Where(table => !_savedOverrides.TryGetValue(table, out var decided) || decided != CleanupOverrideAction.Keep)
             .ToList();
-        if (chosenRoots.Count == 0)
-        {
-            Report("no section is chosen as a root: tick Delete data on the sections whose data must go. The plan still empties logs and process state, nothing else is deleted");
-        }
 
         foreach (var row in KeepRows)
         {
@@ -2569,6 +2565,11 @@ public sealed partial class CleanupViewModel : ObservableObject
                 var runProfile = _profile;
                 var planProgress = new Progress<double>(value => BuildProgress = 76 + value * 0.21);
                 _plan = await Task.Run(() => _planner.BuildPlan(introspection, classes, runProfile, planProgress), cancellationToken);
+            }
+
+            if (_plan.AcceptedRoots.Count == 0)
+            {
+                Report("no section is accepted as a root: tick Delete data on the sections whose data must go");
             }
 
             BuildProgress = 97;
@@ -4219,7 +4220,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             await FlushRunLogAsync(true);
             if (result.Status != CleanupRunStatus.LogNotSimple)
             {
-                HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict);
+                HasOpenRun = result.Status is not (CleanupRunStatus.Done or CleanupRunStatus.DryRun or CleanupRunStatus.Failed or CleanupRunStatus.KeepConflict or CleanupRunStatus.KeyBlocksDelete);
             }
             else if (result.RunId != Guid.Empty)
             {
@@ -4227,7 +4228,7 @@ public sealed partial class CleanupViewModel : ObservableObject
             }
             ConfirmExecute = false;
 
-            if (result.Status is CleanupRunStatus.RunInProgress or CleanupRunStatus.DatabaseBusy or CleanupRunStatus.LogNotSimple)
+            if (result.Status is CleanupRunStatus.RunInProgress or CleanupRunStatus.DatabaseBusy or CleanupRunStatus.LogNotSimple or CleanupRunStatus.KeyBlocksDelete)
             {
                 string reason = result.Notes.Count > 0
                     ? string.Join("; ", result.Notes)

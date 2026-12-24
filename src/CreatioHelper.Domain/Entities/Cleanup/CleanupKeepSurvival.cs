@@ -20,6 +20,28 @@ public static class CleanupKeepSurvival
             .ToList();
     }
 
+    public static List<CleanupKeepEntry> Merge(IEnumerable<CleanupKeepEntry> entries)
+    {
+        return entries
+            .GroupBy(entry => Key(entry.Table, entry.Id), StringComparer.OrdinalIgnoreCase)
+            .Select(record => record.First() with
+            {
+                Reason = string.Join("; ", record.Select(entry => entry.Reason).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(reason => HeldByConfiguration(reason) ? 0 : 1)),
+                KeepLinkedData = record.All(entry => entry.KeepLinkedData),
+                Mandatory = record.Any(entry => entry.Mandatory),
+                RepointTarget = record.Any(entry => entry.RepointTarget)
+            })
+            .ToList();
+    }
+
+    public static List<CleanupKeepEntry> WithMandatory(
+        IReadOnlyCollection<CleanupKeepEntry> chosen,
+        IEnumerable<CleanupKeepEntry> resolved)
+    {
+        var present = chosen.Select(entry => Key(entry.Table, entry.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return chosen.Concat(resolved.Where(entry => entry.Mandatory && present.Add(Key(entry.Table, entry.Id)))).ToList();
+    }
+
     public static bool Survives(CleanupKeepEntry entry, bool accountStandsAlone)
     {
         return entry.Mandatory

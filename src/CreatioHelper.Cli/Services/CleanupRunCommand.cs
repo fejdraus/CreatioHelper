@@ -98,7 +98,9 @@ public static class CleanupRunCommand
         IReadOnlyList<CleanupKeepEntry> keepEntries;
         if (!string.IsNullOrWhiteSpace(keepFile) && File.Exists(keepFile))
         {
-            keepEntries = await keepStore.LoadAsync(keepFile, cancellationToken);
+            keepEntries = CleanupKeepSurvival.WithMandatory(
+                await keepStore.LoadAsync(keepFile, cancellationToken),
+                await keepResolver.ResolveAsync(resolved, introspection, classes, cancellationToken));
             output.WriteLine($"Keep list loaded from {keepFile}");
         }
         else
@@ -259,7 +261,7 @@ public static class CleanupRunCommand
         long repointedStatements = result.Steps.Count(s => s.Action is "RepointToSupervisor" or "RepointOrphanAuthor" && s.AffectedRows > 0);
         if (clearedRows > 0 || repointedRows > 0)
         {
-            output.WriteLine($"Rows changed rather than deleted, counted once per row: at most {clearedRows:N0} had a dangling reference cleared over {clearedStatements:N0} statement(s), at most {repointedRows:N0} had their author moved to Supervisor over {repointedStatements:N0} statement(s)");
+            output.WriteLine($"Rows changed rather than deleted, summed over statements, so a row changed by several statements counts more than once: at most {clearedRows:N0} had a dangling reference cleared over {clearedStatements:N0} statement(s), at most {repointedRows:N0} had their author moved to Supervisor over {repointedStatements:N0} statement(s)");
         }
 
         output.WriteLine("Invariants:");
@@ -278,8 +280,7 @@ public static class CleanupRunCommand
     {
         return result.Steps
             .Where(s => actions.Contains(s.Action) && s.AffectedRows > 0)
-            .GroupBy(s => s.Table, StringComparer.OrdinalIgnoreCase)
-            .Sum(g => g.Max(s => s.AffectedRows));
+            .Sum(s => s.AffectedRows);
     }
 
     internal static string? ReadDbConnectionString(string configPath)

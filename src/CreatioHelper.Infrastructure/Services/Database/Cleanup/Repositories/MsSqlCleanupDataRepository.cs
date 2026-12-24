@@ -470,13 +470,21 @@ WHERE {PointsAtMissingRow(change)}", cancellationToken);
         return $"{MsSqlCleanupStaySql.ParentIsMissing(orphan, "c")} AND {MsSqlCleanupStaySql.RowStays(change.Rows, "c")}{spared}";
     }
 
+    public async Task<long> CountStayingRowsPointingAtGoingRowsAsync(ICleanupDbSession session, string table, CleanupTableStay? rows, string column, CleanupTableStay parent, CancellationToken cancellationToken = default)
+    {
+        string staying = rows is null ? string.Empty : " AND " + MsSqlCleanupStaySql.RowStays(rows, "c");
+        string holding = $"FROM {Quote(table)} c WHERE c.{Quote(column)} IS NOT NULL AND {MsSqlCleanupStaySql.ParentRowGoes(parent, "c." + Quote(column))}{staying}";
+        if (await CountAsync(session, $"SELECT CONVERT(bigint, CASE WHEN EXISTS (SELECT 1 {holding}) THEN 1 ELSE 0 END)", cancellationToken) == 0)
+        {
+            return 0;
+        }
+
+        return await CountAsync(session, $"SELECT COUNT_BIG(*) {holding}", cancellationToken);
+    }
+
     public async Task<(long Deleted, long WereStaying)> DeleteRowsPointingAtGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay rows, string column, CleanupTableStay parent, IReadOnlyList<string> sparedIds, CancellationToken cancellationToken = default)
     {
-        string pointing = $"c.{Quote(column)} IS NOT NULL AND {MsSqlCleanupStaySql.ParentRowGoes(parent, "c." + Quote(column))}";
-        if (rows.HoldsKeptRows)
-        {
-            pointing += " AND " + MsSqlCleanupStaySql.RowGoes(rows, "c");
-        }
+        string pointing = $"c.{Quote(column)} IS NOT NULL AND {MsSqlCleanupStaySql.ParentRowGoes(parent, "c." + Quote(column))} AND {MsSqlCleanupStaySql.RowGoes(rows, "c")}";
 
         if (sparedIds.Count > 0)
         {

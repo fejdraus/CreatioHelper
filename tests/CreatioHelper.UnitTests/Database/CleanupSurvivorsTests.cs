@@ -695,8 +695,8 @@ public sealed class CleanupSurvivorsTests
         var result = await ResolveAsync(db, [Link(db, 1, db.Child, "ParentId", db.Parent), db.Step(2, db.Parent)]);
 
         Assert.Equal(CleanupStayKind.ByCondition, result.Tables[db.Parent].Kind);
-        Assert.Equal("0,1,2,3,6,8,9", await StayingAsync(db, result, db.Parent));
-        Assert.Equal("0,1,2,3,6,8,9", await StayingAsync(db, result, db.Child));
+        Assert.Equal("0,1,2,3,6,7,8,9", await StayingAsync(db, result, db.Parent));
+        Assert.Equal("0,1,2,3,6,7,8,9", await StayingAsync(db, result, db.Child));
     }
 
     [SkippableFact]
@@ -920,6 +920,7 @@ public sealed class CleanupSurvivorsTests
             await db.PlanAsync([.. steps]),
             profile,
             await db.IntrospectionAsync(),
+            false,
             db.Token);
     }
 

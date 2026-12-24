@@ -134,7 +134,7 @@ public sealed class CleanupCharacterizationTests
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         await db.SeedChildrenAsync(7);
-        var plan = await db.PlanAsync(db.Step(1, db.Parent));
+        var plan = await db.PlanAsync(db.Step(1, db.Parent), db.Step(2, db.Child, CleanupAction.DeleteLinkedRows));
 
         var result = await db.ExecuteAsync(plan);
 
@@ -273,6 +273,74 @@ public sealed class CleanupCharacterizationTests
         Assert.Equal(60000 + 3, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
         Assert.Equal(60000, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}] WHERE ParentId IS NOT NULL AND Number > 0"));
         Assert.Contains(result.Notes, note => note.Contains($"the date condition on {db.Child} holds back ", StringComparison.Ordinal) && note.Contains("row(s) and marks only", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task ReleasingAConflictNeverDeletesARowThatStays()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        string outside = "_ch_it_outside_" + Guid.NewGuid().ToString("N")[..8];
+        await db.SqlAsync($"CREATE TABLE [{outside}] (Id uniqueidentifier NOT NULL PRIMARY KEY DEFAULT NEWID(), ParentId uniqueidentifier NOT NULL REFERENCES [{db.Parent}](Id));");
+        await db.SqlAsync($"INSERT INTO [{outside}] (ParentId) SELECT Id FROM [{db.Parent}] WHERE Number = 1;");
+
+        await using var transaction = await db.Session.BeginTransactionAsync(db.Token);
+        var (deleted, _) = await db.Data.DeleteRowsPointingAtGoingRowsAsync(db.Session, transaction,
+            new CleanupTableStay(outside, CleanupStayKind.EverythingStays), "ParentId", new CleanupTableStay(db.Parent, CleanupStayKind.NothingStays), [], db.Token);
+        await transaction.CommitAsync(db.Token);
+
+        Assert.Equal(0, deleted);
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{outside}]"));
+    }
+
+    [SkippableFact]
+    public async Task ReleasingAConflictDeletesARowThatGoes()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        string outside = "_ch_it_outside_" + Guid.NewGuid().ToString("N")[..8];
+        await db.SqlAsync($"CREATE TABLE [{outside}] (Id uniqueidentifier NOT NULL PRIMARY KEY DEFAULT NEWID(), ParentId uniqueidentifier NOT NULL REFERENCES [{db.Parent}](Id));");
+        await db.SqlAsync($"INSERT INTO [{outside}] (ParentId) SELECT Id FROM [{db.Parent}] WHERE Number = 1;");
+
+        await using var transaction = await db.Session.BeginTransactionAsync(db.Token);
+        var (deleted, _) = await db.Data.DeleteRowsPointingAtGoingRowsAsync(db.Session, transaction,
+            new CleanupTableStay(outside, CleanupStayKind.NothingStays), "ParentId", new CleanupTableStay(db.Parent, CleanupStayKind.NothingStays), [], db.Token);
+        await transaction.CommitAsync(db.Token);
+
+        Assert.Equal(1, deleted);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{outside}]"));
+    }
+
+    [SkippableFact]
+    public async Task AKeyWithoutAStepThatStayingRowsHoldRefusesTheRunBeforeAnythingIsDeleted()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(3);
+        string outside = "_ch_it_outside_" + Guid.NewGuid().ToString("N")[..8];
+        await db.SqlAsync($"CREATE TABLE [{outside}] (Id uniqueidentifier NOT NULL PRIMARY KEY DEFAULT NEWID(), ParentId uniqueidentifier NOT NULL REFERENCES [{db.Parent}](Id));");
+        await db.SqlAsync($"INSERT INTO [{outside}] (ParentId) SELECT Id FROM [{db.Parent}] WHERE Number = 1;");
+        long children = await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]");
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent)));
+
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal(children, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Contains(result.Notes, note => note.Contains($"{outside}.ParentId -> {db.Parent}: 1 row(s)", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task AKeyWithoutAStepThatNoStayingRowHoldsLetsTheRunGoOn()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        await db.SeedChildrenAsync(3);
+        string outside = "_ch_it_outside_" + Guid.NewGuid().ToString("N")[..8];
+        await db.SqlAsync($"CREATE TABLE [{outside}] (Id uniqueidentifier NOT NULL PRIMARY KEY DEFAULT NEWID(), ParentId uniqueidentifier NOT NULL REFERENCES [{db.Parent}](Id));");
+        string kept = ((Guid)(await db.ScalarAsync($"SELECT TOP (1) Id FROM [{db.Parent}] WHERE Number = 1"))!).ToString();
+        await db.SqlAsync($"INSERT INTO [{outside}] (ParentId) VALUES ('{kept}');");
+        var keep = new Dictionary<string, IReadOnlyList<string>> { [db.Parent] = new[] { kept } };
+
+        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Child, CleanupAction.DeleteLinkedRows), db.Step(2, db.Parent)), db.Profile(keep));
+
+        Assert.Equal(CleanupRunStatus.Done, result.Status);
+        Assert.Equal(1, await db.NumberAsync($"SELECT COUNT(*) FROM [{outside}]"));
     }
 
     [SkippableFact]

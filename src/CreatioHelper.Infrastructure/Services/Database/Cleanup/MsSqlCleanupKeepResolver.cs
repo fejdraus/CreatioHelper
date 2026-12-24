@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -159,8 +159,18 @@ JOIN SysSettings st ON st.Id = v.SysSettingsId", cancellationToken);
 SELECT DISTINCT c.Id, c.Name
 FROM Contact c
 JOIN SysAdminUnit u ON u.ContactId = c.Id
-WHERE u.SysAdminUnitTypeValue = 4 AND u.Name IN ({names})", cancellationToken, true);
+WHERE u.SysAdminUnitTypeValue IN (4, 5) AND u.Name IN ({names})", cancellationToken, true);
 
+        await AddAsync(connection, result, "Contact", "contact of a service user the platform runs its services as", @"
+SELECT DISTINCT c.Id, c.Name
+FROM Contact c
+JOIN SysAdminUnit u ON u.ContactId = c.Id
+WHERE u.SysAdminUnitTypeValue = 7", cancellationToken, true);
+
+        await AddAsync(connection, result, "SysAdminUnit", "service user the platform runs its services as", @"
+SELECT u.Id, u.Name
+FROM SysAdminUnit u
+WHERE u.SysAdminUnitTypeValue = 7", cancellationToken, true);
 
         await AddAsync(connection, result, "Contact", null, @"
 SELECT DISTINCT c.Id, c.Name + ' (user ' + u.Name + ')', 'owns personal values of settings: ' + STUFF((
@@ -172,7 +182,7 @@ SELECT DISTINCT c.Id, c.Name + ' (user ' + u.Name + ')', 'owns personal values o
     FOR XML PATH('')), 1, 2, '')
 FROM SysAdminUnit u
 JOIN Contact c ON c.Id = u.ContactId
-WHERE u.SysAdminUnitTypeValue = 4
+WHERE u.SysAdminUnitTypeValue IN (4, 5)
   AND ISNULL(u.SynchronizeWithLDAP, 0) = 0
   AND EXISTS (SELECT 1 FROM SysSettingsValue v3 WHERE v3.SysAdminUnitId = u.Id)
   AND EXISTS (
@@ -185,14 +195,14 @@ WHERE u.SysAdminUnitTypeValue = 4
         await AddAsync(connection, result, "SysAdminUnit", null, $@"
 SELECT DISTINCT u.Id, u.Name, 'platform user listed in the resolver seed'
 FROM SysAdminUnit u
-WHERE u.SysAdminUnitTypeValue = 4 AND u.Name IN ({names})", cancellationToken, true);
+WHERE u.SysAdminUnitTypeValue IN (4, 5) AND u.Name IN ({names})", cancellationToken, true);
 
         await AddAsync(connection, result, "SysAdminUnit", null, @"
 SELECT DISTINCT u.Id, u.Name, 'named by system setting ' + st.Code
 FROM SysAdminUnit u
 JOIN SysSettingsValue v ON v.GuidValue = u.Id
 JOIN SysSettings st ON st.Id = v.SysSettingsId
-WHERE u.SysAdminUnitTypeValue = 4", cancellationToken);
+WHERE u.SysAdminUnitTypeValue IN (4, 5)", cancellationToken);
 
 
         await AddAsync(connection, result, "Account", null, @"
@@ -205,7 +215,7 @@ WHERE t.Id = '57412FAD-53E6-DF11-971B-001D60E938C6'", cancellationToken);
 SELECT DISTINCT a.Id, a.Name
 FROM Account a
 JOIN SysAdminUnit u ON u.AccountId = a.Id
-WHERE u.SysAdminUnitTypeValue = 4 AND u.Name IN ({names})", cancellationToken);
+WHERE u.SysAdminUnitTypeValue IN (4, 5) AND u.Name IN ({names})", cancellationToken);
 
         await AddAsync(connection, result, "Account", null, @"
 SELECT DISTINCT a.Id, a.Name, 'named by system setting ' + st.Code
@@ -213,7 +223,7 @@ FROM Account a
 JOIN SysSettingsValue v ON v.GuidValue = a.Id
 JOIN SysSettings st ON st.Id = v.SysSettingsId", cancellationToken);
 
-        return result;
+        return CleanupKeepSurvival.Merge(result);
     }
 
     private static async Task AddTechnicalUsersAsync(
@@ -241,7 +251,7 @@ JOIN SysSettings st ON st.Id = v.SysSettingsId", cancellationToken);
             string countSql = $@"
 SELECT COUNT(DISTINCT x.{Quote(pointer.ParentColumn)})
 FROM {Quote(pointer.ParentTable)} x
-JOIN SysAdminUnit u ON u.Id = x.{Quote(pointer.ParentColumn)} AND u.SysAdminUnitTypeValue = 4";
+JOIN SysAdminUnit u ON u.Id = x.{Quote(pointer.ParentColumn)} AND u.SysAdminUnitTypeValue IN (4, 5)";
             long named;
             await using (var probe = new SqlCommand(countSql, connection) { CommandTimeout = 0 })
             {
@@ -256,7 +266,7 @@ JOIN SysAdminUnit u ON u.Id = x.{Quote(pointer.ParentColumn)} AND u.SysAdminUnit
             string sql = $@"
 SELECT DISTINCT c.Id, c.Name + ' (user ' + u.Name + ')'
 FROM {Quote(pointer.ParentTable)} x
-JOIN SysAdminUnit u ON u.Id = x.{Quote(pointer.ParentColumn)} AND u.SysAdminUnitTypeValue = 4 AND ISNULL(u.SynchronizeWithLDAP, 0) = 0
+JOIN SysAdminUnit u ON u.Id = x.{Quote(pointer.ParentColumn)} AND u.SysAdminUnitTypeValue IN (4, 5) AND ISNULL(u.SynchronizeWithLDAP, 0) = 0
 JOIN Contact c ON c.Id = u.ContactId";
             await AddAsync(connection, result, "Contact", "technical account named by configuration table " + pointer.ParentTable, sql, cancellationToken);
         }

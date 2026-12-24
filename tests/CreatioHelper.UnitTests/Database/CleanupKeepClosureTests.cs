@@ -137,7 +137,7 @@ public sealed class CleanupKeepClosureTests
         await db.Journal.InsertRunAsync(db.Session, run, plan, profile, false, db.Token);
 
         var result = await new CleanupSurvivors(db.Journal, db.Schema, sets, new CleanupSyntheticDataRepository())
-            .ResolveAsync(db.Session, run, plan, profile, await db.IntrospectionAsync(), db.Token);
+            .ResolveAsync(db.Session, run, plan, profile, await db.IntrospectionAsync(), false, db.Token);
 
         Assert.Null(result.Refusal);
         foreach (string table in expected.Keys)

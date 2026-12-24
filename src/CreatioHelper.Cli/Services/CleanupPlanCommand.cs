@@ -78,7 +78,9 @@ public static class CleanupPlanCommand
         IReadOnlyList<CleanupKeepEntry> keepEntries;
         if (!string.IsNullOrWhiteSpace(keepFile) && File.Exists(keepFile))
         {
-            keepEntries = await keepStore.LoadAsync(keepFile, cancellationToken);
+            keepEntries = CleanupKeepSurvival.WithMandatory(
+                await keepStore.LoadAsync(keepFile, cancellationToken),
+                await keepResolver.ResolveAsync(resolved, introspection, classes, cancellationToken));
             output.WriteLine($"Keep list loaded from {keepFile}");
         }
         else

@@ -171,7 +171,7 @@ internal sealed class CleanupIntegrationDatabase : IAsyncDisposable
 
     public async Task<string> ForeignKeyNameAsync()
     {
-        return (string)(await ScalarAsync($"SELECT TOP (1) name FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('{Child}')"))!;
+        return (string)(await ScalarAsync($"SELECT TOP (1) name FROM sys.foreign_keys WHERE parent_object_id = OBJECT_ID('{Child}') AND referenced_object_id = OBJECT_ID('{Parent}')"))!;
     }
 
     public async Task CreateUpdateAuditAsync()

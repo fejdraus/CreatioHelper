@@ -158,6 +158,40 @@ public sealed class CleanupHeldDataChoiceTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task AKeptRecordNamedForMoreReasonsThanTheColumnHoldsIsSavedWithTheReasonCut()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        var store = new MsSqlCleanupDecisionStore();
+        string reason = string.Join("; ", Enumerable.Range(1, 120).Select(number => $"named by system setting Setting{number:D4}"));
+        Assert.True(reason.Length > 1000);
+
+        await store.WriteKeptRecordAsync(db.ConnectionString, new CleanupKeepEntry("Contact", Guid.NewGuid(), "Integration", reason), db.Token);
+
+        string stored = (await store.LoadAsync(db.ConnectionString, db.Token)).KeptRecords.Single().Reason;
+        Assert.Equal(1000, stored.Length);
+        Assert.Equal(reason[..999] + "…", stored);
+    }
+
+    [SkippableFact]
+    public async Task ARecordHeldByConfigurationStillSaysSoAfterItsMergedReasonIsCut()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        var store = new MsSqlCleanupDecisionStore();
+        var id = Guid.NewGuid();
+        var entries = Enumerable.Range(1, 40)
+            .Select(number => new CleanupKeepEntry("Contact", id, "Integration", $"listed by the owner as record {number:D4} of the account manager list"))
+            .Append(new CleanupKeepEntry("Contact", id, "Integration", "named by system setting IntegrationContact"))
+            .ToList();
+        var merged = Assert.Single(CleanupKeepSurvival.Merge(entries));
+        Assert.True(merged.Reason.Length > 1000);
+
+        await store.WriteKeptRecordAsync(db.ConnectionString, merged, db.Token);
+
+        var stored = (await store.LoadAsync(db.ConnectionString, db.Token)).KeptRecords.Single();
+        Assert.True(CleanupKeepSurvival.HeldByConfiguration(stored.Reason), stored.Reason);
+    }
+
+    [SkippableFact]
     public async Task TheJournalCarriesTheChoiceAndAnOlderRunKeepsTheData()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();

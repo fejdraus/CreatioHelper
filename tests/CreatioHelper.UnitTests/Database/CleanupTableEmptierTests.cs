@@ -375,9 +375,10 @@ public sealed class CleanupTableEmptierTests
             await db.PlanAsync(Link(db, 1, db.Child, "OwnerId", owner), db.Step(2, owner), db.Step(3, db.Parent)),
             db.Profile(namedByTheKeepList ? await IdsAsync(db, db.Child, 1) : await IdsAsync(db, owner, 2)));
 
-        Assert.Equal("failed", result.Status);
-        Assert.Equal("1", await NumbersAsync(db, db.Child));
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal("1,2", await NumbersAsync(db, db.Child));
         Assert.Equal("1,2,3", await NumbersAsync(db, db.Parent));
+        Assert.Contains(result.Notes, note => note.Contains($"{db.Child}.ParentId -> {db.Parent}: 1 row(s)", StringComparison.Ordinal));
     }
 
     [SkippableFact]

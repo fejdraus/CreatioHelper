@@ -127,21 +127,25 @@ public sealed class CleanupRowCountTests
     }
 
     [SkippableFact]
-    public async Task RowsATriggerWritesAreNotCountedWhenAConflictIsResolved()
+    public async Task RowsATriggerWritesAreNotCountedWhenRowsGoWithTheRecordTheyPointAt()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable: false);
         await db.SqlAsync($"INSERT INTO [{db.Child}] (Id, Number, Flag, ParentId) SELECT NEWID(), p.Number, f.Flag, p.Id FROM [{db.Parent}] p CROSS JOIN (VALUES (0), (1)) f(Flag)");
         await AddTriggerAsync(db, db.Child, "DELETE");
 
         var result = await db.ExecuteAsync(
-            await db.PlanAsync(db.Step(1, db.Child) with { FilterColumn = "Flag", FilterValue = "1" }, db.Step(2, db.Parent)),
+            await db.PlanAsync(
+                db.Step(1, db.Child) with { FilterColumn = "Flag", FilterValue = "1" },
+                db.Step(2, db.Child, CleanupAction.DeleteLinkedRows),
+                db.Step(3, db.Parent)),
             nullable: false);
 
         Assert.Equal("done", result.Status);
         Assert.Empty(result.Invariants.Where(invariant => !invariant.Passed).Select(invariant => invariant.Observed));
-        Assert.Equal(3, await db.NumberAsync("SELECT CONVERT(bigint, State) FROM _ch_cleanup_materialized WHERE Stage = 'lost'"));
-        Assert.Contains(result.Notes, note => note.Contains($"after deleting 3 row(s) of {db.Child}", StringComparison.Ordinal));
-        Assert.Equal(6, result.RowsAffected);
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(6, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Audit}]"));
+        Assert.Equal(6, result.Steps.Single(step => step.StepNumber == 1).AffectedRows);
+        Assert.Equal(9, result.RowsAffected);
     }
 
     [SkippableTheory]

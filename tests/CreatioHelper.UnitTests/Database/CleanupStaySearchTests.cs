@@ -249,6 +249,6 @@ public sealed class CleanupStaySearchTests
         var run = Guid.NewGuid();
         await db.Journal.InsertRunAsync(db.Session, run, plan, profile, false, db.Token);
         return await new CleanupSurvivors(db.Journal, db.Schema, sets ?? db.Sets, new CleanupSyntheticDataRepository { OwnCompany = db.OwnCompany })
-            .ResolveAsync(db.Session, run, plan, profile, introspection ?? await db.IntrospectionAsync(), db.Token);
+            .ResolveAsync(db.Session, run, plan, profile, introspection ?? await db.IntrospectionAsync(), false, db.Token);
     }
 }

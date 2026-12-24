@@ -56,6 +56,8 @@ public interface ICleanupDataRepository
 
     Task<long> CountDanglingReferencesAsync(ICleanupDbSession session, CleanupReferenceChange change, CancellationToken cancellationToken = default);
 
+    Task<long> CountStayingRowsPointingAtGoingRowsAsync(ICleanupDbSession session, string table, CleanupTableStay? rows, string column, CleanupTableStay parent, CancellationToken cancellationToken = default);
+
     Task<(long Deleted, long WereStaying)> DeleteRowsPointingAtGoingRowsAsync(ICleanupDbSession session, ICleanupDbTransaction transaction, CleanupTableStay rows, string column, CleanupTableStay parent, IReadOnlyList<string> sparedIds, CancellationToken cancellationToken = default);
 
     Task<long> CountUnusedBlobsAsync(ICleanupDbSession session, string table, IReadOnlyCollection<CleanupColumnRef> holders, long minBytes, CancellationToken cancellationToken = default);

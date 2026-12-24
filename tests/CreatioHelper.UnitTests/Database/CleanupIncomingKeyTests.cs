@@ -24,11 +24,11 @@ public sealed class CleanupIncomingKeyTests
     [InlineData("SET NULL", Id, ToId + " ON DELETE SET NULL", false, 0, "done; parents ; links 1>-,2>-,3>-,4>-,5>-; rows below 1,2,3,4,5; audit deleted 1,updated 4; lost 0; not passed ")]
     [InlineData("SET NULL", Id, ToId + " ON DELETE SET NULL", false, 1, "done; parents 1; links 1>1,2>-,3>-,4>-,5>-; rows below 1,2,3,4,5; audit deleted 1,updated 3; lost 0; not passed ")]
     [InlineData("SET DEFAULT", Id, ToId + " ON DELETE SET DEFAULT", false, 1, "done; parents 1; links 1>1,2>1,3>1,4>1,5>-; rows below 1,2,3,4,5; audit deleted 1,updated 3; lost 0; not passed ")]
-    [InlineData("NO ACTION", Id, ToId, false, 0, "done; parents ; links 5>-; rows below 5; audit deleted 5; lost 4; not passed ")]
-    [InlineData("NO ACTION", Id, ToId, false, 1, "done; parents 1; links 1>1,5>-; rows below 1,5; audit deleted 4; lost 3; not passed ")]
-    [InlineData("NO ACTION, required", RequiredId, ToId, false, 0, "done; parents ; links ; rows below ; audit deleted 5; lost 4; not passed ")]
-    [InlineData("NO ACTION, required", RequiredId, ToId, false, 1, "done; parents 1; links 1>1; rows below 1; audit deleted 4; lost 3; not passed ")]
-    [InlineData("NO ACTION, kept record", Id, ToId, true, 1, "failed; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,5>-; rows below 1,2,3,4,5; audit deleted 1; lost 0; not passed I4")]
+    [InlineData("NO ACTION", Id, ToId, false, 0, "key-blocks-delete; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,5>-,9>4; rows below 1,2,3,4,5; audit ; lost 0; not passed ")]
+    [InlineData("NO ACTION", Id, ToId, false, 1, "key-blocks-delete; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,5>-,9>4; rows below 1,2,3,4,5; audit ; lost 0; not passed ")]
+    [InlineData("NO ACTION, required", RequiredId, ToId, false, 0, "key-blocks-delete; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,9>4; rows below 1,2,3,4; audit ; lost 0; not passed ")]
+    [InlineData("NO ACTION, required", RequiredId, ToId, false, 1, "key-blocks-delete; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,9>4; rows below 1,2,3,4; audit ; lost 0; not passed ")]
+    [InlineData("NO ACTION, kept record", Id, ToId, true, 1, "key-blocks-delete; parents 1,2,3,4; links 1>1,2>2,3>3,4>4,5>-,9>4; rows below 1,2,3,4,5; audit ; lost 0; not passed ")]
     [InlineData("CASCADE, kept record", Id, ToId + " ON DELETE CASCADE", true, 1, "failed; parents 1; links 1>1,5>-; rows below 1,5; audit deleted 4; lost 0; not passed I4")]
     [InlineData("not on Id, CASCADE", "PCode int NULL", ToCode + " ON DELETE CASCADE", false, 1, "failed; parents 1; links 1>1,5>-; rows below 1,5; audit deleted 4; lost 0; not passed I4")]
     [InlineData("not on Id, SET NULL", "PCode int NULL", ToCode + " ON DELETE SET NULL", false, 1, "done; parents 1; links 1>1,2>-,3>-,4>-,5>-; rows below 1,2,3,4,5; audit deleted 1,updated 3; lost 0; not passed ")]
@@ -48,6 +48,11 @@ public sealed class CleanupIncomingKeyTests
             string path = staying == 0 ? Truncated : name.Contains("NO ACTION", StringComparison.Ordinal) ? Carried : Batched;
             Assert.StartsWith(path, await world.PathAsync(), StringComparison.Ordinal);
             Assert.Equal(4 - staying, result.Steps.Single(step => step.Table == db.Parent).AffectedRows);
+        }
+
+        if (result.Status == CleanupRunStatus.KeyBlocksDelete)
+        {
+            Assert.Contains(result.Notes, note => note.Contains($"{world.Link}.PId -> {db.Parent}: {4 - staying} row(s)", StringComparison.Ordinal));
         }
 
         Assert.Equal("enabled, trusted", await world.KeyStateAsync());
@@ -72,7 +77,6 @@ public sealed class CleanupIncomingKeyTests
 
     [SkippableTheory]
     [InlineData(" ON DELETE SET NULL", 255, 1, 253, 0)]
-    [InlineData("", 2, 1, 0, 253)]
     public async Task RowsPointedAtGoInSeveralBatchesToo(string rule, int links, int linked, int updated, int lost)
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
@@ -97,7 +101,28 @@ public sealed class CleanupIncomingKeyTests
     }
 
     [SkippableFact]
-    public async Task EveryKeyThatHoldsTheDeleteBackIsResolvedHoweverManyThereAre()
+    public async Task RowsThatStayAndPointAtRowsThatGoInSeveralBatchesAreAllCountedInTheRefusal()
+    {
+        await using var db = await CleanupIntegrationDatabase.CreateAsync();
+        db.BatchSize = 100;
+        var world = await World.CreateAsync(db, Id, ToId, false);
+        await db.SqlAsync($"""
+            INSERT INTO [{db.Parent}] (Id, Number, Code) SELECT NEWID(), 1000 + n, 10000 + n FROM (SELECT TOP (250) ROW_NUMBER() OVER (ORDER BY (SELECT 1)) AS n FROM sys.all_columns) numbers;
+            INSERT INTO [{world.Link}] (Id, Number, PId) SELECT NEWID(), Number, Id FROM [{db.Parent}] WHERE Number > 1000;
+            """);
+        long parents = await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]");
+        long links = await db.NumberAsync($"SELECT COUNT(*) FROM [{world.Link}]");
+
+        var result = await world.RunAsync(1, false);
+
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal(parents, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
+        Assert.Equal(links, await db.NumberAsync($"SELECT COUNT(*) FROM [{world.Link}]"));
+        Assert.Contains(result.Notes, note => note.Contains($"{world.Link}.PId -> {db.Parent}: 253 row(s)", StringComparison.Ordinal));
+    }
+
+    [SkippableFact]
+    public async Task EveryKeyThatHoldsTheDeleteBackIsNamedInTheRefusalHoweverManyThereAre()
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync();
         for (int number = 1; number <= 10; number++)
@@ -109,13 +134,17 @@ public sealed class CleanupIncomingKeyTests
                 """);
         }
 
+        string parents = await NumbersAsync(db, db.Parent);
+
         var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Parent)), db.Profile(await IdsAsync(db, db.Parent, 1)));
 
-        Assert.True(result.Status == "done", string.Join("; ", result.Steps.Select(step => step.Message)));
-        Assert.Equal("1", await NumbersAsync(db, db.Parent));
+        Assert.Equal(CleanupRunStatus.KeyBlocksDelete, result.Status);
+        Assert.Equal(parents, await NumbersAsync(db, db.Parent));
         for (int number = 1; number <= 10; number++)
         {
-            Assert.Equal("1", await NumbersAsync(db, db.Extra("holder" + number)));
+            string holder = db.Extra("holder" + number);
+            Assert.Equal(parents, await NumbersAsync(db, holder));
+            Assert.Contains(result.Notes, note => note.Contains($"{holder}.ParentId -> {db.Parent}: 2 row(s)", StringComparison.Ordinal));
         }
     }
 
@@ -219,7 +248,7 @@ public sealed class CleanupIncomingKeyTests
             INSERT INTO [{db.Child}] (Id, Number, ParentId) SELECT NEWID(), Number, IIF(Number = 3, NULL, Id) FROM [{db.Parent}];
             """);
 
-        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Parent) with { SelfReferenceColumn = "UpperId" }));
+        var result = await db.ExecuteAsync(await db.PlanAsync(db.Step(1, db.Parent) with { SelfReferenceColumn = "UpperId" }, db.Step(2, db.Child, CleanupAction.DeleteLinkedRows)));
 
         Assert.True(result.Status == "done", string.Join("; ", result.Steps.Select(step => step.Message)));
         Assert.Equal("", await NumbersAsync(db, db.Parent));
@@ -231,8 +260,6 @@ public sealed class CleanupIncomingKeyTests
     [SkippableTheory]
     [InlineData(" ON DELETE SET NULL", nameof(ICleanupDataRepository.DeleteGoingRowsPointedAtAsync), 2, false)]
     [InlineData(" ON DELETE SET NULL", nameof(ICleanupDataRepository.DeleteGoingRowsPointedAtAsync), 2, true)]
-    [InlineData("", nameof(ICleanupDataRepository.DeleteGoingRowsPointedAtAsync), 1, false)]
-    [InlineData("", nameof(ICleanupDataRepository.DeleteGoingRowsPointedAtAsync), 1, true)]
     [InlineData("", nameof(ICleanupDataRepository.CopyStayingRowsAsync), 1, false)]
     [InlineData("", nameof(ICleanupDataRepository.CopyStayingRowsAsync), 1, true)]
     [InlineData("", nameof(ICleanupDataRepository.PutRowsBackAsync), 1, false)]
@@ -247,14 +274,14 @@ public sealed class CleanupIncomingKeyTests
             INSERT INTO [{world.Link}] (Id, Number, PId, OwnerId) SELECT NEWID(), Number, Id, NULL FROM [{db.Parent}] WHERE Number > 1000;
             """);
         var breaking = db.Executor(data: CleanupBreakingCall<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), call, onCall));
-        await Assert.ThrowsAsync<InvalidOperationException>(async () => await world.RunAsync(1, false, breaking));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await world.RunAsync(1, false, breaking, rule.Length == 0));
         if (cancelled)
         {
             await db.Executor().CancelOpenRunAsync(db.ConnectionString, db.Token);
             Assert.Equal("enabled, trusted", await world.KeyStateAsync());
         }
 
-        var result = await world.RunAsync(1, false);
+        var result = await world.RunAsync(1, false, linksGoWithTheirRecord: rule.Length == 0);
 
         Assert.True(result.Status == "done", string.Join("; ", result.Steps.Select(step => step.Message)));
         Assert.Empty(result.Invariants.Where(invariant => !invariant.Passed).Select(invariant => invariant.Observed));
@@ -337,7 +364,7 @@ public sealed class CleanupIncomingKeyTests
             return world;
         }
 
-        public async Task<CleanupRunResult> RunAsync(int staying, bool keepsTheThirdLink, ICleanupExecutor? executor = null)
+        public async Task<CleanupRunResult> RunAsync(int staying, bool keepsTheThirdLink, ICleanupExecutor? executor = null, bool linksGoWithTheirRecord = false)
         {
             var kept = new Dictionary<string, IReadOnlyList<string>>();
             if (staying == 1)
@@ -350,13 +377,21 @@ public sealed class CleanupIncomingKeyTests
                 kept[Link] = (await IdsAsync(_db, Link, 3))[Link];
             }
 
-            return await _db.ExecuteAsync(
-                await _db.PlanAsync(
+            CleanupPlanStep[] steps = linksGoWithTheirRecord
+                ?
+                [
+                    _db.Step(1, Link, CleanupAction.DeleteLinkedRows) with { Column = "OwnerId", ParentTable = Owner },
+                    _db.Step(2, Link, CleanupAction.DeleteLinkedRows) with { Column = "PId", ParentTable = _db.Parent },
+                    _db.Step(3, Owner),
+                    _db.Step(4, _db.Parent),
+                ]
+                :
+                [
                     _db.Step(1, Link, CleanupAction.DeleteLinkedRows) with { Column = "OwnerId", ParentTable = Owner },
                     _db.Step(2, Owner),
-                    _db.Step(3, _db.Parent)),
-                _db.Profile(kept),
-                executor: executor);
+                    _db.Step(3, _db.Parent),
+                ];
+            return await _db.ExecuteAsync(await _db.PlanAsync(steps), _db.Profile(kept), executor: executor);
         }
 
         public async Task<string> DescribeAsync(CleanupRunResult result)

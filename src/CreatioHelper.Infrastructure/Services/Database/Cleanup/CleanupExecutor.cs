@@ -22,7 +22,7 @@ public sealed class CleanupExecutor : ICleanupExecutor
     internal const string AccountTable = "Account";
     private const string SupervisorUserId = CleanupKeepProtection.SupervisorUserId;
     private const string SupervisorContactId = CleanupKeepProtection.SupervisorContactId;
-    private const string AccountUnitTypes = "4, 5, 7";
+    private const string AccountUnitTypes = "4, 5";
     internal const string KeepPrefix = "_ch_keep_";
     internal const string KeepWithoutDataPrefix = "_ch_kwd_";
     internal const string KeepStage = "keep";
@@ -281,14 +281,15 @@ public sealed class CleanupExecutor : ICleanupExecutor
             await _journal.SaveBeforeAsync(session, runId, before, cancellationToken);
         }
 
-        var survivors = await new CleanupSurvivors(_journal, _schema, _sets, _data).ResolveAsync(session, runId, plan, profile, asFound, cancellationToken);
+        var survivors = await new CleanupSurvivors(_journal, _schema, _sets, _data).ResolveAsync(session, runId, plan, profile, asFound, carried is null || !carried.MaterializationFinished, cancellationToken);
         notes.AddRange(survivors.Notes);
         if (survivors.Refusal is not null)
         {
             await _journal.AppendRunLogAsync(session, runId, new List<string> { survivors.Refusal.Reason }, cancellationToken);
             await _borrowed.ReturnAsync(session, runId, notes, cancellationToken);
-            await _sets.ReleaseAllSetsAsync(session, cancellationToken);
+            await _journal.SaveOutcomeAsync(session, runId, before.TotalRows, 0, invariants, cancellationToken);
             await _journal.CloseRunAsync(session, runId, survivors.Refusal.Status, cancellationToken);
+            await _sets.ReleaseAllSetsAsync(session, cancellationToken);
             return new CleanupRunResult(runId, session.Database, plan.ProfileName, dryRun, started, DateTimeOffset.Now,
                 survivors.Refusal.Status, 0, 0, before.TotalRows, before.TotalRows, stepResults, invariants, notes);
         }

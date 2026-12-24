@@ -87,9 +87,10 @@ public sealed class CleanupBatchWalkTests
     {
         await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable: false);
         var plan = await PlanWithAConflictAsync(db);
-        var breaking = db.Executor(journal: CleanupBreakingCall<ICleanupJournalRepository>.Over(db.Journal, nameof(ICleanupJournalRepository.CloseRunAsync), 1));
+        var breaking = db.Executor(data: WritingRowsDuringTheRun(db), journal: CleanupBreakingCall<ICleanupJournalRepository>.Over(db.Journal, nameof(ICleanupJournalRepository.CloseRunAsync), 1));
         await Assert.ThrowsAsync<InvalidOperationException>(async () => await db.ExecuteAsync(plan, nullable: false, executor: breaking));
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Child}]"));
+        Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
 
         var result = await db.ExecuteAsync(plan, nullable: false);
 
@@ -104,16 +105,19 @@ public sealed class CleanupBatchWalkTests
         await using var db = await CleanupIntegrationDatabase.CreateAsync(nullable: false);
         var plan = conflict ? await PlanWithAConflictAsync(db) : await db.PlanAsync(db.Step(1, db.Parent));
         int counted = 0;
-        var data = CleanupWatchedCalls<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), (call, args) =>
+        void Count(string call, object?[] args)
         {
             counted += call == nameof(ICleanupDataRepository.CountTableRowsAsync) && args.OfType<CleanupTableStay>().Single().Table == db.Parent ? 1 : 0;
-        });
+        }
+
+        var data = conflict ? WritingRowsDuringTheRun(db, Count) : CleanupWatchedCalls<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), Count);
 
         var result = await db.ExecuteAsync(plan, nullable: false, executor: db.Executor(data: data));
 
         AssertDone(result);
         Assert.Equal(0, await db.NumberAsync($"SELECT COUNT(*) FROM [{db.Parent}]"));
         Assert.Equal(counts, counted);
+        Assert.Equal(conflict, result.Notes.Any(note => note.Contains($"after deleting 3 row(s) of {db.Child}", StringComparison.Ordinal)));
     }
 
     [SkippableFact]
@@ -364,8 +368,23 @@ public sealed class CleanupBatchWalkTests
 
     private static async Task<CleanupPlan> PlanWithAConflictAsync(CleanupIntegrationDatabase db)
     {
-        await db.SqlAsync($"INSERT INTO [{db.Child}] (Id, Number, Flag, ParentId) SELECT NEWID(), p.Number, f.Flag, p.Id FROM [{db.Parent}] p CROSS JOIN (VALUES (0), (1)) f(Flag)");
+        await db.SqlAsync($"INSERT INTO [{db.Child}] (Id, Number, Flag, ParentId) SELECT NEWID(), Number, 1, Id FROM [{db.Parent}]");
+        await db.SqlAsync($"CREATE TRIGGER [{db.Trigger}] ON [{db.Parent}] AFTER DELETE AS INSERT INTO [{db.Audit}] (Changed) SELECT COUNT(*) FROM deleted");
         return await db.PlanAsync(db.Step(1, db.Child) with { FilterColumn = "Flag", FilterValue = "1" }, db.Step(2, db.Parent));
+    }
+
+    private static ICleanupDataRepository WritingRowsDuringTheRun(CleanupIntegrationDatabase db, Action<string, object?[]>? seen = null)
+    {
+        bool written = false;
+        return CleanupWatchedCalls<ICleanupDataRepository>.Over(new CleanupSyntheticDataRepository(), (call, args) =>
+        {
+            seen?.Invoke(call, args);
+            if (!written && call == nameof(ICleanupDataRepository.CountTableRowsAsync) && args.OfType<CleanupTableStay>().Single().Table == db.Parent)
+            {
+                written = true;
+                db.SqlAsync($"INSERT INTO [{db.Child}] (Id, Number, Flag, ParentId) SELECT NEWID(), 100 + Number, 1, Id FROM [{db.Parent}]").GetAwaiter().GetResult();
+            }
+        });
     }
 
     private static async Task AddInsteadOfTriggerAsync(CleanupIntegrationDatabase db, string table, string condition)

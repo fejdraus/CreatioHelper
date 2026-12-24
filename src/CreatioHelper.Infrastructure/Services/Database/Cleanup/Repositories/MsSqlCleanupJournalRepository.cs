@@ -108,7 +108,7 @@ CREATE TABLE _ch_cleanup_schema_change (
         const string sql = @"
 IF COL_LENGTH('_ch_cleanup_run', 'Mechanism') IS NULL ALTER TABLE _ch_cleanup_run ADD Mechanism nvarchar(20) NULL;
 IF COL_LENGTH('_ch_cleanup_schema_change', 'ObjectName') < 600 ALTER TABLE _ch_cleanup_schema_change ALTER COLUMN ObjectName nvarchar(300) NOT NULL;
-IF COL_LENGTH('_ch_cleanup_materialized', 'State') IS NULL ALTER TABLE _ch_cleanup_materialized ADD State nvarchar(max) NULL;
+IF OBJECT_ID('_ch_cleanup_materialized') IS NOT NULL AND COL_LENGTH('_ch_cleanup_materialized', 'State') IS NULL ALTER TABLE _ch_cleanup_materialized ADD State nvarchar(max) NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeFingerprint') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeFingerprint nvarchar(64) NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeProcessStateRows') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeProcessStateRows bigint NULL;
 IF COL_LENGTH('_ch_cleanup_run', 'BeforeOrphans') IS NULL ALTER TABLE _ch_cleanup_run ADD BeforeOrphans bigint NULL;
@@ -841,8 +841,14 @@ INSERT INTO _ch_cleanup_materialized (RunId, Stage, TableName, State) VALUES (@r
 
     public async Task<IReadOnlyDictionary<string, long>> ReadLostRowsAsync(ICleanupDbSession session, Guid runId, CancellationToken cancellationToken = default)
     {
+        var connection = MsSqlCleanupSession.ConnectionOf(session);
         var found = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        await using var command = new SqlCommand("SELECT TableName, CONVERT(bigint, State) FROM _ch_cleanup_materialized WHERE RunId = @run AND Stage = @stage", MsSqlCleanupSession.ConnectionOf(session)) { CommandTimeout = 0 };
+        if (!await ObjectExistsAsync(connection, "_ch_cleanup_materialized", cancellationToken))
+        {
+            return found;
+        }
+
+        await using var command = new SqlCommand("SELECT TableName, CONVERT(bigint, State) FROM _ch_cleanup_materialized WHERE RunId = @run AND Stage = @stage", connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@run", runId);
         command.Parameters.AddWithValue("@stage", LostStage);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -858,6 +864,11 @@ INSERT INTO _ch_cleanup_materialized (RunId, Stage, TableName, State) VALUES (@r
     {
         var connection = MsSqlCleanupSession.ConnectionOf(session);
         var found = new List<CleanupTableStay>();
+        if (!await ObjectExistsAsync(connection, "_ch_cleanup_materialized", cancellationToken))
+        {
+            return found;
+        }
+
         await using var command = new SqlCommand("SELECT State FROM _ch_cleanup_materialized WHERE RunId = @run AND Stage = @stage", connection) { CommandTimeout = 0 };
         command.Parameters.AddWithValue("@run", runId);
         command.Parameters.AddWithValue("@stage", StayStage);
