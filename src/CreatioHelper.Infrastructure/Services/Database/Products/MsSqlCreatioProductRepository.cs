@@ -86,4 +86,32 @@ SELECT @product, @version, @culture;";
             reader.IsDBNull(1) ? string.Empty : reader.GetString(1),
             reader.IsDBNull(2) ? string.Empty : reader.GetString(2));
     }
+
+    public async Task<string?> ReadCustomerIdAsync(string connectionString, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new SqlConnection(MsSqlConnectionStrings.Normalize(connectionString));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(@"
+SELECT TOP (1) ISNULL(v.TextValue, N'')
+FROM SysSettingsValue v
+JOIN SysSettings s ON s.Id = v.SysSettingsId
+WHERE s.Code = 'CustomerId' AND v.SysAdminUnitId = 'A29A3BA5-4B0D-DE11-9A51-005056C00008'", connection);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    public async Task WriteCustomerIdAsync(string connectionString, string customerId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new SqlConnection(MsSqlConnectionStrings.Normalize(connectionString));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(@"
+UPDATE v SET TextValue = @customerId
+FROM SysSettingsValue v
+JOIN SysSettings s ON s.Id = v.SysSettingsId
+WHERE s.Code = 'CustomerId' AND v.SysAdminUnitId = 'A29A3BA5-4B0D-DE11-9A51-005056C00008'", connection);
+        command.Parameters.AddWithValue("@customerId", customerId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+        {
+            throw new InvalidOperationException("The CustomerId system setting was not found.");
+        }
+    }
 }

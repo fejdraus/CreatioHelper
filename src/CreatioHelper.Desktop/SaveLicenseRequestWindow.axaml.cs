@@ -14,9 +14,23 @@ public class SaveLicenseRequestResult
 
 public partial class SaveLicenseRequestWindow : Window
 {
-    public SaveLicenseRequestWindow()
+    public SaveLicenseRequestWindow() : this(Task.FromResult<string?>(null))
+    {
+    }
+
+    public SaveLicenseRequestWindow(Task<string?> storedCustomerId)
     {
         InitializeComponent();
+        _ = PrefillCustomerIdAsync(storedCustomerId);
+    }
+
+    private async Task PrefillCustomerIdAsync(Task<string?> storedCustomerId)
+    {
+        var value = await storedCustomerId;
+        if (string.IsNullOrEmpty(CustomerIdTextBox.Text) && !string.IsNullOrEmpty(value))
+        {
+            CustomerIdTextBox.Text = value;
+        }
     }
 
     private async void Save_Click(object? sender, RoutedEventArgs e)

@@ -99,6 +99,36 @@ SELECT CASE
         return new CreatioProductInfo(product, version, culture);
     }
 
+    public async Task<string?> ReadCustomerIdAsync(string connectionString, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(@"
+SELECT COALESCE(v.""TextValue"", '')
+FROM ""SysSettingsValue"" v
+JOIN ""SysSettings"" s ON s.""Id"" = v.""SysSettingsId""
+WHERE s.""Code"" = 'CustomerId' AND v.""SysAdminUnitId"" = @allUsers
+LIMIT 1", connection);
+        command.Parameters.AddWithValue("@allUsers", Guid.Parse(AllUsers));
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    public async Task WriteCustomerIdAsync(string connectionString, string customerId, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(@"
+UPDATE ""SysSettingsValue"" v SET ""TextValue"" = @customerId
+FROM ""SysSettings"" s
+WHERE s.""Id"" = v.""SysSettingsId"" AND s.""Code"" = 'CustomerId' AND v.""SysAdminUnitId"" = @allUsers", connection);
+        command.Parameters.AddWithValue("@allUsers", Guid.Parse(AllUsers));
+        command.Parameters.AddWithValue("@customerId", customerId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+        {
+            throw new InvalidOperationException("The CustomerId system setting was not found.");
+        }
+    }
+
     private static async Task<bool> TableExistsAsync(NpgsqlConnection connection, string table, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("SELECT to_regclass(@name) IS NOT NULL", connection);

@@ -56,6 +56,7 @@ public partial class MainWindowViewModel : ObservableObject
     private readonly IUIDispatcher _uiDispatcher;
     private readonly IConnectionStringsEditor _connStringsEditor;
     private readonly SiteProductCache _siteProductCache;
+    private readonly ICreatioProductReader _productReader;
 
     private static readonly System.Net.Http.HttpClient _healthClient = new(new System.Net.Http.HttpClientHandler
     {
@@ -127,6 +128,7 @@ public partial class MainWindowViewModel : ObservableObject
         _uiDispatcher = uiDispatcher;
         _connStringsEditor = connStringsEditor;
         _siteProductCache = new SiteProductCache(productReader, output);
+        _productReader = productReader;
         ToolsVm = new ToolsViewModel(webConfigEditor, GetResolvedSitePath);
         ScriptsVm = new ScriptsViewModel(_output, windowsFeatures, moduleCleanup, svnCleanup, GetResolvedSitePath);
         ConnStrVm = new ConnectionStringsViewModel(connStringsEditor, webConfigEditor, GetResolvedSitePath, GetResolvedSiteVersion);
@@ -1185,13 +1187,52 @@ public partial class MainWindowViewModel : ObservableObject
             () => _workspacePreparer.LoadLicResponse(sitePath, licFilePath));
     }
 
-    public async Task ExecuteSaveLicenseRequest(string customerId, string filePath)
+    public static bool IsCustomerIdChanged(string? stored, string entered)
+    {
+        return stored is not null && !string.Equals(stored.Trim(), entered.Trim(), StringComparison.Ordinal);
+    }
+
+    public async Task<string?> ReadCustomerIdAsync()
+    {
+        var sitePath = GetResolvedSitePath();
+        if (string.IsNullOrWhiteSpace(sitePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _productReader.ReadCustomerIdForSiteAsync(sitePath);
+        }
+        catch (Exception ex)
+        {
+            _output.WriteLine($"[ERROR] Could not read Customer ID from the database: {ex.Message}");
+            return null;
+        }
+    }
+
+    public async Task ExecuteSaveLicenseRequest(string customerId, string filePath, string? storedCustomerId)
     {
         var sitePath = GetResolvedSitePath();
         if (string.IsNullOrWhiteSpace(sitePath))
         {
             _output.WriteLine("[ERROR] Site path is not configured.");
             return;
+        }
+
+        if (IsCustomerIdChanged(storedCustomerId, customerId)
+            && await _dialogService.ConfirmAsync("Customer ID",
+                $"Customer ID \"{customerId}\" differs from \"{storedCustomerId}\" in the database. Write the new value to the database?"))
+        {
+            try
+            {
+                await _productReader.WriteCustomerIdForSiteAsync(sitePath, customerId);
+                _output.WriteLine($"Customer ID in the database changed to \"{customerId}\".");
+            }
+            catch (Exception ex)
+            {
+                _output.WriteLine($"[ERROR] Could not write Customer ID to the database: {ex.Message}");
+            }
         }
 
         var destinationPath = Path.GetDirectoryName(filePath) ?? "";

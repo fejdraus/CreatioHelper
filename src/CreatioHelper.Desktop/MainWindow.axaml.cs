@@ -652,12 +652,13 @@ namespace CreatioHelper
             if (DataContext is not MainWindowViewModel vm)
                 return;
 
-            var dialog = new SaveLicenseRequestWindow();
+            var storedCustomerId = vm.ReadCustomerIdAsync();
+            var dialog = new SaveLicenseRequestWindow(storedCustomerId);
             var result = await dialog.ShowDialog<SaveLicenseRequestResult?>(this);
 
             if (result != null)
             {
-                await vm.ExecuteSaveLicenseRequest(result.CustomerId, result.FilePath);
+                await vm.ExecuteSaveLicenseRequest(result.CustomerId, result.FilePath, await storedCustomerId);
             }
         }
 

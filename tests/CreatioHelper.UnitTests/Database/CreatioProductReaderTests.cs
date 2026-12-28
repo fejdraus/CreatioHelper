@@ -79,6 +79,12 @@ public class CreatioProductReaderTests : IDisposable
 
         public Task<CreatioProductInfo> ReadAsync(string connectionString, CancellationToken cancellationToken = default)
             => Task.FromResult(new CreatioProductInfo(_product, "8.1", "en-US"));
+
+        public Task<string?> ReadCustomerIdAsync(string connectionString, CancellationToken cancellationToken = default)
+            => Task.FromResult<string?>(_product);
+
+        public Task WriteCustomerIdAsync(string connectionString, string customerId, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
     }
 
     private sealed class FakeConnectionStrings : IConnectionStringsEditor
